@@ -16,16 +16,29 @@ paths in SPARKTLSCrypto use x86 inline assembly.
 - TLS 1.2 client and server: ECDHE suites only (RSA and ECDSA
   authentication), extended master secret, mutual authentication,
   RFC 5077 session-ticket resumption.
-- Key exchange: X25519, secp256r1 (P-256), secp384r1 (P-384), and the
-  post-quantum hybrid X25519MLKEM768 (TLS 1.3, on by default; ML-KEM-768
-  from the `sparkmlkem` crate, itself derived from AWS LibFormalPQC).
+- Key exchange: X25519, secp256r1 (P-256), secp384r1 (P-384), hybrid
+  `X25519MLKEM768` (`0x11EC`, TLS 1.3 default), and pure post-quantum
+  `MLKEM768` (`0x0201`) and `MLKEM1024` (`0x0202`) from the SPARK-proved
+  `sparkmlkem` crate (FIPS 203).
 - Cipher suites: ChaCha20-Poly1305-SHA256, AES-128-GCM-SHA256,
-  AES-256-GCM-SHA384.
-- Signatures: Ed25519, ECDSA P-256/P-384, RSA-PSS and RSA-PKCS#1 v1.5
-  (SHA-256/384/512). Peer RSA keys from `Min_RSA_Bits` (default 2048) up
-  to 8192 bits are verified on both versions, including TLS 1.2
-  ServerKeyExchange signatures; a local RSA identity may be up to 4096
-  bits. RSA public keys are checked for a sane exponent (odd, at least 3).
+  AES-256-GCM-SHA384 (preferred first under `PQ_Required` / `PQ_Pure_Only`).
+- Signatures: **ML-DSA-44 / ML-DSA-65 / ML-DSA-87** (FIPS 204 / RFC 9881 /
+  `draft-ietf-tls-mldsa` schemes `0x0904`..`0x0906`, TLS 1.3 only, pure mode
+  with empty context, from the SPARK-proved `sparkmldsa` crate; RFC 9881
+  PKCS#8 `seed`, `expandedKey`, and `both` private key formats), plus
+  Ed25519, ECDSA P-256/P-384, RSA-PSS and RSA-PKCS#1 v1.5 (SHA-256/384/512).
+  Peer RSA keys from `Min_RSA_Bits` (default 2048) up to 8192 bits are
+  verified on both versions, including TLS 1.2 ServerKeyExchange signatures;
+  a local RSA identity may be up to 4096 bits. RSA public keys are checked
+  for a sane exponent (odd, at least 3).
+- Post-quantum policy (`Config.PQ_Policy`): three-tier migration control —
+  `PQ_Preferred` (default: hybrid/PQ KEX + ML-DSA preferred with seamless
+  classical fallback and dual-cert `Config.Identities` selection),
+  `PQ_Required` (TLS 1.3 only, hybrid or pure ML-KEM KEX + ML-DSA leaf and
+  intermediates), and `PQ_Pure_Only` (TLS 1.3 only, pure `MLKEM768`/`MLKEM1024`
+  + ML-DSA across the entire chain, trust anchor, and verified OCSP/CRL
+  signers). Live connection state is inspectable via `Get_Key_Exchange_Group`,
+  `Get_Signature_Scheme`, `Is_Post_Quantum`, and `Is_Pure_Post_Quantum`.
 - X.509 parsing and RFC 5280 chain validation via SPARKx509, with name
   constraints (including CN-only leaves), EKU chaining, and a WebPKI
   policy mode.
@@ -57,11 +70,11 @@ the behaviour differences documented as intentional and the features not
 implemented. It is the reference for what the numbers below do and do not
 claim.
 
-- Every unit in `sparktls`, `sparkx509` and `sparktlscrypto` discharges
-  under `gnatprove --level=1` with no unproved checks; the whole-project
-  run (`ci/prove.sh`) is the release gate and is expected to report only
-  the handful of known findings in upstream SPARKNaCl and in
-  RecordFlux-generated code.
+- Every unit in `sparktls`, `sparkmldsa`, `sparkmlkem`, `sparkx509` and
+  `sparktlscrypto` discharges under `gnatprove --level=1` with no unproved
+  checks; the whole-project run (`ci/prove.sh`) is the release gate and is
+  expected to report only the handful of known findings in upstream SPARKNaCl
+  and in RecordFlux-generated code.
 - Constant-time behaviour of the crypto kernels is checked in CI by
   `ci/timing.sh all`: a valgrind/ctgrind lane that poisons secrets — and,
   for the signature verifiers, the attacker-controlled inputs — and fails
@@ -197,6 +210,60 @@ malformed CRL from the application's own store fails in every mode.
 sent. The known x509-limbo and PKITS deviations are listed in
 `tests/x509/` alongside the runners.
 
+## Migrating to Post-Quantum TLS 1.3
+
+SparkTLS supports post-quantum TLS 1.3 out of the box with zero flags needed for
+hybrid key exchange (`X25519MLKEM768`) and a three-tier `Config.PQ_Policy` for
+stricter deployments:
+
+1. **Create a pure post-quantum PKI in one command:**
+   ```sh
+   sparktls_cli create pki for localhost in ./pq-pki
+   ```
+   This mints an ML-DSA-87 root CA (`ca.key` / `ca.crt`) and an ML-DSA-65 server
+   certificate (`server.key` / `server.crt`, RFC 9881 seed-encoded PKCS#8).
+2. **Run a pure post-quantum server and client:**
+   ```sh
+   tls_blocking_server ./pq-pki/server.crt ./pq-pki/server.key --pq=pure
+   tls_fetch -v --cafile ./pq-pki/ca.crt --pq=pure https://localhost:8443/
+   ```
+   `tls_fetch -v` reports the negotiated key exchange (`MLKEM1024`), peer
+   authentication (`ML-DSA-65`), and `[PURE POST-QUANTUM]` status.
+3. **Dual-certificate transition (PQ + classical fallback):**
+   Pass both an ML-DSA identity and a classical ECDSA/Ed25519 identity via
+   `Config.Identities` (or `tls_blocking_server pq.crt pq.key --identity p256.crt p256.key`)
+   with the default `PQ_Preferred` policy: ML-DSA peers receive the ML-DSA
+   certificate while legacy clients seamlessly fall back to P-256.
+4. **Ada/SPARK API example (full runnable demo in `examples/tls_pqc_demo.adb`):**
+   ```ada
+   --  Pure Post-Quantum TLS 1.3 client & server (ML-KEM-1024 + ML-DSA):
+   Cli_Cfg.Server_Name.Data (1 .. 9) := "localhost";
+   Cli_Cfg.Server_Name.Len           := 9;
+   Cli_Cfg.Trust                     := Store'Unchecked_Access;
+   Cli_Cfg.Versions                  := TLS_1_3_Only;
+   Cli_Cfg.Offer_Post_Quantum        := True;
+   Cli_Cfg.PQ_Policy                 := PQ_Pure_Only;
+   Cli_Cfg.Get_Time                  := Current_Time'Unrestricted_Access;
+   Cli := SPARKTLS.Client.Configure (Cli_Cfg, Client_Pool.Handshakes);
+
+   Srv_Cfg.Local          := Id'Unchecked_Access;
+   Srv_Cfg.Versions       := TLS_1_3_Only;
+   Srv_Cfg.PQ_Policy      := PQ_Pure_Only;
+   Srv_Cfg.Get_Time       := Current_Time'Unrestricted_Access;
+   Srv_Cfg.Get_Active_TEK := SPARKTLS.Ticket_Keys.Get_Active_TEK'Access;
+   Srv_Cfg.Get_TEK_By_Id  := SPARKTLS.Ticket_Keys.Get_TEK_By_Id'Access;
+   Srv := SPARKTLS.Server.Configure (Srv_Cfg, Server_Pool.Handshakes);
+
+   --  After handshake completes:
+   --    Get_Key_Exchange_Group (Cli) = Group_MLKEM1024
+   --    Get_Signature_Scheme (Cli)   = Sig_MLDSA_65
+   --    Is_Pure_Post_Quantum (Cli)   = True  (preserved across PSK resumption)
+   ```
+   Run it directly against the PKI created above:
+   ```sh
+   bin/examples/tls_pqc_demo ./pq-pki/server.crt ./pq-pki/server.key ./pq-pki/ca.crt
+   ```
+
 ## Known Issues
 
 - None open in the realworld matrix (`tests/realworld/run.sh`). Note that
@@ -208,32 +275,30 @@ sent. The known x509-limbo and PKITS deviations are listed in
 
 ## Planned Work
 
-- TLS-Anvil and tlsfuzzer conformance runs with documented intentional gaps.
-- Post-quantum: the `X25519MLKEM768` hybrid key exchange is implemented
-  (TLS 1.3, on by default). Pure ML-KEM groups (MLKEM768, MLKEM1024) and
-  ML-DSA certificates wait on the follow-on standards; the `sparkmlkem`
-  crate already instantiates ML-KEM-1024.
+- Expanded TLS-Anvil and tlsfuzzer conformance runs with documented intentional gaps.
+- Optional BMI2/ADX acceleration for P-384 and RSA-2048 signing (pure-SPARK Fiat P-384 already ships).
 
 ## Dependencies
 
 | Dependency | Source | Notes |
 |------------|--------|-------|
 | [SPARKNaCl](https://github.com/rod-chapman/SPARKNaCl) | git | Core crypto (SPARK proven) |
-| [SPARKTLSCrypto](https://github.com/docandrew/sparktlscrypto) | git | AES-GCM, ChaCha20-Poly1305, P-256/P-384, RSA, SHA-2, HKDF, SHA-1 (OCSP CertID only) |
-| [SPARKx509](https://github.com/docandrew/sparkx509) | git | X.509, CRL and OCSP parsing |
+| [SPARKTLSCrypto](https://github.com/docandrew/sparktlscrypto) | git | AES-GCM, ChaCha20-Poly1305, Fiat P-256/P-384, RSA, SHA-2, HKDF, SHA-1 (OCSP CertID only) |
+| [SPARKMLKEM](https://github.com/docandrew/sparkmlkem) | git | FIPS 203 ML-KEM-768 / ML-KEM-1024 (SPARK proven) |
+| [SPARKMLDSA](https://github.com/docandrew/sparkmldsa) | git | FIPS 204 ML-DSA-44 / ML-DSA-65 / ML-DSA-87 (SPARK proven) |
+| [SPARKx509](https://github.com/docandrew/sparkx509) | git | X.509, CRL and OCSP parsing (incl. RFC 9881 ML-DSA) |
 | [sparkentropy](https://github.com/docandrew/sparkentropy) | git | Entropy source for `examples/` and tests only (brings libkeccak) |
 | [RecordFlux](https://github.com/AdaCore/RecordFlux) | pip / GitHub | Only needed to regenerate `generated/` from `specs/` |
 
-**Two of these are not pulled automatically.** `SPARKTLSCrypto` and
-`SPARKx509` are not in the Alire community index; `alire.toml` pins them by
-relative path (`../sparkx509`, `../sparktlscrypto`) so they can be developed
-side by side. `sparknacl` resolves from the Alire index. A checkout of
-`sparktls` on its own will not resolve.
+**Sibling crates are pinned by relative path** in `alire.toml` (`../sparkx509`,
+`../sparktlscrypto`, `../sparkmlkem`, `../sparkmldsa`, `../sparkentropy`) so
+they can be developed side by side. `sparknacl` resolves from the Alire index.
+`ci/fetch-deps.sh` fetches pinned commits for CI and fresh checkouts.
 
 ## Building
 
 Prerequisites: [Alire](https://alire.ada.dev) 2.x with GNAT 16 and
-gnatprove 16 (Alire fetches the toolchain), OpenSSL for the test fixtures,
+gnatprove 16 (Alire fetches the toolchain), OpenSSL 3.5+ for PQ test fixtures,
 and Go for the BoGo runner (downloaded on first run). The repository ships
 a Nix flake that provides all of this reproducibly:
 
@@ -241,12 +306,15 @@ a Nix flake that provides all of this reproducibly:
 # sibling checkouts
 git clone https://github.com/docandrew/sparkx509
 git clone https://github.com/docandrew/sparktlscrypto
+git clone https://github.com/docandrew/sparkmlkem
+git clone https://github.com/docandrew/sparkmldsa
 git clone https://github.com/docandrew/sparkentropy
 git clone https://github.com/docandrew/sparktls
 cd sparktls
 
 alr build                                     # the library
 (cd examples && alr build)                    # example clients and servers
+(cd cli && alr build)                         # sparktls_cli
 nix develop --command bash ci/check.sh        # the CI lane: versions + full test suite
 ```
 

@@ -49,6 +49,8 @@ procedure TLS_Blocking_Server is
    --  --non-fips: also negotiate ChaCha20, standalone X25519 and TLS 1.2
    --  without EMS (see SPARKTLS.FIPS_Mode). The protocol lanes use it.
    Algorithms : SPARKTLS.FIPS_Mode := SPARKTLS.FIPS;
+   --  --pq=preferred|required|pure: post-quantum transition policy.
+   PQ_Policy  : SPARKTLS.Post_Quantum_Policy := SPARKTLS.PQ_Preferred;
 
    --  TLS 1.2 ticket encryption keys (RFC 5077). One TEK generated
    --  at startup with a fixed Key_ID; rotates only on restart.
@@ -268,6 +270,7 @@ procedure TLS_Blocking_Server is
             SPARKTLS.Ticket_Keys.Get_TEK_By_Id'Access,
           Get_Time            => Now_UTC'Unrestricted_Access,
           Algorithms          => Algorithms,
+          PQ_Policy           => PQ_Policy,
           others              => <>), Server_Pool.Handshakes);
 
       --  Handshake + data loop
@@ -434,27 +437,74 @@ begin
    --  Randomness: SPARKEntropy behind SPARKTLS.RBG (see entropy_random.ads).
    --  Started here, before the first draw, so a platform without usable
    --  jitter fails at start-up rather than in a handshake.
-   for I in 3 .. Ada.Command_Line.Argument_Count loop
-      if Ada.Command_Line.Argument (I) = "--non-fips" then
-         Algorithms := SPARKTLS.Non_FIPS;
-      end if;
-   end loop;
+   if Ada.Command_Line.Argument_Count < 2 then
+      Put_Line ("Usage: tls_blocking_server <cert.pem> <key.pem>" &
+                " [--identity <cert.pem> <key.pem>]..." &
+                " [--mtls <ca.pem>|--mtls-require <ca.pem>] [--staple <ocsp.der>]" &
+                " [--external-sign] [--external-sign-corrupt|--external-sign-refuse]" &
+                " [--pq=preferred|required|pure] [--non-fips]");
+      Ada.Command_Line.Set_Exit_Status (2);
+      return;
+   end if;
+
+   --  Validate all options upfront (fail closed on unknown flags or values,
+   --  such as typos like --pq=strict or missing arguments to --mtls-require).
+   declare
+      Idx : Positive := 3;
+   begin
+      while Idx <= Ada.Command_Line.Argument_Count loop
+         declare
+            Arg : constant String := Ada.Command_Line.Argument (Idx);
+         begin
+            if Arg = "--non-fips" then
+               Algorithms := SPARKTLS.Non_FIPS;
+               Idx := Idx + 1;
+            elsif Arg = "--pq=preferred" then
+               PQ_Policy := SPARKTLS.PQ_Preferred;
+               Idx := Idx + 1;
+            elsif Arg = "--pq=required" then
+               PQ_Policy := SPARKTLS.PQ_Required;
+               Idx := Idx + 1;
+            elsif Arg = "--pq=pure" then
+               PQ_Policy := SPARKTLS.PQ_Pure_Only;
+               Idx := Idx + 1;
+            elsif Arg = "--external-sign"
+              or else Arg = "--external-sign-corrupt"
+              or else Arg = "--external-sign-refuse"
+            then
+               Idx := Idx + 1;
+            elsif Arg = "--mtls" or else Arg = "--mtls-require" or else Arg = "--staple" then
+               if Idx + 1 > Ada.Command_Line.Argument_Count then
+                  Put_Line (Standard_Error, "Error: " & Arg & " requires an argument");
+                  Ada.Command_Line.Set_Exit_Status (2);
+                  return;
+               end if;
+               Idx := Idx + 2;
+            elsif Arg = "--identity" then
+               if Idx + 2 > Ada.Command_Line.Argument_Count then
+                  Put_Line (Standard_Error, "Error: --identity requires <cert.pem> <key.pem>");
+                  Ada.Command_Line.Set_Exit_Status (2);
+                  return;
+               end if;
+               Idx := Idx + 3;
+            else
+               Put_Line (Standard_Error, "Error: unrecognized option: " & Arg);
+               Ada.Command_Line.Set_Exit_Status (2);
+               return;
+            end if;
+         end;
+      end loop;
+   end;
+
    Entropy_Random.Init (Verbose => True, Mode => Algorithms);
    if SPARKTLS.RBG.Status /= SPARKTLS.RBG.Ready then
+      Ada.Command_Line.Set_Exit_Status (1);
       return;
    end if;
 
    SPARKTLS.Ticket_Keys.Initialize
      (Clock             => Now_UTC'Unrestricted_Access,
       Rotation_Interval => Get_TEK_Rotate_Secs);
-
-   if Ada.Command_Line.Argument_Count < 2 then
-      Put_Line ("Usage: tls_blocking_server <cert.pem> <key.pem>" &
-                " [--identity <cert.pem> <key.pem>]..." &
-                " [--mtls <ca.pem>] [--staple <ocsp.der>] [--external-sign]" &
-                " [--external-sign-corrupt|--external-sign-refuse] [--non-fips]");
-      return;
-   end if;
 
    Credentials.Load_Identity
      (Id,
@@ -563,7 +613,11 @@ begin
                          Ada.Command_Line.Argument (I + 1)
                          & (if MTLS_Require then ", REQUIRED)" else ")"));
             else
-               Put_Line ("Warning: failed to load trust store, mTLS disabled");
+               Put_Line (Standard_Error,
+                         "Error: failed to load mTLS trust store "
+                         & Ada.Command_Line.Argument (I + 1));
+               Ada.Command_Line.Set_Exit_Status (1);
+               return;
             end if;
          end;
       end if;
@@ -571,6 +625,9 @@ begin
 
    if Algorithms = SPARKTLS.Non_FIPS then
       Put_Line ("Algorithms: Non_FIPS");
+   end if;
+   if PQ_Policy /= SPARKTLS.PQ_Preferred then
+      Put_Line ("Post-Quantum Policy: " & PQ_Policy'Image);
    end if;
 
    Put_Line ("=== SPARKTLS Blocking Server ===");

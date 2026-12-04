@@ -13,8 +13,8 @@ with X509; use X509;
 package DER_Builder is
    use type N32;
 
-   --  Maximum buffer size for cert construction
-   Max_DER : constant := 8192;
+   --  Maximum buffer size for cert construction (ML-DSA-87 cert ~7.5 KB)
+   Max_DER : constant := 12288;
    subtype DER_Index is N32 range 0 .. Max_DER - 1;
    subtype DER_Buffer is Byte_Seq (DER_Index);
 
@@ -42,6 +42,13 @@ package DER_Builder is
      (16#2B#, 16#81#, 16#04#, 16#00#, 16#22#);
    OID_Ed25519          : constant Byte_Seq (0 .. 2) :=
      (16#2B#, 16#65#, 16#70#);
+   --  NIST FIPS 204 / RFC 9881 ML-DSA OIDs (2.16.840.1.101.3.4.3.{17,18,19})
+   OID_ML_DSA_44        : constant Byte_Seq (0 .. 8) :=
+     (16#60#, 16#86#, 16#48#, 16#01#, 16#65#, 16#03#, 16#04#, 16#03#, 16#11#);
+   OID_ML_DSA_65        : constant Byte_Seq (0 .. 8) :=
+     (16#60#, 16#86#, 16#48#, 16#01#, 16#65#, 16#03#, 16#04#, 16#03#, 16#12#);
+   OID_ML_DSA_87        : constant Byte_Seq (0 .. 8) :=
+     (16#60#, 16#86#, 16#48#, 16#01#, 16#65#, 16#03#, 16#04#, 16#03#, 16#13#);
 
    --  Signature algorithm OIDs
    OID_SHA256_With_ECDSA : constant Byte_Seq (0 .. 7) :=

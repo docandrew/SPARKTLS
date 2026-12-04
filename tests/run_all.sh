@@ -262,6 +262,43 @@ if echo "$SUITES" | grep -q "unit"; then
                     set -- $kp
                     [ -f "$1" ] && [ -f "$2" ] && run_unit "$t ($(basename "$2"))" bin/tests/$t "$1" "$2"
                 done ;;
+            test_post_quantum)
+                if [ -x bin/sparktls_cli ]; then
+                    PQ_TMP=$(mktemp -d)
+                    (
+                        set -e
+                        bin/sparktls_cli generate mldsa87 key to "$PQ_TMP/ca.key" >/dev/null
+                        bin/sparktls_cli create ca for "PQ Root CA" using "$PQ_TMP/ca.key" to "$PQ_TMP/ca.crt" valid-for 365 >/dev/null
+                        for a in mldsa44 mldsa65 mldsa87 p256; do
+                            bin/sparktls_cli generate "$a" key to "$PQ_TMP/$a.key" >/dev/null
+                            bin/sparktls_cli sign "$PQ_TMP/$a.key" with-ca "$PQ_TMP/ca.key" "$PQ_TMP/ca.crt" for localhost to "$PQ_TMP/$a.crt" valid-for 365 with-san localhost,127.0.0.1 >/dev/null
+                        done
+                        openssl genpkey -algorithm ML-DSA-87 -out "$PQ_TMP/int1.key" 2>/dev/null
+                        openssl req -new -key "$PQ_TMP/int1.key" -subj "/CN=PQ Int 1" -out "$PQ_TMP/int1.csr" 2>/dev/null
+                        printf "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n" > "$PQ_TMP/ca.ext"
+                        openssl x509 -req -in "$PQ_TMP/int1.csr" -CA "$PQ_TMP/ca.crt" -CAkey "$PQ_TMP/ca.key" -CAcreateserial -out "$PQ_TMP/int1.crt" -days 365 -extfile "$PQ_TMP/ca.ext" 2>/dev/null
+                        openssl genpkey -algorithm ML-DSA-87 -out "$PQ_TMP/int2.key" 2>/dev/null
+                        openssl req -new -key "$PQ_TMP/int2.key" -subj "/CN=PQ Int 2" -out "$PQ_TMP/int2.csr" 2>/dev/null
+                        openssl x509 -req -in "$PQ_TMP/int2.csr" -CA "$PQ_TMP/int1.crt" -CAkey "$PQ_TMP/int1.key" -CAcreateserial -out "$PQ_TMP/int2.crt" -days 365 -extfile "$PQ_TMP/ca.ext" 2>/dev/null
+                        openssl genpkey -algorithm ML-DSA-87 -out "$PQ_TMP/chain.key" 2>/dev/null
+                        openssl req -new -key "$PQ_TMP/chain.key" -subj "/CN=localhost" -out "$PQ_TMP/chain.csr" 2>/dev/null
+                        printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n" > "$PQ_TMP/leaf.ext"
+                        openssl x509 -req -in "$PQ_TMP/chain.csr" -CA "$PQ_TMP/int2.crt" -CAkey "$PQ_TMP/int2.key" -CAcreateserial -out "$PQ_TMP/leaf3.crt" -days 365 -extfile "$PQ_TMP/leaf.ext" 2>/dev/null
+                        cat "$PQ_TMP/leaf3.crt" "$PQ_TMP/int2.crt" "$PQ_TMP/int1.crt" > "$PQ_TMP/chain.crt"
+                    ); PQ_GEN_RC=$?
+                    if [ "$PQ_GEN_RC" -eq 0 ]; then
+                        run_unit "$t" bin/tests/$t "$PQ_TMP"
+                    elif [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
+                        echo "  FAIL  $t (PQ fixture generation failed with rc=$PQ_GEN_RC in CI)"
+                        FAILED=$((FAILED + 1))
+                    else
+                        echo "  WARN  $t: PQ fixture generation failed (OpenSSL 3.5+ required); running offline subset only"
+                        run_unit "$t" bin/tests/$t
+                    fi
+                    rm -rf "$PQ_TMP"
+                else
+                    run_unit "$t" bin/tests/$t
+                fi ;;
             *) run_unit "$t" bin/tests/$t ;;
         esac
     done

@@ -49,12 +49,19 @@ is
       declare
          Result : constant String := Buf (1 .. Len);
       begin
+         Buf.all := (others => Character'Val (0));
+         Line := (others => Character'Val (0));
+         pragma Inspection_Point (Buf, Line);
          Free (Buf);
          return Result;
       end;
    exception
       when others =>
+         Line := (others => Character'Val (0));
+         pragma Inspection_Point (Line);
          if Buf /= null then
+            Buf.all := (others => Character'Val (0));
+            pragma Inspection_Point (Buf);
             Free (Buf);
          end if;
          return "";
@@ -97,16 +104,20 @@ is
       OK        : out Boolean)
    is
       Cert_Text : constant String := Read_File (Cert_Path);
-      Key_Text  : constant String := Read_File (Key_Path);
+      Key_Text  : String := Read_File (Key_Path);
    begin
       Id := (others => <>);
       OK := False;
 
       if Cert_Text'Length = 0 or Key_Text'Length = 0 then
+         Key_Text := (others => Character'Val (0));
+         pragma Inspection_Point (Key_Text);
          return;
       end if;
 
       Load_Identity_PEM (Id, Cert_Text, Key_Text, OK);
+      Key_Text := (others => Character'Val (0));
+      pragma Inspection_Point (Key_Text);
    end Load_Identity;
 
    --  Load_Trust_Store: file I/O + PEM decode + per-cert Add_Root.

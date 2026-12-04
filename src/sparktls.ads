@@ -11,6 +11,7 @@ with X509.CRL;
 with SPARKTLSCrypto.RSA;
 with SPARKTLSCrypto.AES_GCM;
 with MLKEM.ML_KEM_768;
+with MLKEM.ML_KEM_1024;
 
 package SPARKTLS
   with SPARK_Mode => On
@@ -123,7 +124,7 @@ is
    --  Always 1 .. Max_Fragment + 256 (encrypted records).
    subtype Record_Frag_Len is N32 range 1 .. 16384 + 256;
 
-   Transcript_Capacity : constant N32 := 32768;  --  32 KB
+   Transcript_Capacity : constant N32 := 65536;  --  64 KB
    --  The reassembly buffer (SPARKTLS_Reassembly, Capacity) must equal this
    --  policy limit so that every Message_Bytes value is bounded by type.
    pragma Compile_Time_Error
@@ -133,7 +134,7 @@ is
    --  Size of the reusable RecordFlux handshake arena (one per Handshake_Pool slot).
    --  Must be large enough for the biggest handshake message we build or parse
    --  through RecordFlux; Max_HS_Msg is exactly that protocol bound.
-   RFLX_Arena_Size : constant N32 := 32768;
+   RFLX_Arena_Size : constant N32 := 65536;
    pragma Compile_Time_Error
      (RFLX_Arena_Size /= SPARKTLS_Reassembly.Max_HS_Msg,
       "RFLX_Arena_Size must equal SPARKTLS_Reassembly.Max_HS_Msg");
@@ -154,14 +155,13 @@ is
    --  blocks exist (Hashblocks_256/512) but SPARKNaCl needs a public
    --  streaming API with proper test coverage before we use it here.
    Max_Hostname_Len : constant := 255;
-   Max_Cert_DER_Len : constant N32 := 8192;
+   Max_Cert_DER_Len : constant N32 := 12288;
 
    --  Signature algorithm negotiation
-   --  RFC 8446 4.2.3 / RFC 5246 7.4.1.4.1 SignatureScheme, as an enum:
-   --  wire values convert exactly once at the parse/config boundaries
-   --  (Scheme_From_Wire; unknown -> Scheme_None) and interior code only
-   --  ever sees the enum. SHA-1 schemes (0x0201..0x0203) are deliberately
-   --  unrepresentable -- they map to Scheme_None at the boundary.
+   --  RFC 8446 4.2.3 / RFC 5246 7.4.1.4.1 / draft-ietf-tls-mldsa SignatureScheme,
+   --  as an enum: wire values convert exactly once at the parse/config boundaries
+   --  (Scheme_From_Wire; unknown -> Scheme_None) and interior code only ever sees
+   --  the enum. SHA-1 schemes (0x0201..0x0203) are deliberately unrepresentable.
    type Maybe_Sig_Scheme is
      (Scheme_None,
       Sig_RSA_PKCS1_SHA256,    --  0x0401
@@ -172,8 +172,14 @@ is
       Sig_RSA_PSS_SHA256,      --  0x0804
       Sig_RSA_PSS_SHA384,      --  0x0805
       Sig_RSA_PSS_SHA512,      --  0x0806
-      Sig_Ed25519);            --  0x0807
-   subtype Sig_Scheme is Maybe_Sig_Scheme range Sig_RSA_PKCS1_SHA256 .. Sig_Ed25519;
+      Sig_Ed25519,             --  0x0807
+      Sig_MLDSA_44,            --  0x0904 (TLS 1.3 only, FIPS 204)
+      Sig_MLDSA_65,            --  0x0905 (TLS 1.3 only, FIPS 204)
+      Sig_MLDSA_87);           --  0x0906 (TLS 1.3 only, FIPS 204)
+   subtype Sig_Scheme is Maybe_Sig_Scheme range Sig_RSA_PKCS1_SHA256 .. Sig_MLDSA_87;
+
+   function Is_PQ_Sig_Scheme (S : Maybe_Sig_Scheme) return Boolean
+   is (S in Sig_MLDSA_44 | Sig_MLDSA_65 | Sig_MLDSA_87);
 
    type Sig_Scheme_Wire_Type is array (Maybe_Sig_Scheme) of Unsigned_16;
 
@@ -187,11 +193,14 @@ is
       Sig_RSA_PSS_SHA256    => 16#0804#,
       Sig_RSA_PSS_SHA384    => 16#0805#,
       Sig_RSA_PSS_SHA512    => 16#0806#,
-      Sig_Ed25519           => 16#0807#];
+      Sig_Ed25519           => 16#0807#,
+      Sig_MLDSA_44          => 16#0904#,
+      Sig_MLDSA_65          => 16#0905#,
+      Sig_MLDSA_87          => 16#0906#];
 
    function Scheme_From_Wire (W : Unsigned_16) return Maybe_Sig_Scheme;
 
-   Max_Sig_Algos : constant := 16;
+   Max_Sig_Algos : constant := 24;
    subtype Sig_Algo_Index is Natural range 0 .. Max_Sig_Algos - 1;
    subtype Sig_Algo_Count is Natural range 0 .. Max_Sig_Algos;
 
@@ -295,17 +304,31 @@ is
    --  The type name predates the KEM group; "group" throughout means
    --  NamedGroup.
    type Maybe_ECDHE_Group is
-     (Group_None, Group_Secp256r1, Group_Secp384r1, Group_X25519, Group_X25519MLKEM768);
-   subtype ECDHE_Group is Maybe_ECDHE_Group range Group_Secp256r1 .. Group_X25519MLKEM768;
+     (Group_None,
+      Group_Secp256r1,
+      Group_Secp384r1,
+      Group_X25519,
+      Group_X25519MLKEM768,
+      Group_MLKEM768,
+      Group_MLKEM1024);
+   subtype ECDHE_Group is Maybe_ECDHE_Group range Group_Secp256r1 .. Group_MLKEM1024;
    --  The groups a TLS 1.2 ECDHE handshake may negotiate.
    subtype TLS12_ECDHE_Group is Maybe_ECDHE_Group range Group_Secp256r1 .. Group_X25519;
 
+   function Is_PQ_Group (G : Maybe_ECDHE_Group) return Boolean
+   is (G in Group_X25519MLKEM768 | Group_MLKEM768 | Group_MLKEM1024);
+
+   function Is_Pure_PQ_Group (G : Maybe_ECDHE_Group) return Boolean
+   is (G in Group_MLKEM768 | Group_MLKEM1024);
+
    --  RFC 8422 5.1.1: NamedGroup wire values; draft-ietf-tls-ecdhe-mlkem
-   --  section 3 for the hybrid.
-   Group_Secp256r1_Wire     : constant Unsigned_16 := 16#0017#;
-   Group_Secp384r1_Wire     : constant Unsigned_16 := 16#0018#;
-   Group_X25519_Wire        : constant Unsigned_16 := 16#001D#;
+   --  section 3 for the hybrid; draft-ietf-tls-mlkem for pure ML-KEM.
+   Group_Secp256r1_Wire      : constant Unsigned_16 := 16#0017#;
+   Group_Secp384r1_Wire      : constant Unsigned_16 := 16#0018#;
+   Group_X25519_Wire         : constant Unsigned_16 := 16#001D#;
    Group_X25519MLKEM768_Wire : constant Unsigned_16 := 16#11EC#;
+   Group_MLKEM768_Wire       : constant Unsigned_16 := 16#0201#;
+   Group_MLKEM1024_Wire      : constant Unsigned_16 := 16#0202#;
 
    type ECDHE_Group_Wire_Type is array (Maybe_ECDHE_Group) of Unsigned_16;
 
@@ -314,16 +337,24 @@ is
       Group_Secp256r1      => Group_Secp256r1_Wire,
       Group_Secp384r1      => Group_Secp384r1_Wire,
       Group_X25519         => Group_X25519_Wire,
-      Group_X25519MLKEM768 => Group_X25519MLKEM768_Wire];
+      Group_X25519MLKEM768 => Group_X25519MLKEM768_Wire,
+      Group_MLKEM768       => Group_MLKEM768_Wire,
+      Group_MLKEM1024      => Group_MLKEM1024_Wire];
 
    --  X25519MLKEM768 key-share layout (draft-ietf-tls-ecdhe-mlkem 3.1.3):
    --  client share = ML-KEM-768 encapsulation key (1184) || X25519 public
    --  key (32); server share = ML-KEM-768 ciphertext (1088) || X25519
    --  public key (32); shared secret = ML-KEM shared secret (32) || X25519
    --  shared secret (32). The ML-KEM part comes first in all three.
-   Hybrid_Client_Share_Len : constant N32 := 1184 + 32;
-   Hybrid_Server_Share_Len : constant N32 := 1088 + 32;
-   Hybrid_Shared_Len       : constant N32 := 32 + 32;
+   Hybrid_Client_Share_Len    : constant N32 := 1184 + 32;
+   Hybrid_Server_Share_Len    : constant N32 := 1088 + 32;
+   Hybrid_Shared_Len          : constant N32 := 32 + 32;
+   --  Pure ML-KEM key-share lengths (draft-ietf-tls-mlkem):
+   MLKEM768_Client_Share_Len  : constant N32 := 1184;
+   MLKEM768_Server_Share_Len  : constant N32 := 1088;
+   MLKEM1024_Client_Share_Len : constant N32 := 1568;
+   MLKEM1024_Server_Share_Len : constant N32 := 1568;
+   Max_Server_Key_Share_Len   : constant N32 := 1568;
 
    ----------------------------------------------------------------------------
    --  Group_From_Wire
@@ -364,6 +395,30 @@ is
 
    function Group_Allowed (Mode : FIPS_Mode; Group : Maybe_ECDHE_Group) return Boolean
    is (Mode = Non_FIPS or else Group /= Group_X25519);
+
+   --  Post-quantum security policy (one-knob opt-in).
+   --    PQ_Preferred: default; prefer PQ key exchange and ML-DSA auth with
+   --                  seamless classical fallback.
+   --    PQ_Required:  TLS 1.3 only; require PQ/hybrid KEX (X25519MLKEM768,
+   --                  MLKEM768, or MLKEM1024) and ML-DSA handshake auth,
+   --                  leaf, and intermediate certificates (legacy trust
+   --                  anchors permitted during PKI transition).
+   --    PQ_Pure_Only: TLS 1.3 only; require pure ML-KEM KEX (MLKEM768 or
+   --                  MLKEM1024, no X25519 hybrid) and ML-DSA across the
+   --                  entire chain including trust anchor and CRL/OCSP
+   --                  signers (zero ECC or RSA anywhere).
+   type Post_Quantum_Policy is (PQ_Preferred, PQ_Required, PQ_Pure_Only);
+
+   function Group_Allowed_For_PQ
+     (Policy : Post_Quantum_Policy; Group : Maybe_ECDHE_Group) return Boolean
+   is (case Policy is
+         when PQ_Preferred => True,
+         when PQ_Required  => Group = Group_None or else Is_PQ_Group (Group),
+         when PQ_Pure_Only => Group = Group_None or else Is_Pure_PQ_Group (Group));
+
+   function Sig_Scheme_Allowed_For_PQ
+     (Policy : Post_Quantum_Policy; Scheme : Maybe_Sig_Scheme) return Boolean
+   is (Policy = PQ_Preferred or else Is_PQ_Sig_Scheme (Scheme));
 
    type Connection_State is
      (Idle,
@@ -788,7 +843,10 @@ is
         | Sig_RSA_PSS_SHA512
         | Sig_ECDSA_P256_SHA256
         | Sig_ECDSA_P384_SHA384
-        | Sig_Ed25519)
+        | Sig_Ed25519
+        | Sig_MLDSA_44
+        | Sig_MLDSA_65
+        | Sig_MLDSA_87)
    with Ghost;
 
    --  RFC 8446 6: Error handling invariant.
@@ -1087,7 +1145,7 @@ is
    No_Slot             : constant Slot_Count := 0;
 
    Max_Pool_Size : constant := 8;
-   Max_Cert_DER  : constant := 8192;   --  max DER bytes per cert
+   Max_Cert_DER  : constant := 12288;  --  max DER bytes per cert (fits ML-DSA-87 + SANs)
 
    subtype Cert_DER_Buf is X509.Byte_Seq (0 .. X509.N32 (Max_Cert_DER) - 1);
 
@@ -1149,9 +1207,22 @@ is
    ----------------------------------------------------------------------------
 
    type Signing_Algorithm is
-     (Sign_Ed25519, Sign_ECDSA_P256, Sign_ECDSA_P384, Sign_RSA_PSS, Sign_None);
+     (Sign_Ed25519,
+      Sign_ECDSA_P256,
+      Sign_ECDSA_P384,
+      Sign_RSA_PSS,
+      Sign_MLDSA_44,
+      Sign_MLDSA_65,
+      Sign_MLDSA_87,
+      Sign_None);
 
-   Max_RSA_Key_Bytes : constant := 512;  --  RSA-4096
+   function Is_PQ_Signing_Algo (A : Signing_Algorithm) return Boolean
+   is (A in Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87);
+
+   Max_RSA_Key_Bytes  : constant := 512;   --  RSA-4096
+   Max_MLDSA_SK_Bytes : constant := 4896;  --  ML-DSA-87 expanded SK
+   Max_CV_Sig_Bytes   : constant := 4627;  --  ML-DSA-87 signature
+   Max_CV_Msg_Len     : constant := 8 + Max_CV_Sig_Bytes;
 
    --  Largest OCSP response handled in either direction: the client
    --  accepts a staple up to this size (a response with an embedded
@@ -1191,6 +1262,11 @@ is
       --  dQ, qInv (it always does for OpenSSL-generated keys). Signing
       --  is ~4x faster with it; without it the plain d exponent is used.
       RSA_CRT        : SPARKTLSCrypto.RSA.CRT_Params;
+      --  Expanded ML-DSA secret key (2560 / 4032 / 4896 bytes for ML-DSA-44 /
+      --  65 / 87). Expanded once at credential load so handshake signing does
+      --  not re-expand the public matrix A on every connection.
+      MLDSA_SK       : Byte_Seq (0 .. Max_MLDSA_SK_Bytes - 1) := (others => 0);
+      MLDSA_SK_Len   : N32 range 0 .. Max_MLDSA_SK_Bytes := 0;
 
       --  RFC 6066 8: OCSP response stapled for the leaf when a client asks
       --  (status_request) -- a CertificateEntry extension in TLS 1.3, the
@@ -1307,7 +1383,28 @@ is
        and then
          (for all I in 0 .. Max_Pool_Size - 1 =>
             Id.Ints (I).DER_Len <= X509.N32 (Max_Cert_DER))
-       and then (if Id.Sign_Algo = Sign_RSA_PSS then Id.RSA_Mod_Len in 64 .. 512));
+       and then (if Id.Sign_Algo = Sign_RSA_PSS then Id.RSA_Mod_Len in 64 .. 512)
+       and then (if Id.Has_Private_Key and then Id.Sign_Algo = Sign_MLDSA_44
+                 then Id.MLDSA_SK_Len = 2560)
+       and then (if Id.Has_Private_Key and then Id.Sign_Algo = Sign_MLDSA_65
+                 then Id.MLDSA_SK_Len = 4032)
+       and then (if Id.Has_Private_Key and then Id.Sign_Algo = Sign_MLDSA_87
+                 then Id.MLDSA_SK_Len = 4896));
+
+   --  True when Id's leaf and every configured intermediate carry ML-DSA
+   --  public keys and ML-DSA signatures (used for PQ_Pure_Only validation).
+   function Identity_Chain_Is_Pure_PQ (Id : Identity) return Boolean
+   is (Id.Has_Identity
+       and then Is_PQ_Signing_Algo (Id.Sign_Algo)
+       and then X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Id.Cert))
+       and then X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (Id.Cert))
+       and then Id.Int_Count <= Max_Pool_Size
+       and then
+         (for all I in 0 .. Id.Int_Count - 1 =>
+            not Id.Ints (I).Present
+            or else (X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Id.Ints (I).Cert))
+                     and then X509.Is_Post_Quantum_Algorithm
+                                (X509.Sig_Algorithm (Id.Ints (I).Cert)))));
 
    subtype Valid_Identity_Access is Identity_Access
    with Dynamic_Predicate => Identity_Valid (Valid_Identity_Access.all);
@@ -1439,6 +1536,21 @@ is
 
    subtype Ticket_Length is N32 range 0 .. Max_Ticket_Len;
 
+   --  Authentication provenance of a TLS 1.3 session / resumption ticket.
+   --    PQ_Auth_None   : classical peer authentication (or not yet known)
+   --    PQ_Auth_Hybrid : peer leaf key & CertificateVerify used ML-DSA
+   --                     (legacy trust anchor allowed under PQ_Required)
+   --    PQ_Auth_Pure   : entire peer certificate chain & CertificateVerify
+   --                     used ML-DSA (satisfies PQ_Pure_Only)
+   type PQ_Auth_Level is (PQ_Auth_None, PQ_Auth_Hybrid, PQ_Auth_Pure);
+
+   function PQ_Auth_Satisfies_Policy
+     (Policy : Post_Quantum_Policy; Level : PQ_Auth_Level) return Boolean
+   is (case Policy is
+         when PQ_Preferred => True,
+         when PQ_Required  => Level in PQ_Auth_Hybrid | PQ_Auth_Pure,
+         when PQ_Pure_Only => Level = PQ_Auth_Pure);
+
    type Session_Ticket is record
       Ticket                  : Byte_Seq (0 .. Max_Ticket_Len - 1) := (others => 0);
       Ticket_Len              : Ticket_Length := 0;
@@ -1450,8 +1562,16 @@ is
       Suite                   : Unsigned_16 := 0;       --  cipher suite
       Server_Name             : Hostname_Buf := (Len => 0, Data => (others => ' '));
       Resumption_Across_Names : Boolean := False;
+      Peer_Sig_Scheme         : Maybe_Sig_Scheme := Scheme_None;
+      PQ_Auth                 : PQ_Auth_Level := PQ_Auth_None;
+      Client_PQ_Auth          : PQ_Auth_Level := PQ_Auth_None;
       Valid                   : Boolean := False;
    end record;
+
+   function Ticket_Satisfies_PQ_Policy
+     (Policy : Post_Quantum_Policy; T : Session_Ticket) return Boolean
+   is (PQ_Auth_Satisfies_Policy (Policy, T.PQ_Auth)
+       and then (Policy = PQ_Preferred or else Is_PQ_Sig_Scheme (T.Peer_Sig_Scheme)));
 
    ----------------------------------------------------------------------------
    --  TLS 1.2 ticket encryption key (RFC 5077 4)
@@ -1780,6 +1900,9 @@ is
       Versions : Version_Policy := Allow_Both;  --  TLS version control
       --  Which algorithms may be negotiated; see FIPS_Mode.
       Algorithms : FIPS_Mode := FIPS;
+
+      --  Post-quantum transition policy; see Post_Quantum_Policy above.
+      PQ_Policy : Post_Quantum_Policy := PQ_Preferred;
 
       --  Client: preferred initial TLS 1.3 key_share group. Group_None keeps
       --  the default browser-like behavior: advertise X25519MLKEM768 (when
@@ -2124,11 +2247,24 @@ is
    --  but cannot tell two pools of the same size apart).
    ----------------------------------------------------------------------------
 
+   --  Validated intermediate certificate path indices (leaf's direct issuer at
+   --  index 0, ascending toward the trust anchor). Shared by Cert_Verify,
+   --  HS_Data, and Revocation so revocation always inspects the exact chain
+   --  that chain validation accepted.
+   Max_Validated_Chain_Ints : constant := 8;
+   type Validated_Int_Path is array (0 .. Max_Validated_Chain_Ints - 1) of Natural;
+
    type HS_Data is record
       Reasm          : SPARKTLS_Reassembly.Buffer;
       Peer_Leaf      : Pool_Entry;
       Peer_Ints      : Cert_Pool;
       Peer_Int_Count : Cert_Pool_Count := 0;
+      --  Validated chain path from Validate_Chain_Anchored (for TLS 1.2
+      --  deferred revocation check after CertificateStatus/ServerHelloDone).
+      Peer_Chain_Valid  : Boolean := False;
+      Peer_Anchor_Index : Natural := 0;
+      Peer_Int_Path     : Validated_Int_Path := (others => 0);
+      Peer_Int_Path_Len : Natural range 0 .. Max_Validated_Chain_Ints := 0;
       --  Stapled OCSP response for the leaf (RFC 8446 4.4.2.1 CertificateEntry
       --  status_request extension, or the TLS 1.2 CertificateStatus message).
       --  Len = 0: none. Too_Big: the server stapled something over
@@ -2181,6 +2317,12 @@ is
    subtype Hybrid_MLKEM_DK is MLKEM.ML_KEM_768.MLKEM_Decapsulation_Key;
    subtype Hybrid_MLKEM_EK is MLKEM.ML_KEM_768.MLKEM_Encapsulation_Key;
    subtype Hybrid_MLKEM_CT is MLKEM.ML_KEM_768.Ciphertext;
+   subtype MLKEM768_DK  is MLKEM.ML_KEM_768.MLKEM_Decapsulation_Key;
+   subtype MLKEM768_EK  is MLKEM.ML_KEM_768.MLKEM_Encapsulation_Key;
+   subtype MLKEM768_CT  is MLKEM.ML_KEM_768.Ciphertext;
+   subtype MLKEM1024_DK is MLKEM.ML_KEM_1024.MLKEM_Decapsulation_Key;
+   subtype MLKEM1024_EK is MLKEM.ML_KEM_1024.MLKEM_Encapsulation_Key;
+   subtype MLKEM1024_CT is MLKEM.ML_KEM_1024.Ciphertext;
 
    type KE_State is record
       Negotiated : Boolean := False;
@@ -2198,9 +2340,16 @@ is
       Hybrid_DK       : Hybrid_MLKEM_DK := (others => 0);
       Hybrid_Peer_EK  : Hybrid_MLKEM_EK := (others => 0);
       Hybrid_CT       : Hybrid_MLKEM_CT := (others => 0);
-      --  The shared secret: 32 bytes (X25519, P-256), 48 (P-384) or 64
-      --  (X25519MLKEM768), left-aligned; the key schedule takes the
-      --  slice its group defines.
+      --  Pure ML-KEM-768 and ML-KEM-1024 (draft-ietf-tls-mlkem)
+      MLKEM768_Key_DK   : MLKEM768_DK := (others => 0);
+      MLKEM768_Peer_EK  : MLKEM768_EK := (others => 0);
+      MLKEM768_Peer_CT  : MLKEM768_CT := (others => 0);
+      MLKEM1024_Key_DK  : MLKEM1024_DK := (others => 0);
+      MLKEM1024_Peer_EK : MLKEM1024_EK := (others => 0);
+      MLKEM1024_Peer_CT : MLKEM1024_CT := (others => 0);
+      --  The shared secret: 32 bytes (X25519, P-256, ML-KEM-768/1024),
+      --  48 (P-384) or 64 (X25519MLKEM768), left-aligned; the key schedule
+      --  takes the slice its group defines.
       Shared     : Bytes_64 := (others => 0);
    end record;
 
@@ -2339,6 +2488,11 @@ is
       --  no host_name entries.
       Peer_SNI : Hostname_Buf := (Len => 0, Data => (others => ' '));
 
+      --  PQ authentication provenance for the current handshake, sealed
+      --  into TLS 1.3 resumption tickets and restored on PSK resumption.
+      Local_PQ_Auth : PQ_Auth_Level := PQ_Auth_None;
+      Peer_PQ_Auth  : PQ_Auth_Level := PQ_Auth_None;
+
       --  Ephemeral key exchange (X25519, P-256, or P-384 ECDHE)
       Client_Random : Bytes_32 := (others => 0);
       Server_Random : Bytes_32 := (others => 0);
@@ -2349,22 +2503,26 @@ is
 
       --  Server-side: which groups did the client offer in key_share?
       --  (actual key exchange data present)
-      Client_Has_X25519           : Boolean := False;
-      Client_Has_P256             : Boolean := False;
-      Client_Has_P384             : Boolean := False;
-      Client_Has_X25519MLKEM768   : Boolean := False;
+      Client_Has_X25519             : Boolean := False;
+      Client_Has_P256               : Boolean := False;
+      Client_Has_P384               : Boolean := False;
+      Client_Has_X25519MLKEM768     : Boolean := False;
+      Client_Has_MLKEM768           : Boolean := False;
+      Client_Has_MLKEM1024          : Boolean := False;
       --  TLS 1.3 client sent the key_share extension at all. This is
       --  distinct from Client_Has_*: an empty key_share vector can be
       --  HRR-recoverable, while an absent key_share extension is a
       --  missing_extension error.
-      Client_Saw_Key_Share        : Boolean := False;
+      Client_Saw_Key_Share          : Boolean := False;
       --  Which groups did the client offer in supported_groups?
       --  (may not have key_share data  triggers HRR if preferred)
-      Client_Saw_Supported_Groups : Boolean := False;
-      Client_Supports_X25519      : Boolean := False;
+      Client_Saw_Supported_Groups   : Boolean := False;
+      Client_Supports_X25519        : Boolean := False;
       Client_Supports_X25519MLKEM768 : Boolean := False;
-      Client_Supports_P256        : Boolean := False;
-      Client_Supports_P384        : Boolean := False;
+      Client_Supports_MLKEM768      : Boolean := False;
+      Client_Supports_MLKEM1024     : Boolean := False;
+      Client_Supports_P256          : Boolean := False;
+      Client_Supports_P384          : Boolean := False;
       --  Server-side: the ClientHello carried status_request (RFC 6066 8)
       --  with status_type ocsp, so the identity's staple (if any) is sent.
       Client_Wants_Staple         : Boolean := False;
@@ -2800,7 +2958,15 @@ is
        or else
          (HC.KE.Curve = Group_X25519MLKEM768
           and then (HC.Client_Has_X25519MLKEM768
-                    or else HC.Client_Supports_X25519MLKEM768)))
+                    or else HC.Client_Supports_X25519MLKEM768))
+       or else
+         (HC.KE.Curve = Group_MLKEM768
+          and then (HC.Client_Has_MLKEM768
+                    or else HC.Client_Supports_MLKEM768))
+       or else
+         (HC.KE.Curve = Group_MLKEM1024
+          and then (HC.Client_Has_MLKEM1024
+                    or else HC.Client_Supports_MLKEM1024)))
    with Ghost;
 
    --  ----- RFC 8446 4.1.4 HelloRetryRequest at most once -----------
@@ -2960,7 +3126,9 @@ is
        --  unsupported_extension -- BoGo ExtendedMasterSecret-TLS12-Client.
        --  The condition MUST track Offer_EMS exactly; if one changes so
        --  must the other.
-       or else (Tag = 16#0017# and then HC.Cfg.Versions /= TLS_1_3_Only)
+       or else (Tag = 16#0017#
+                and then HC.Cfg.Versions /= TLS_1_3_Only
+                and then HC.Cfg.PQ_Policy = PQ_Preferred)
        --  RFC 6066 8 status_request: emitted iff Cfg.Request_OCSP_Staple
        --  (see Offer_Staple in Build_Client_Hello); same coupling rule.
        or else (Tag = 16#0005# and then HC.Cfg.Request_OCSP_Staple));
@@ -3260,6 +3428,12 @@ is
    --  Empty string if no ALPN or not yet negotiated.
    function Get_ALPN (S : Session) return String;
 
+   --  Post-quantum session inspection (meaningful after Handshake_Done).
+   function Get_Key_Exchange_Group (S : Session) return Maybe_ECDHE_Group;
+   function Get_Signature_Scheme (S : Session) return Maybe_Sig_Scheme;
+   function Is_Post_Quantum (S : Session) return Boolean;
+   function Is_Pure_Post_Quantum (S : Session) return Boolean;
+
    --  Zero the connection's key material: application traffic keys, IVs
    --  and counters, the application traffic secrets they are re-derived
    --  from on KeyUpdate, the resumption master secret, the exporter
@@ -3430,6 +3604,12 @@ private
 
       --  Negotiated cipher suite (wire value from ServerHello)
       Negotiated_Suite : Supported_Suite := Suite_None;
+      --  Negotiated key exchange group and server handshake signature scheme
+      --  (captured before HC is scrubbed at handshake completion).
+      Negotiated_Group      : Maybe_ECDHE_Group := Group_None;
+      Negotiated_Sig_Scheme : Maybe_Sig_Scheme := Scheme_None;
+      Local_PQ_Auth         : PQ_Auth_Level := PQ_Auth_None;
+      Peer_PQ_Auth          : PQ_Auth_Level := PQ_Auth_None;
 
       --  Peer certificate valid (copied from HC before free)
       Peer_Cert_Valid : Boolean := False;
@@ -3665,5 +3845,27 @@ private
 
    function Get_ALPN (S : Session) return String
    is (S.Negotiated_ALPN.Data (1 .. S.Negotiated_ALPN.Len));
+
+   function Get_Key_Exchange_Group (S : Session) return Maybe_ECDHE_Group
+   is (S.Negotiated_Group);
+
+   function Get_Signature_Scheme (S : Session) return Maybe_Sig_Scheme
+   is (S.Negotiated_Sig_Scheme);
+
+   function Is_Post_Quantum (S : Session) return Boolean
+   is (S.Version = TLS_1_3
+       and then Is_PQ_Group (S.Negotiated_Group)
+       and then Is_PQ_Sig_Scheme (S.Negotiated_Sig_Scheme));
+
+   function Is_Pure_Post_Quantum (S : Session) return Boolean
+   is (S.Version = TLS_1_3
+       and then Is_Pure_PQ_Group (S.Negotiated_Group)
+       and then Is_PQ_Sig_Scheme (S.Negotiated_Sig_Scheme)
+       and then (if S.Role = Role_Client
+                 then S.Peer_PQ_Auth = PQ_Auth_Pure
+                 else S.Local_PQ_Auth = PQ_Auth_Pure
+                      and then (if S.Peer_Cert_Valid
+                                then S.Peer_PQ_Auth = PQ_Auth_Pure
+                                else True)));
 
 end SPARKTLS;

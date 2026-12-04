@@ -48,37 +48,47 @@ The `show` and `verify` commands accept certificates as either PEM or raw DER.
 
 Key generation supports:
 
-- `ed25519`
-- `p256`
-- `p384`
+- **Post-Quantum (FIPS 204 ML-DSA, RFC 9881 PKCS#8):**
+  - `mldsa44` (NIST Level 2)
+  - `mldsa65` (NIST Level 3; aliases: `post-quantum`, `pq`; default for `devcert`)
+  - `mldsa87` (NIST Level 5; used for `create pki` root CA)
+- **Classical:**
+  - `ed25519`
+  - `p256` (default for `devcert-classical`)
+  - `p384`
 
-Certificate parsing and verification may recognize additional public key and
-signature algorithms through the underlying SPARKx509/SPARKTLS code, but the
-CLI's key generation path is limited to the algorithms above.
+ML-DSA private keys are written in RFC 9881 `seed` form by default (32-byte
+seed). Use `as seed`, `as expanded`, or `as both` on `generate` to select a
+specific RFC 9881 encoding. All three forms are accepted when loading keys.
 
 ## Commands
 
 ### Generate a Private Key
 
 ```sh
-sparktls_cli generate <algo> key to <file>
+sparktls_cli generate <algo> key to <file> [as seed|expanded|both]
 ```
 
-Example:
+Examples:
 
 ```sh
-sparktls_cli generate p256 key to server.key
+sparktls_cli generate mldsa65 key to server.key
+sparktls_cli generate post-quantum key to server.key
+sparktls_cli generate mldsa87 key to ca.key as both
+sparktls_cli generate p256 key to legacy.key
 ```
 
 ### Generate a Development Certificate
 
 ```sh
 sparktls_cli devcert <name> to <key-file> <cert-file> [options]
+sparktls_cli devcert-classical <name> to <key-file> <cert-file> [options]
 ```
 
 Options:
 
-- `algo <ed25519|p256|p384>`: key algorithm, default `p256`
+- `algo <mldsa44|mldsa65|mldsa87|post-quantum|pq|ed25519|p256|p384>`:
+  key algorithm (`devcert` defaults to `mldsa65`; `devcert-classical` defaults to `p256`)
 - `valid-for <days>`: validity period, default `365`
 - `with-san <n1,n2,...>`: extra DNS names or IPv4 addresses
 
@@ -86,10 +96,27 @@ Options:
 subject alternative names. The certificate is self-signed and intended as a
 development trust anchor.
 
-Example:
+Examples:
 
 ```sh
 sparktls_cli devcert localhost to server.key server.crt
+sparktls_cli devcert-classical localhost to legacy.key legacy.crt
+```
+
+### Create a Post-Quantum PKI (One Command)
+
+```sh
+sparktls_cli create pki for <name> in <dir> [options]
+```
+
+Creates `<dir>/ca.key` + `<dir>/ca.crt` (ML-DSA-87 root CA) and
+`<dir>/server.key` + `<dir>/server.crt` (ML-DSA-65 leaf signed by the CA),
+and prints ready-to-run `tls_blocking_server` and `tls_fetch` commands.
+
+Example:
+
+```sh
+sparktls_cli create pki for localhost in ./pq-pki
 ```
 
 ### Create a Self-Signed Certificate
@@ -176,30 +203,32 @@ sparktls_cli show server.crt --brief
 ### Verify a Certificate Chain
 
 ```sh
-sparktls_cli verify <cert.pem|cert.der> --ca <ca.pem|ca.der> [--ca <int.pem|int.der>] [--host <name>]
+sparktls_cli verify <cert.pem|cert.der> --ca <ca.pem|ca.der> [--ca <int.pem|int.der>] [--host <name>] [require-pq]
 ```
 
 Provide the end-entity certificate first, followed by one or more issuer
 certificates with `--ca`. The order of `--ca` certificates should follow the
 chain from the leaf issuer toward the trust anchor. Use `--host` to check the
-leaf certificate's subject alternative names.
+leaf certificate's subject alternative names, and add `require-pq` to require
+post-quantum ML-DSA keys and signatures across every certificate in the chain.
 
-Example:
+Examples:
 
 ```sh
 sparktls_cli verify server.crt --ca ca.crt --host localhost
+sparktls_cli verify server.crt --ca ca.crt --host localhost require-pq
 ```
 
-## Example Local CA Workflow
+## Example Local Post-Quantum CA Workflow
 
 ```sh
-sparktls_cli generate p256 key to ca.key
-sparktls_cli create ca for "Local Test CA" using ca.key to ca.crt valid-for 3650
+sparktls_cli generate mldsa87 key to ca.key
+sparktls_cli create ca for "Local PQ CA" using ca.key to ca.crt valid-for 3650
 
-sparktls_cli generate p256 key to server.key
+sparktls_cli generate mldsa65 key to server.key
 sparktls_cli sign server.key with-ca ca.key ca.crt for localhost to server.crt with-san localhost,127.0.0.1
 
-sparktls_cli verify server.crt --ca ca.crt --host localhost
+sparktls_cli verify server.crt --ca ca.crt --host localhost require-pq
 ```
 
 ## Exit Status

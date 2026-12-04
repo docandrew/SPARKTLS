@@ -111,6 +111,8 @@ is
                   end loop Collect;
 
                   if Result.Oversize then
+                     B64_Buf := (others => Character'Val (0));
+                     pragma Inspection_Point (B64_Buf);
                      return;
                   end if;
 
@@ -140,6 +142,7 @@ is
                               for I in 0 .. Got - 1 loop
                                  Result.DER (X509.N32 (I)) := X509.Byte (DER (N32 (I)));
                               end loop;
+                              Sanitize (DER);
                               Result.DER_Len := X509.N32 (Got);
                               Result.OK := True;
                            end;
@@ -147,6 +150,8 @@ is
                      end;
                   end if;
 
+                  B64_Buf := (others => Character'Val (0));
+                  pragma Inspection_Point (B64_Buf);
                   return;
                end if;
 

@@ -45,6 +45,11 @@ with SPARKTLS.Key_Schedule;
 with SPARKTLS.Key_Schedule_12;
 with MLKEM;
 with MLKEM.ML_KEM_768;
+with MLKEM.ML_KEM_1024;
+with MLDSA;
+with MLDSA.ML_DSA_44;
+with MLDSA.ML_DSA_65;
+with MLDSA.ML_DSA_87;
 
 procedure ACVP_Wrapper is
 
@@ -563,6 +568,217 @@ procedure ACVP_Wrapper is
       end if;
    end ML_KEM;
 
+   procedure ML_KEM_1024_Op (Op : String; Args : Arg_Array) is
+      use MLKEM.ML_KEM_1024;
+   begin
+      if Op = "keyGen" then
+         declare
+            Seed : constant MLKEM.Byte_Seq := To_KEM (Args (2).all);
+            Key  : MLKEM_Key;
+         begin
+            MLKEM_KeyGen (MLKEM.Bytes_32 (Seed (0 .. 31)), MLKEM.Bytes_32 (Seed (32 .. 63)), Key);
+            Reply2 (From_KEM (Key.EK), From_KEM (Key.DK));
+         end;
+      elsif Op = "encap" then
+         declare
+            EK : constant MLKEM_Encapsulation_Key := To_KEM (Args (2).all);
+            M  : constant MLKEM.Bytes_32 := To_KEM (Args (3).all);
+            K  : MLKEM.Bytes_32;
+            C  : Ciphertext;
+         begin
+            MLKEM_Encaps (EK, M, K, C);
+            Reply2 (From_KEM (C), From_KEM (K));
+         end;
+      elsif Op = "decap" then
+         declare
+            DK : constant MLKEM_Decapsulation_Key := To_KEM (Args (2).all);
+            C  : constant Ciphertext := To_KEM (Args (3).all);
+            K  : MLKEM.Bytes_32;
+         begin
+            MLKEM_Decaps (C, DK, K);
+            Reply1 (From_KEM (K));
+         end;
+      elsif Op = "encapKeyCheck" then
+         Reply1 (Flag (Args (2)'Length = 1568
+                       and then EK_Valid_For_Encaps (To_KEM (Args (2).all))));
+      elsif Op = "decapKeyCheck" then
+         Reply1 (Flag (Args (2)'Length = 3168
+                       and then DK_Valid_For_Decaps (To_KEM (Args (2).all))));
+      else
+         raise Protocol_Error with "ML-KEM-1024 op " & Op;
+      end if;
+   end ML_KEM_1024_Op;
+
+   function To_DSA (B : Byte_Seq) return MLDSA.Byte_Seq is
+      R : MLDSA.Byte_Seq (0 .. MLDSA.I32 (B'Length) - 1);
+   begin
+      for I in R'Range loop
+         R (I) := MLDSA.Byte (B (B'First + N32 (I)));
+      end loop;
+      return R;
+   end To_DSA;
+
+   function From_DSA (B : MLDSA.Byte_Seq) return Byte_Seq is
+      R : Byte_Seq (0 .. N32 (B'Length) - 1);
+   begin
+      for I in R'Range loop
+         R (I) := Byte (B (B'First + MLDSA.I32 (I)));
+      end loop;
+      return R;
+   end From_DSA;
+
+   procedure ML_DSA_Op (Variant : Natural; Op : String; Args : Arg_Array) is
+   begin
+      if Op = "keyGen" then
+         declare
+            Seed : constant MLDSA.Bytes_32 := To_DSA (Args (2).all);
+         begin
+            case Variant is
+               when 44 =>
+                  declare
+                     PK : MLDSA.ML_DSA_44.Public_Key;
+                     SK : MLDSA.ML_DSA_44.Secret_Key;
+                  begin
+                     MLDSA.ML_DSA_44.KeyGen_Internal (Seed, PK, SK);
+                     Reply2 (From_DSA (PK), From_DSA (SK));
+                  end;
+               when 65 =>
+                  declare
+                     PK : MLDSA.ML_DSA_65.Public_Key;
+                     SK : MLDSA.ML_DSA_65.Secret_Key;
+                  begin
+                     MLDSA.ML_DSA_65.KeyGen_Internal (Seed, PK, SK);
+                     Reply2 (From_DSA (PK), From_DSA (SK));
+                  end;
+               when others =>
+                  declare
+                     PK : MLDSA.ML_DSA_87.Public_Key;
+                     SK : MLDSA.ML_DSA_87.Secret_Key;
+                  begin
+                     MLDSA.ML_DSA_87.KeyGen_Internal (Seed, PK, SK);
+                     Reply2 (From_DSA (PK), From_DSA (SK));
+                  end;
+            end case;
+         end;
+      elsif Op = "sigGen" then
+         declare
+            Rnd    : constant MLDSA.Bytes_32 := To_DSA (Args (4).all);
+            Use_Mu : constant Boolean := Args (6)'Length = 64;
+            OK     : Boolean := False;
+         begin
+            case Variant is
+               when 44 =>
+                  declare
+                     SK  : constant MLDSA.ML_DSA_44.Secret_Key := To_DSA (Args (2).all);
+                     Sig : MLDSA.ML_DSA_44.Signature;
+                  begin
+                     if Use_Mu then
+                        MLDSA.ML_DSA_44.Sign_Mu (SK, MLDSA.Bytes_64 (To_DSA (Args (6).all)), Rnd, Sig, OK);
+                     else
+                        MLDSA.ML_DSA_44.Sign_Internal (SK, To_DSA (Args (3).all), Rnd, Sig, OK);
+                     end if;
+                     if not OK then
+                        raise Protocol_Error with "ML-DSA-44 sigGen failed";
+                     end if;
+                     Reply1 (From_DSA (Sig));
+                  end;
+               when 65 =>
+                  declare
+                     SK  : constant MLDSA.ML_DSA_65.Secret_Key := To_DSA (Args (2).all);
+                     Sig : MLDSA.ML_DSA_65.Signature;
+                  begin
+                     if Use_Mu then
+                        MLDSA.ML_DSA_65.Sign_Mu (SK, MLDSA.Bytes_64 (To_DSA (Args (6).all)), Rnd, Sig, OK);
+                     else
+                        MLDSA.ML_DSA_65.Sign_Internal (SK, To_DSA (Args (3).all), Rnd, Sig, OK);
+                     end if;
+                     if not OK then
+                        raise Protocol_Error with "ML-DSA-65 sigGen failed";
+                     end if;
+                     Reply1 (From_DSA (Sig));
+                  end;
+               when others =>
+                  declare
+                     SK  : constant MLDSA.ML_DSA_87.Secret_Key := To_DSA (Args (2).all);
+                     Sig : MLDSA.ML_DSA_87.Signature;
+                  begin
+                     if Use_Mu then
+                        MLDSA.ML_DSA_87.Sign_Mu (SK, MLDSA.Bytes_64 (To_DSA (Args (6).all)), Rnd, Sig, OK);
+                     else
+                        MLDSA.ML_DSA_87.Sign_Internal (SK, To_DSA (Args (3).all), Rnd, Sig, OK);
+                     end if;
+                     if not OK then
+                        raise Protocol_Error with "ML-DSA-87 sigGen failed";
+                     end if;
+                     Reply1 (From_DSA (Sig));
+                  end;
+            end case;
+         end;
+      elsif Op = "sigVer" then
+         declare
+            Use_Mu : constant Boolean := Args (6)'Length = 64;
+            Valid  : Boolean := False;
+         begin
+            case Variant is
+               when 44 =>
+                  if Args (2)'Length = Natural (MLDSA.ML_DSA_44.Public_Key_Bytes)
+                    and then Args (4)'Length = Natural (MLDSA.ML_DSA_44.Signature_Bytes)
+                  then
+                     declare
+                        PK  : constant MLDSA.ML_DSA_44.Public_Key := To_DSA (Args (2).all);
+                        Sig : constant MLDSA.ML_DSA_44.Signature := To_DSA (Args (4).all);
+                     begin
+                        if Use_Mu then
+                           Valid := MLDSA.ML_DSA_44.Verify_Mu
+                             (PK, MLDSA.Bytes_64 (To_DSA (Args (6).all)), Sig);
+                        else
+                           Valid := MLDSA.ML_DSA_44.Verify_Internal
+                             (PK, To_DSA (Args (3).all), Sig);
+                        end if;
+                     end;
+                  end if;
+               when 65 =>
+                  if Args (2)'Length = Natural (MLDSA.ML_DSA_65.Public_Key_Bytes)
+                    and then Args (4)'Length = Natural (MLDSA.ML_DSA_65.Signature_Bytes)
+                  then
+                     declare
+                        PK  : constant MLDSA.ML_DSA_65.Public_Key := To_DSA (Args (2).all);
+                        Sig : constant MLDSA.ML_DSA_65.Signature := To_DSA (Args (4).all);
+                     begin
+                        if Use_Mu then
+                           Valid := MLDSA.ML_DSA_65.Verify_Mu
+                             (PK, MLDSA.Bytes_64 (To_DSA (Args (6).all)), Sig);
+                        else
+                           Valid := MLDSA.ML_DSA_65.Verify_Internal
+                             (PK, To_DSA (Args (3).all), Sig);
+                        end if;
+                     end;
+                  end if;
+               when others =>
+                  if Args (2)'Length = Natural (MLDSA.ML_DSA_87.Public_Key_Bytes)
+                    and then Args (4)'Length = Natural (MLDSA.ML_DSA_87.Signature_Bytes)
+                  then
+                     declare
+                        PK  : constant MLDSA.ML_DSA_87.Public_Key := To_DSA (Args (2).all);
+                        Sig : constant MLDSA.ML_DSA_87.Signature := To_DSA (Args (4).all);
+                     begin
+                        if Use_Mu then
+                           Valid := MLDSA.ML_DSA_87.Verify_Mu
+                             (PK, MLDSA.Bytes_64 (To_DSA (Args (6).all)), Sig);
+                        else
+                           Valid := MLDSA.ML_DSA_87.Verify_Internal
+                             (PK, To_DSA (Args (3).all), Sig);
+                        end if;
+                     end;
+                  end if;
+            end case;
+            Reply1 (Flag (Valid));
+         end;
+      else
+         raise Protocol_Error with "ML-DSA op " & Op;
+      end if;
+   end ML_DSA_Op;
+
    ----------------------------------------------------------------------------
    --  getConfig: the algorithms acvptool may send (offline it only needs the
    --  names; an online registration would carry the full capabilities).
@@ -585,7 +801,10 @@ procedure ACVP_Wrapper is
      "{""algorithm"":""RSA"",""mode"":""sigVer"",""revision"":""FIPS186-5""}," &
      "{""algorithm"":""EDDSA"",""mode"":""sigVer"",""revision"":""1.0""}," &
      "{""algorithm"":""ML-KEM"",""mode"":""keyGen"",""revision"":""FIPS203""}," &
-     "{""algorithm"":""ML-KEM"",""mode"":""encapDecap"",""revision"":""FIPS203""}" &
+     "{""algorithm"":""ML-KEM"",""mode"":""encapDecap"",""revision"":""FIPS203""}," &
+     "{""algorithm"":""ML-DSA"",""mode"":""keyGen"",""revision"":""FIPS204""}," &
+     "{""algorithm"":""ML-DSA"",""mode"":""sigGen"",""revision"":""FIPS204""}," &
+     "{""algorithm"":""ML-DSA"",""mode"":""sigVer"",""revision"":""FIPS204""}" &
      "]";
 
    ----------------------------------------------------------------------------
@@ -660,6 +879,14 @@ procedure ACVP_Wrapper is
                        and then Ed25519_Verify (A (3), A (4), A (5))));
       elsif Starts (Cmd, "ML-KEM-768/") then
          ML_KEM (After (Cmd, "ML-KEM-768/"), Args);
+      elsif Starts (Cmd, "ML-KEM-1024/") then
+         ML_KEM_1024_Op (After (Cmd, "ML-KEM-1024/"), Args);
+      elsif Starts (Cmd, "ML-DSA-44/") then
+         ML_DSA_Op (44, After (Cmd, "ML-DSA-44/"), Args);
+      elsif Starts (Cmd, "ML-DSA-65/") then
+         ML_DSA_Op (65, After (Cmd, "ML-DSA-65/"), Args);
+      elsif Starts (Cmd, "ML-DSA-87/") then
+         ML_DSA_Op (87, After (Cmd, "ML-DSA-87/"), Args);
       else
          raise Protocol_Error with "unsupported command " & Cmd;
       end if;

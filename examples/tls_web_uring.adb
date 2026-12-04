@@ -517,7 +517,7 @@ procedure TLS_Web_Uring is
                  and then Now - Conns (I).Opened_At > Handshake_Timeout
                then
                   Begin_Close (I, "handshake timeout");
-               elsif Conns (I).State in Ready | Closing
+               elsif Conns (I).State in Ready | Sending | Closing
                  and then Now - Conns (I).Last_Activity > Idle_Timeout
                then
                   Begin_Close (I, "idle timeout");

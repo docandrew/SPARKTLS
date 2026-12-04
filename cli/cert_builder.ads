@@ -35,7 +35,7 @@ package Cert_Builder is
       Subject     : DN;
       Issuer      : DN;             --  = Subject for self-signed
       Key         : Key_Util.Private_Key;  --  signing key
-      SPKI        : X509.Byte_Seq (0 .. 255) := (others => 0);  --  subject's SPKI
+      SPKI        : X509.Byte_Seq (0 .. Key_Util.Max_SPKI_DER - 1) := (others => 0);
       SPKI_Len    : X509.N32 := 0;
       Is_CA       : Boolean := False;
       Has_EKU_Server_Auth : Boolean := False;

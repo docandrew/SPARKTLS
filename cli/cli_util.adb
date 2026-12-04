@@ -260,6 +260,9 @@ package body CLI_Util is
          when X509.Algo_EC_P256          => return "EC P-256";
          when X509.Algo_EC_P384          => return "EC P-384";
          when X509.Algo_EC_Ed25519       => return "EC Ed25519";
+         when X509.Algo_ML_DSA_44        => return "ML-DSA-44";
+         when X509.Algo_ML_DSA_65        => return "ML-DSA-65";
+         when X509.Algo_ML_DSA_87        => return "ML-DSA-87";
          when X509.Algo_Unknown          => return "Unknown";
       end case;
    end Algo_Name;
@@ -284,6 +287,12 @@ package body CLI_Util is
             return "EC P-384 (384 bits)";
          when X509.Algo_EC_Ed25519 =>
             return "Ed25519 (256 bits)";
+         when X509.Algo_ML_DSA_44 =>
+            return "ML-DSA-44 (1312 bytes, NIST Level 2) [Post-Quantum]";
+         when X509.Algo_ML_DSA_65 =>
+            return "ML-DSA-65 (1952 bytes, NIST Level 3) [Post-Quantum]";
+         when X509.Algo_ML_DSA_87 =>
+            return "ML-DSA-87 (2592 bytes, NIST Level 5) [Post-Quantum]";
          when others =>
             return Algo_Name (Algo) & " (" &
                    Bits (Bits'First + 1 .. Bits'Last) & " bits)";

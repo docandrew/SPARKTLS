@@ -190,12 +190,17 @@ UNSUPPORTED_SKIPS=(
   'ConflictingVersionNegotiation'
   # CBC ciphers (AEAD-only by design — RFC 7366 / Lucky13)
   '*_CBC_*' 'MaxCBCPadding' 'CBCRecordSplitting*'
-  # Post-quantum: X25519MLKEM768 is implemented (draft-ietf-tls-ecdhe-mlkem)
-  # and on by default; pure MLKEM1024 (draft-ietf-tls-mlkem) and the
-  # pre-standard Kyber hybrid are not. The NotEnabledByDefault cases assert
-  # BoringSSL's opposite default policy.
-  '*MLKEM1024*' '*Kyber*' 
+  # Post-quantum: X25519MLKEM768, MLKEM768, and MLKEM1024 are implemented
+  # (draft-ietf-tls-ecdhe-mlkem, draft-ietf-tls-mlkem) and on by default.
+  # The pre-standard Kyber hybrid is not implemented; NotEnabledByDefault
+  # asserts BoringSSL's opposite default policy; the three multi-curve
+  # MLKEM1024 placement cases expect key_share prediction from an arbitrary
+  # multi-curve -curves list (SPARKTLS's dual share is X25519MLKEM768 + classical).
+  '*Kyber*'
   'PostQuantumNotEnabledByDefaultInClients' 'TwoMLKEMs'
+  'NotJustMLKEMKeyShare-MLKEM1024'
+  'MLKEMKeyShareIncludedSecond-MLKEM1024'
+  'MLKEMKeyShareIncludedThird-MLKEM1024'
   # ClientHelloPadding requires a 512-byte ClientHello (RFC 7685 F5 fix);
   # with the hybrid share on by default ours is ~1.5 KB and needs no padding.
   'ClientHelloPadding'
@@ -262,10 +267,9 @@ UNSUPPORTED_SKIPS=(
   '*TicketCallback*' 'Server-DDoS-*'
   '*EarlyCallback*' '*SRTP*' '*TLSUnique*' 'TLS-HintMismatch-*'
   'Peek-*' 'ShimSendAlert-*'
-  # Pure ML-KEM-1024 groups and the pre-standard Kyber hybrid are not
-  # implemented; the NotEnabledByDefault cases assert BoringSSL's default
-  # policy (post-quantum off), the opposite of ours.
-  'PostQuantum*' '*MLKEM1024*' '*Kyber*'
+  # The pre-standard Kyber hybrid is not implemented; PostQuantum* asserts
+  # BoringSSL's default policy (post-quantum off), the opposite of ours.
+  'PostQuantum*' '*Kyber*'
   # BoringSSL compliance profiles exercise policy knobs we do not expose.
   'Compliance-*'
   # Active GREASE emission is intentionally out of scope. SPARKTLS keeps
@@ -331,8 +335,15 @@ UNSUPPORTED_SKIPS=(
   # implemented -- these are excluded for that reason, not because rekeying
   # is unsupported.
   '*KeyUpdate*DTLS*' 'KeyUpdate-*-DTLS'
-  # PQ signatures (ML-DSA not in scope)
-  '*ML-DSA*'
+  # PQ signatures: ML-DSA-44/65/87 ARE implemented (draft-ietf-tls-mldsa) and
+  # enabled by default for TLS 1.3 (all 48 BoGo ML-DSA sign/verify/negotiate/
+  # invalid-sig/TLS12-rejection cases run and pass). Only the BoringSSL-default-
+  # off VerifyDefault-TLS13 cases (same policy difference as Ed25519) and
+  # TLS 1.2 client-auth decline (empty Certificate per RFC 5246 7.4.6 vs
+  # BoringSSL's handshake_failure abort) remain skipped.
+  '*-VerifyDefault-ML-DSA-*-TLS13'
+  'Client-Sign-ML-DSA-*-TLS12'
+  'Client-SignDefault-ML-DSA-*-TLS12'
   # SHA-1 / legacy RSA-PKCS1 / MD5-SHA1 sig schemes (deprecated).
   # SPARKTLS signs with RSA-PSS, ECDSA P-256/P-384, and Ed25519.
   

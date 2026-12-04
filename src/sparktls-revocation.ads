@@ -107,7 +107,9 @@ is
       Now          : in     X509.Date_Time;
       Allow_SHA1   : in     Boolean;
       Skew_Seconds : in     Natural;
-      Result       :    out Revocation_Result)
+      Result       :    out Revocation_Result;
+      Require_PQ   : in     Boolean := False;
+      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred)
    with Pre => Leaf_DER'First = 0
                and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
                and X509.Spans_Valid (Leaf, Leaf_DER'Last)
@@ -136,7 +138,9 @@ is
       CRL          : in     X509.CRL.CRL_View;
       Now          : in     X509.Date_Time;
       Skew_Seconds : in     Natural;
-      Result       :    out Revocation_Result)
+      Result       :    out Revocation_Result;
+      Require_PQ   : in     Boolean := False;
+      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred)
    with Pre => Leaf_DER'First = 0
                and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
                and X509.Spans_Valid (Leaf, Leaf_DER'Last)
@@ -172,7 +176,9 @@ is
       Root_Count   : in     Natural;
       Now          : in     X509.Date_Time;
       Skew_Seconds : in     Natural;
-      Result       :    out Revocation_Result)
+      Result       :    out Revocation_Result;
+      Require_PQ   : in     Boolean := False;
+      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred)
    with Pre => Leaf_DER'First = 0
                and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
                and X509.Spans_Valid (Leaf, Leaf_DER'Last)
@@ -207,22 +213,28 @@ is
    --  so a chain with intermediates needs their CRLs attached; a staple
    --  alone only ever speaks for the leaf.
    procedure Evaluate
-     (Policy        : in     Revocation_Policy;
-      Staple_Asked  : in     Boolean;
-      Allow_SHA1    : in     Boolean;
-      Skew_Seconds  : in     Natural;
-      CRLs          : in     CRL_Store_Access;
-      Now           : in     X509.Date_Time;
-      Leaf_DER      : in     X509.Byte_Seq;
-      Leaf          : in     X509.Certificate;
-      Ints          : in     Cert_Pool;
-      Int_Count     : in     Natural;
-      Roots         : in     Root_Pool;
-      Root_Count    : in     Natural;
-      Stapled       : in     X509.Byte_Seq;
-      Stapled_Len   : in     X509.N32;
-      Stapled_Too_Big : in   Boolean;
-      Verdict       :    out Decision)
+     (Policy              : in     Revocation_Policy;
+      Staple_Asked        : in     Boolean;
+      Allow_SHA1          : in     Boolean;
+      Skew_Seconds        : in     Natural;
+      CRLs                : in     CRL_Store_Access;
+      Now                 : in     X509.Date_Time;
+      Leaf_DER            : in     X509.Byte_Seq;
+      Leaf                : in     X509.Certificate;
+      Ints                : in     Cert_Pool;
+      Int_Count           : in     Natural;
+      Roots               : in     Root_Pool;
+      Root_Count          : in     Natural;
+      Stapled             : in     X509.Byte_Seq;
+      Stapled_Len         : in     X509.N32;
+      Stapled_Too_Big     : in     Boolean;
+      Verdict             :    out Decision;
+      Require_PQ          : in     Boolean := False;
+      PQ_Policy           : in     Post_Quantum_Policy := PQ_Preferred;
+      Use_Validated_Chain : in     Boolean := False;
+      Validated_Anchor    : in     Natural := 0;
+      Validated_Ints      : in     Validated_Int_Path := (others => 0);
+      Validated_Int_Len   : in     Natural := 0)
    with Pre => Leaf_DER'First = 0
                and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
                and X509.Spans_Valid (Leaf, Leaf_DER'Last)
@@ -231,7 +243,14 @@ is
                and Stapled'First = 0
                and Stapled'Last = Max_OCSP_Response - 1
                and Stapled_Len <= Max_OCSP_Response
-               and Skew_Seconds <= 86_400;
+               and Skew_Seconds <= 86_400
+               and (if Use_Validated_Chain then
+                      Validated_Anchor < Root_Count
+                      and then Roots (Validated_Anchor).Present
+                      and then Validated_Int_Len <= Max_Validated_Chain_Ints
+                      and then (for all K in 0 .. Validated_Int_Len - 1 =>
+                                  Validated_Ints (K) < Int_Count
+                                  and then Ints (Validated_Ints (K)).Present));
 
    ----------------------------------------------------------------------------
    --  Time helpers (public for tests)

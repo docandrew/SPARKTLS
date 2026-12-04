@@ -185,8 +185,27 @@ private
    --  Identity must be present, trust store and clock
    --  must be present if certificate checking is enabled.
    ----------------------------------------------------------------------------
+   function Has_PQ_Server_Identity (Cfg : Config; Pure : Boolean) return Boolean
+   is (Cfg.Select_Identity /= null
+       or else (if Pure then Identity_Chain_Is_Pure_PQ (Cfg.Local.all)
+                else Is_PQ_Signing_Algo (Cfg.Local.Sign_Algo))
+       or else (Cfg.Identities /= null
+                and then (for some I in 1 .. Cfg.Identities.Count =>
+                            Cfg.Identities.Items (I) /= null
+                            and then Cfg.Identities.Items (I).Has_Identity
+                            and then (if Pure
+                                      then Identity_Chain_Is_Pure_PQ (Cfg.Identities.Items (I).all)
+                                      else Is_PQ_Signing_Algo (Cfg.Identities.Items (I).Sign_Algo)))));
+
    function Server_Config_Can_Start (Cfg : Config) return Boolean
    is (Cfg.Local.Has_Identity
+       and then (Cfg.PQ_Policy = PQ_Preferred
+                 or else (Cfg.Versions /= TLS_1_2_Only
+                          and then Cfg.Offer_Post_Quantum
+                          and then Has_PQ_Server_Identity (Cfg, Cfg.PQ_Policy = PQ_Pure_Only)
+                          and then (Cfg.Verify_Sig_Algo_Count = 0
+                                    or else (for all J in 0 .. Cfg.Verify_Sig_Algo_Count - 1 =>
+                                               Is_PQ_Sig_Scheme (Cfg.Verify_Sig_Algos (J))))))
        and then
          (not Cfg.Request_Client_Cert
           or else Cfg.Skip_Verify

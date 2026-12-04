@@ -42,6 +42,8 @@ begin
      (R_Out'Address, Interfaces.C.size_t (R_Out'Length));
    Ctgrind.Make_Defined
      (S_Out'Address, Interfaces.C.size_t (S_Out'Length));
+   Ctgrind.Make_Defined
+     (OK'Address, Interfaces.C.size_t (OK'Size / 8));
    Ctgrind.Use_Output
      (R_Out'Address, Interfaces.C.size_t (R_Out'Length));
    Ctgrind.Use_Output

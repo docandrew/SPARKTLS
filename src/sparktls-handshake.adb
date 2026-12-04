@@ -31,7 +31,7 @@ is
       Msg_Len := 0;
       OK := False;
 
-      if Data'Length < 4 or Data'Length > Max_Record_Plaintext then
+      if Data'Length < 4 or Data'Length > Max_HS_Msg then
          return;
       end if;
 
@@ -183,6 +183,21 @@ is
                      return A;
                   end if;
 
+               when Sign_MLDSA_44 =>
+                  if A = Sig_MLDSA_44 then
+                     return A;
+                  end if;
+
+               when Sign_MLDSA_65 =>
+                  if A = Sig_MLDSA_65 then
+                     return A;
+                  end if;
+
+               when Sign_MLDSA_87 =>
+                  if A = Sig_MLDSA_87 then
+                     return A;
+                  end if;
+
                when Sign_None =>
                   null;
             end case;
@@ -287,6 +302,21 @@ is
                Sig := (others => 0);
                return;
             end if;
+         when Sig_MLDSA_44 =>
+            if S_Len /= 2420 then
+               Sig := (others => 0);
+               return;
+            end if;
+         when Sig_MLDSA_65 =>
+            if S_Len /= 3309 then
+               Sig := (others => 0);
+               return;
+            end if;
+         when Sig_MLDSA_87 =>
+            if S_Len /= 4627 then
+               Sig := (others => 0);
+               return;
+            end if;
          when Sig_RSA_PKCS1_SHA256 | Sig_RSA_PKCS1_SHA384 | Sig_RSA_PKCS1_SHA512
             | Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512 =>
             if S_Len /= Id.RSA_Mod_Len then
@@ -302,5 +332,86 @@ is
       Sig_Len := S_Len;
       Sig_OK := True;
    end Invoke_Signer;
+
+   ----------------------------------------------------------------------------
+   --  SP 800-56A Rev. 3 5.6.1.2.2 ephemeral EC scalar generation [1, n - 1]
+   ----------------------------------------------------------------------------
+
+   function Scalar_In_Range (S, Order : Byte_Seq) return Boolean
+   with
+     Global => null,
+     Pre    => S'First = 0 and then Order'First = 0 and then S'Length = Order'Length
+               and then S'Length in 32 | 48
+   is
+      NZ      : U32 := 0;
+      Decided : U32 := 0;
+      Less    : U32 := 0;
+      Lt, Gt  : U32;
+   begin
+      for I in S'Range loop
+         NZ := NZ or U32 (S (I));
+         Lt := Boolean'Pos (S (I) < Order (I));
+         Gt := Boolean'Pos (S (I) > Order (I));
+         Less := Less or ((1 - Decided) and Lt);
+         Decided := Decided or Lt or Gt;
+      end loop;
+      return NZ /= 0 and then Less /= 0;
+   end Scalar_In_Range;
+
+   procedure Draw_P256_Scalar (SK : out Bytes_32; OK : out Boolean) is
+      P256_N : constant Bytes_32 :=
+        (16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#00#, 16#00#, 16#00#, 16#00#,
+         16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#,
+         16#BC#, 16#E6#, 16#FA#, 16#AD#, 16#A7#, 16#17#, 16#9E#, 16#84#,
+         16#F3#, 16#B9#, 16#CA#, 16#C2#, 16#FC#, 16#63#, 16#25#, 16#51#);
+      Cand    : Bytes_32 := (others => 0);
+      Rand_OK : Boolean;
+   begin
+      SK := (others => 0);
+      OK := False;
+      for Attempt in 1 .. 32 loop
+         Draw (Byte_Seq (Cand), Rand_OK);
+         if not Rand_OK then
+            Sanitize (Cand);
+            return;
+         end if;
+         if Scalar_In_Range (Byte_Seq (Cand), Byte_Seq (P256_N)) then
+            SK := Cand;
+            Sanitize (Cand);
+            OK := True;
+            return;
+         end if;
+      end loop;
+      Sanitize (Cand);
+   end Draw_P256_Scalar;
+
+   procedure Draw_P384_Scalar (SK : out Bytes_48; OK : out Boolean) is
+      P384_N : constant Bytes_48 :=
+        (16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#,
+         16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#,
+         16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#,
+         16#C7#, 16#63#, 16#4D#, 16#81#, 16#F4#, 16#37#, 16#2D#, 16#DF#,
+         16#58#, 16#1A#, 16#0D#, 16#B2#, 16#48#, 16#B0#, 16#A7#, 16#7A#,
+         16#EC#, 16#EC#, 16#19#, 16#6A#, 16#CC#, 16#C5#, 16#29#, 16#73#);
+      Cand    : Bytes_48 := (others => 0);
+      Rand_OK : Boolean;
+   begin
+      SK := (others => 0);
+      OK := False;
+      for Attempt in 1 .. 32 loop
+         Draw (Byte_Seq (Cand), Rand_OK);
+         if not Rand_OK then
+            Sanitize (Cand);
+            return;
+         end if;
+         if Scalar_In_Range (Byte_Seq (Cand), Byte_Seq (P384_N)) then
+            SK := Cand;
+            Sanitize (Cand);
+            OK := True;
+            return;
+         end if;
+      end loop;
+      Sanitize (Cand);
+   end Draw_P384_Scalar;
 
 end SPARKTLS.Handshake;

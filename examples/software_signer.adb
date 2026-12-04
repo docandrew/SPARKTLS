@@ -1,5 +1,6 @@
 with Interfaces; use Interfaces;
 with SPARKTLS.Credentials;
+with SPARKTLS.RBG;
 with Entropy_Random;
 with SPARKTLS.External_Signing;
 with SPARKTLSCrypto.RSA;
@@ -7,7 +8,10 @@ with SPARKTLSCrypto.P256.ECDSA;
 with SPARKTLSCrypto.P384.ECDSA;
 with SPARKTLSCrypto.RFC6979;
 with SPARKTLSCrypto.Ed25519;
-with Entropy_Random;
+with MLDSA;
+with MLDSA.ML_DSA_44;
+with MLDSA.ML_DSA_65;
+with MLDSA.ML_DSA_87;
 
 package body Software_Signer is
 
@@ -29,13 +33,17 @@ package body Software_Signer is
       Sig_Len :    out N32;
       Status  :    out Sign_Status)
    is
+      use type SPARKTLS.RBG.RBG_Status;
       pragma Unreferenced (Id);   --  one key here; a multi-identity signer would match Id.Cert
       OK : Boolean := False;
    begin
       Sig := (others => 0);
       Sig_Len := 0;
       Status := Failed;
-      if not Loaded or else Refuse then
+      if not Loaded
+        or else Refuse
+        or else SPARKTLS.RBG.Status /= SPARKTLS.RBG.Ready
+      then
          return;
       end if;
 
@@ -43,6 +51,9 @@ package body Software_Signer is
          when Sig_Ed25519 =>
             --  PureEdDSA: the message, never a digest. An empty message is
             --  never a TLS input; refuse rather than sign it.
+            if Key_Id.Sign_Algo /= Sign_Ed25519 then
+               return;
+            end if;
             declare
                SM : Byte_Seq (0 .. Message'Length + 63);
                M  : constant Byte_Seq (0 .. Message'Length - 1) := Message;
@@ -57,6 +68,9 @@ package body Software_Signer is
             end;
 
          when Sig_ECDSA_P256_SHA256 =>
+            if Key_Id.Sign_Algo /= Sign_ECDSA_P256 then
+               return;
+            end if;
             declare
                H     : Bytes_32;
                K     : Bytes_32;
@@ -96,6 +110,9 @@ package body Software_Signer is
             end;
 
          when Sig_ECDSA_P384_SHA384 =>
+            if Key_Id.Sign_Algo /= Sign_ECDSA_P384 then
+               return;
+            end if;
             declare
                H     : SPARKNaCl.Bytes_48;
                K     : SPARKNaCl.Bytes_48;
@@ -133,6 +150,9 @@ package body Software_Signer is
             end;
 
          when Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512 =>
+            if Key_Id.Sign_Algo /= Sign_RSA_PSS then
+               return;
+            end if;
             declare
                H_Len : constant N32 := Digest'Length;
                Alg   : constant SPARKTLSCrypto.RSA.PSS_Hash :=
@@ -167,6 +187,9 @@ package body Software_Signer is
             end;
 
          when Sig_RSA_PKCS1_SHA256 | Sig_RSA_PKCS1_SHA384 | Sig_RSA_PKCS1_SHA512 =>
+            if Key_Id.Sign_Algo /= Sign_RSA_PSS then
+               return;
+            end if;
             declare
                H_Len  : constant N32 := Digest'Length;
                M_Hash : Byte_Seq (0 .. 63) := (others => 0);
@@ -190,6 +213,126 @@ package body Software_Signer is
                if OK then
                   Sig (Sig'First .. Sig'First + O_Len - 1) := Out_S (0 .. O_Len - 1);
                   Sig_Len := O_Len;
+               end if;
+            end;
+
+         when Sig_MLDSA_44 =>
+            if Key_Id.Sign_Algo /= Sign_MLDSA_44 then
+               return;
+            end if;
+            declare
+               SK_M  : MLDSA.ML_DSA_44.Secret_Key;
+               Msg_M : MLDSA.Byte_Seq (0 .. MLDSA.I32 (Message'Length) - 1);
+               Rnd_B : Bytes_32 := (others => 0);
+               Rnd_M : MLDSA.Bytes_32;
+               Out_S : MLDSA.ML_DSA_44.Signature;
+            begin
+               if Key_Id.MLDSA_SK_Len /= 2560
+                 or else Message'Length = 0
+                 or else Sig'Length < 2420
+               then
+                  return;
+               end if;
+               Entropy_Random.Random (Byte_Seq (Rnd_B));
+               for I in SK_M'Range loop
+                  SK_M (I) := MLDSA.Byte (Key_Id.MLDSA_SK (N32 (I)));
+               end loop;
+               for I in Message'Range loop
+                  Msg_M (MLDSA.I32 (I - Message'First)) := MLDSA.Byte (Message (I));
+               end loop;
+               for I in Rnd_M'Range loop
+                  Rnd_M (I) := MLDSA.Byte (Rnd_B (N32 (I)));
+               end loop;
+               MLDSA.ML_DSA_44.Sign
+                 (SK_M, Msg_M, MLDSA.ML_DSA_44.Empty_Context, Rnd_M, Out_S, OK);
+               MLDSA.Sanitize (SK_M);
+               MLDSA.Sanitize (Rnd_M);
+               Sanitize (Byte_Seq (Rnd_B));
+               if OK then
+                  for I in Out_S'Range loop
+                     Sig (Sig'First + N32 (I)) := Byte (Out_S (I));
+                  end loop;
+                  Sig_Len := 2420;
+               end if;
+            end;
+
+         when Sig_MLDSA_65 =>
+            if Key_Id.Sign_Algo /= Sign_MLDSA_65 then
+               return;
+            end if;
+            declare
+               SK_M  : MLDSA.ML_DSA_65.Secret_Key;
+               Msg_M : MLDSA.Byte_Seq (0 .. MLDSA.I32 (Message'Length) - 1);
+               Rnd_B : Bytes_32 := (others => 0);
+               Rnd_M : MLDSA.Bytes_32;
+               Out_S : MLDSA.ML_DSA_65.Signature;
+            begin
+               if Key_Id.MLDSA_SK_Len /= 4032
+                 or else Message'Length = 0
+                 or else Sig'Length < 3309
+               then
+                  return;
+               end if;
+               Entropy_Random.Random (Byte_Seq (Rnd_B));
+               for I in SK_M'Range loop
+                  SK_M (I) := MLDSA.Byte (Key_Id.MLDSA_SK (N32 (I)));
+               end loop;
+               for I in Message'Range loop
+                  Msg_M (MLDSA.I32 (I - Message'First)) := MLDSA.Byte (Message (I));
+               end loop;
+               for I in Rnd_M'Range loop
+                  Rnd_M (I) := MLDSA.Byte (Rnd_B (N32 (I)));
+               end loop;
+               MLDSA.ML_DSA_65.Sign
+                 (SK_M, Msg_M, MLDSA.ML_DSA_65.Empty_Context, Rnd_M, Out_S, OK);
+               MLDSA.Sanitize (SK_M);
+               MLDSA.Sanitize (Rnd_M);
+               Sanitize (Byte_Seq (Rnd_B));
+               if OK then
+                  for I in Out_S'Range loop
+                     Sig (Sig'First + N32 (I)) := Byte (Out_S (I));
+                  end loop;
+                  Sig_Len := 3309;
+               end if;
+            end;
+
+         when Sig_MLDSA_87 =>
+            if Key_Id.Sign_Algo /= Sign_MLDSA_87 then
+               return;
+            end if;
+            declare
+               SK_M  : MLDSA.ML_DSA_87.Secret_Key;
+               Msg_M : MLDSA.Byte_Seq (0 .. MLDSA.I32 (Message'Length) - 1);
+               Rnd_B : Bytes_32 := (others => 0);
+               Rnd_M : MLDSA.Bytes_32;
+               Out_S : MLDSA.ML_DSA_87.Signature;
+            begin
+               if Key_Id.MLDSA_SK_Len /= 4896
+                 or else Message'Length = 0
+                 or else Sig'Length < 4627
+               then
+                  return;
+               end if;
+               Entropy_Random.Random (Byte_Seq (Rnd_B));
+               for I in SK_M'Range loop
+                  SK_M (I) := MLDSA.Byte (Key_Id.MLDSA_SK (N32 (I)));
+               end loop;
+               for I in Message'Range loop
+                  Msg_M (MLDSA.I32 (I - Message'First)) := MLDSA.Byte (Message (I));
+               end loop;
+               for I in Rnd_M'Range loop
+                  Rnd_M (I) := MLDSA.Byte (Rnd_B (N32 (I)));
+               end loop;
+               MLDSA.ML_DSA_87.Sign
+                 (SK_M, Msg_M, MLDSA.ML_DSA_87.Empty_Context, Rnd_M, Out_S, OK);
+               MLDSA.Sanitize (SK_M);
+               MLDSA.Sanitize (Rnd_M);
+               Sanitize (Byte_Seq (Rnd_B));
+               if OK then
+                  for I in Out_S'Range loop
+                     Sig (Sig'First + N32 (I)) := Byte (Out_S (I));
+                  end loop;
+                  Sig_Len := 4627;
                end if;
             end;
 

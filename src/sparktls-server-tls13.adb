@@ -171,7 +171,7 @@ is
        Server_Active (S)
        and then Plaintext'First = 0
        and then Plaintext'Last in 0 .. N32 (Transcript_Capacity) - 2
-       and then S.HC.Server_HS.Counter <= Unsigned_64'Last - 2,
+       and then S.HC.Server_HS.Counter <= Unsigned_64'Last - 4,
      Post =>
        (if Emitted
         then
@@ -381,11 +381,15 @@ is
       S.HC.Client_Has_P256 := False;
       S.HC.Client_Has_P384 := False;
       S.HC.Client_Has_X25519MLKEM768 := False;
+      S.HC.Client_Has_MLKEM768 := False;
+      S.HC.Client_Has_MLKEM1024 := False;
       S.HC.Client_Saw_Supported_Groups := False;
       S.HC.Client_Supports_X25519 := False;
       S.HC.Client_Supports_P256 := False;
       S.HC.Client_Supports_P384 := False;
       S.HC.Client_Supports_X25519MLKEM768 := False;
+      S.HC.Client_Supports_MLKEM768 := False;
+      S.HC.Client_Supports_MLKEM1024 := False;
       S.HC.Client_Wants_Staple := False;
       S.HC.CH_Ext_Hash := 0;
       S.HC.CH_Ext_Count := 0;
@@ -889,11 +893,14 @@ is
       Rejected : out Boolean;
       Result   : out Action)
    is
-      PSK         : Bytes_48;
-      PSK_Len     : N32;
-      Suite       : Unsigned_16;
-      Client_Auth : Boolean;
-      Found       : Boolean;
+      PSK             : Bytes_48;
+      PSK_Len         : N32;
+      Suite           : Unsigned_16;
+      Client_Auth     : Boolean;
+      Ticket_Sig      : Maybe_Sig_Scheme;
+      Ticket_PQ_Auth  : PQ_Auth_Level;
+      Ticket_Cli_PQ   : PQ_Auth_Level;
+      Found           : Boolean;
    begin
       Rejected := False;
       Result := OK;
@@ -902,6 +909,9 @@ is
       PSK_Len := 0;
       Suite := 0;
       Client_Auth := False;
+      Ticket_Sig := Scheme_None;
+      Ticket_PQ_Auth := PQ_Auth_None;
+      Ticket_Cli_PQ := PQ_Auth_None;
 
       --  Stateless RFC 5077: the offered identity IS the sealed ticket.
       --  Read the TEK id it names (first 4 bytes), fetch that key from the
@@ -951,11 +961,14 @@ is
                      --  error.
                      SPARKTLS.Tickets.Hash_Server_Name (S.HC.Peer_SNI, Cur_SNI);
                      if Plain.Across_Names or else Cur_SNI = Plain.SNI_Hash then
-                        PSK         := Plain.Secret;
-                        PSK_Len     := Plain.Secret_Len;
-                        Suite       := Plain.Suite;
-                        Client_Auth := Plain.Client_Auth;
-                        Found       := True;
+                        PSK            := Plain.Secret;
+                        PSK_Len        := Plain.Secret_Len;
+                        Suite          := Plain.Suite;
+                        Client_Auth    := Plain.Client_Auth;
+                        Ticket_Sig     := Plain.Peer_Sig_Scheme;
+                        Ticket_PQ_Auth := Plain.PQ_Auth;
+                        Ticket_Cli_PQ  := Plain.Client_PQ_Auth;
+                        Found          := True;
 
                         --  RFC 8446 4.2.11: the server MUST validate the
                         --  ticket age against the time since issue. On a
@@ -1010,6 +1023,23 @@ is
       --  4.2.11 lets us) and fall through to a full handshake, which will
       --  request and verify the client certificate.
       if Found and then Cfg.Require_Client_Cert and then not Client_Auth then
+         Found := False;
+      end if;
+
+      --  Under PQ_Required / PQ_Pure_Only, decline any ticket whose original
+      --  handshake did not satisfy this listener's PQ authentication policy
+      --  (both server auth and, when mTLS is required, client auth).
+      if Found
+        and then (not PQ_Auth_Satisfies_Policy (Cfg.PQ_Policy, Ticket_PQ_Auth)
+                  or else (Cfg.PQ_Policy /= PQ_Preferred
+                           and then not Is_PQ_Sig_Scheme (Ticket_Sig)))
+      then
+         Found := False;
+      end if;
+      if Found
+        and then Cfg.Require_Client_Cert
+        and then not PQ_Auth_Satisfies_Policy (Cfg.PQ_Policy, Ticket_Cli_PQ)
+      then
          Found := False;
       end if;
 
@@ -1089,6 +1119,9 @@ is
             S.HC.Using_PSK := True;
             S.HC.PSK.Value := PSK;
             S.HC.PSK.Value_Len := PSK_Len;
+            S.HC.Negotiated_Sig_Algo := Ticket_Sig;
+            S.HC.Local_PQ_Auth := Ticket_PQ_Auth;
+            S.HC.Peer_PQ_Auth := Ticket_Cli_PQ;
          else
             --  BoringSSL convention: emit decrypt_error (alert 51 =
             --  Certificate_Verify_Failed in our codes) on binder fail.
@@ -1118,6 +1151,15 @@ is
 
          when Sign_RSA_PSS =>
             return Scheme in Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512;
+
+         when Sign_MLDSA_44 =>
+            return Scheme = Sig_MLDSA_44;
+
+         when Sign_MLDSA_65 =>
+            return Scheme = Sig_MLDSA_65;
+
+         when Sign_MLDSA_87 =>
+            return Scheme = Sig_MLDSA_87;
 
          when Sign_None =>
             return False;
@@ -1245,30 +1287,24 @@ is
       Result    : out Action;
       Emitted   : out Boolean)
    is
+      Total   : constant N32 := N32 (Plaintext'Length);
+      Pos     : N32 := 0;
+      Chunk   : N32;
       Enc_Out : N32;
    begin
       Append_Transcript (S.HC, Plaintext);
 
-      if Plaintext'Length <= Max_Fragment then
-         Records.Build_Encrypted_Record
-           (Plaintext  => Plaintext,
-            Inner_Type => 16#16#,
-            Keys       => S.HC.Server_HS,
-            Output     => S.Output,
-            Bytes_Out  => Enc_Out);
+      while Pos < Total loop
+         pragma Loop_Invariant (Pos in 0 .. Total);
+         pragma Loop_Invariant (Server_Active (S));
+         pragma Loop_Invariant (S.State = S.State'Loop_Entry);
+         pragma Loop_Invariant (S.Role = S.Role'Loop_Entry);
+         pragma Loop_Invariant (S.Negotiated_Suite = S.Negotiated_Suite'Loop_Entry);
+         pragma Loop_Variant (Increases => Pos);
 
-         if Enc_Out = 0 then
-            Enter_Error_State (S, Insufficient_Buffer);
-            Result := Error_Alert;
-            Emitted := False;
-         else
-            Result := OK;
-            Emitted := True;
-         end if;
-      else
-         pragma Assert (Plaintext'Last >= N32 (Max_Fragment));
+         Chunk := N32'Min (N32 (Max_Fragment), Total - Pos);
          Records.Build_Encrypted_Record
-           (Plaintext  => Plaintext (0 .. N32 (Max_Fragment) - 1),
+           (Plaintext  => Plaintext (Pos .. Pos + Chunk - 1),
             Inner_Type => 16#16#,
             Keys       => S.HC.Server_HS,
             Output     => S.Output,
@@ -1280,24 +1316,11 @@ is
             Emitted := False;
             return;
          end if;
+         Pos := Pos + Chunk;
+      end loop;
 
-         pragma Assert (S.HC.Server_HS.Counter <= Unsigned_64'Last - 1);
-         Records.Build_Encrypted_Record
-           (Plaintext  => Plaintext (N32 (Max_Fragment) .. Plaintext'Last),
-            Inner_Type => 16#16#,
-            Keys       => S.HC.Server_HS,
-            Output     => S.Output,
-            Bytes_Out  => Enc_Out);
-
-         if Enc_Out = 0 then
-            Enter_Error_State (S, Insufficient_Buffer);
-            Result := Error_Alert;
-            Emitted := False;
-         else
-            Result := OK;
-            Emitted := True;
-         end if;
-      end if;
+      Result := OK;
+      Emitted := True;
    end Append_And_Encrypt_Server_HS_Fragmented;
 
    --  Certificate message (RFC 8446 4.4.2): leaf + intermediates from the
@@ -1341,18 +1364,14 @@ is
          Result        => Cert_Buf,
          Len           => Cert_Len);
 
-      if Cert_Len = 0
-        or else Cert_Len >= Transcript_Capacity
-        or else Cert_Len > 2 * Max_Fragment
-      then
+      if Cert_Len = 0 or else Cert_Len >= Transcript_Capacity then
          Enter_Error_State (S, Internal_Error);
          Result := Error_Alert;
          return;
       end if;
 
       pragma Assert (Cert_Len < Transcript_Capacity);
-      pragma Assert (Cert_Len <= 2 * Max_Fragment);
-      pragma Assert (S.HC.Server_HS.Counter <= Unsigned_64'Last - 2);
+      pragma Assert (S.HC.Server_HS.Counter <= Unsigned_64'Last - 4);
       Append_And_Encrypt_Server_HS_Fragmented
         (S         => S,
          D         => D,
@@ -1382,9 +1401,10 @@ is
       --  Derived, not threaded: H_Len from the negotiated suite makes the
       --  width Pre of the chosen transcript hash discharge locally, as the
       --  comment below always claimed.
-      H_Len   : constant N32 := Hash_Len (S.HC.Neg);
-      CV_Hash : Byte_Seq (0 .. H_Len - 1);
-      CV_Buf  : Byte_Seq (0 .. 523);
+      H_Len            : constant N32 := Hash_Len (S.HC.Neg);
+      CV_Hash          : Byte_Seq (0 .. H_Len - 1);
+      Client_CV_Scheme : Maybe_Sig_Scheme := Scheme_None;
+      CV_Buf  : Byte_Seq (0 .. Max_CV_Msg_Len - 1);
       CV_Len  : N32;
    begin
       Emitted := False;
@@ -1463,20 +1483,34 @@ is
          return;
       end if;
 
-      --  Pick the server-preferred mutually supported group.
-      if S.HC.Cfg.Offer_Post_Quantum and then S.HC.Client_Supports_X25519MLKEM768 then
-         HRR_Group := Group_X25519MLKEM768;
-         Preferred_Has_Share := S.HC.Client_Has_X25519MLKEM768;
-      elsif S.HC.Client_Supports_X25519 then
-         HRR_Group := Group_X25519;
-         Preferred_Has_Share := S.HC.Client_Has_X25519;
-      elsif S.HC.Client_Supports_P256 then
-         HRR_Group := Group_Secp256r1;
-         Preferred_Has_Share := S.HC.Client_Has_P256;
-      elsif S.HC.Client_Supports_P384 then
-         HRR_Group := Group_Secp384r1;
-         Preferred_Has_Share := S.HC.Client_Has_P384;
-      end if;
+      --  Pick the server-preferred mutually supported group respecting PQ_Policy.
+      declare
+         Allow_Classical : constant Boolean := S.HC.Cfg.PQ_Policy = PQ_Preferred;
+         Allow_Hybrid    : constant Boolean :=
+           S.HC.Cfg.PQ_Policy /= PQ_Pure_Only and then S.HC.Cfg.Offer_Post_Quantum;
+         Allow_Pure_PQ   : constant Boolean :=
+           S.HC.Cfg.PQ_Policy /= PQ_Preferred or else S.HC.Cfg.Offer_Post_Quantum;
+      begin
+         if Allow_Hybrid and then S.HC.Client_Supports_X25519MLKEM768 then
+            HRR_Group := Group_X25519MLKEM768;
+            Preferred_Has_Share := S.HC.Client_Has_X25519MLKEM768;
+         elsif Allow_Pure_PQ and then S.HC.Client_Supports_MLKEM1024 then
+            HRR_Group := Group_MLKEM1024;
+            Preferred_Has_Share := S.HC.Client_Has_MLKEM1024;
+         elsif Allow_Pure_PQ and then S.HC.Client_Supports_MLKEM768 then
+            HRR_Group := Group_MLKEM768;
+            Preferred_Has_Share := S.HC.Client_Has_MLKEM768;
+         elsif Allow_Classical and then S.HC.Client_Supports_X25519 then
+            HRR_Group := Group_X25519;
+            Preferred_Has_Share := S.HC.Client_Has_X25519;
+         elsif Allow_Classical and then S.HC.Client_Supports_P256 then
+            HRR_Group := Group_Secp256r1;
+            Preferred_Has_Share := S.HC.Client_Has_P256;
+         elsif Allow_Classical and then S.HC.Client_Supports_P384 then
+            HRR_Group := Group_Secp384r1;
+            Preferred_Has_Share := S.HC.Client_Has_P384;
+         end if;
+      end;
 
       if HRR_Group /= Group_None and then not Preferred_Has_Share then
          Need_HRR := True;
@@ -1625,11 +1659,17 @@ is
          --  Build CertificateRequest if mTLS is configured
          if Cfg.Request_Client_Cert then
             declare
-               CR_Buf  : Byte_Seq (0 .. 31);
+               CR_Buf  : Byte_Seq (0 .. 127);
                CR_Len  : N32;
                Emitted : Boolean;
             begin
-               Handshake.TLS13.Build_Certificate_Request (D.Arena_Storage, CR_Buf, CR_Len);
+               Handshake.TLS13.Build_Certificate_Request
+                 (D.Arena_Storage,
+                  CR_Buf,
+                  CR_Len,
+                  PQ_Policy             => Cfg.PQ_Policy,
+                  Verify_Sig_Algos      => Cfg.Verify_Sig_Algos,
+                  Verify_Sig_Algo_Count => Cfg.Verify_Sig_Algo_Count);
                if CR_Len > 0 then
                   pragma Assert (CR_Len <= Max_Fragment);
                   Append_And_Encrypt_Server_HS
@@ -1655,17 +1695,30 @@ is
             end if;
          end;
 
-         --  Build CertificateVerify (encrypted)
-         declare
-            Emitted : Boolean;
-         begin
-            Emit_Cert_Verify (S, D, Cfg, Result, Emitted);
-            if not Emitted then
-               return;
-            end if;
-         end;
+          --  Build CertificateVerify (encrypted)
+          declare
+             Emitted : Boolean;
+          begin
+             Emit_Cert_Verify (S, D, Cfg, Result, Emitted);
+             if not Emitted then
+                return;
+             end if;
+          end;
 
-      end if;  --  not Using_PSK (skip cert/cert_verify for resumption)
+          --  Record local PQ authentication level for NST ticket sealing.
+          if Is_PQ_Sig_Scheme (S.HC.Negotiated_Sig_Algo) then
+             if Identity_Chain_Is_Pure_PQ (Cfg.Local.all) then
+                S.HC.Local_PQ_Auth := PQ_Auth_Pure;
+             elsif Is_PQ_Signing_Algo (Cfg.Local.Sign_Algo) then
+                S.HC.Local_PQ_Auth := PQ_Auth_Hybrid;
+             else
+                S.HC.Local_PQ_Auth := PQ_Auth_None;
+             end if;
+          else
+             S.HC.Local_PQ_Auth := PQ_Auth_None;
+          end if;
+
+       end if;  --  not Using_PSK (skip cert/cert_verify for resumption)
 
       --  Build Finished (encrypted)
       declare
@@ -2128,8 +2181,9 @@ is
       Msg_Len : in N32;
       Result  : out Action)
    is
-      H_Len   : constant N32 := Hash_Len (S.HC.Neg);
-      CV_Hash : Byte_Seq (0 .. H_Len - 1);
+      H_Len            : constant N32 := Hash_Len (S.HC.Neg);
+      CV_Hash          : Byte_Seq (0 .. H_Len - 1);
+      Client_CV_Scheme : Maybe_Sig_Scheme := Scheme_None;
    begin
       pragma Assert (X509.Spans_Valid (D.Peer_Leaf.Cert, D.Peer_Leaf.DER_Len - 1));
       Result := OK;
@@ -2186,6 +2240,11 @@ is
                   return;
                end if;
 
+               if not Sig_Scheme_Allowed_For_PQ (Cfg.PQ_Policy, Sig_Scheme) then
+                  Send_Encrypted_Alert (S, Illegal_Parameter, Result);
+                  return;
+               end if;
+
                if Cfg.Verify_Sig_Algo_Count > 0
                  and then not Sig_Scheme_In_List
                                 (Sig_Scheme, Cfg.Verify_Sig_Algos, Cfg.Verify_Sig_Algo_Count)
@@ -2208,6 +2267,9 @@ is
                           Sig        => Sig,
                           Cert       => D.Peer_Leaf.Cert,
                           Sig_Scheme => Sig_Scheme);
+                     if Verified then
+                        Client_CV_Scheme := Sig_Scheme;
+                     end if;
                   end;
                else
                   Send_Encrypted_Alert (S, Decode_Error, Result);
@@ -2249,6 +2311,29 @@ is
                return;
             end if;
 
+            if Cfg.PQ_Policy /= PQ_Preferred
+              and then (not X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (D.Peer_Leaf.Cert))
+                        or else (Cfg.PQ_Policy = PQ_Pure_Only
+                                 and then not X509.Is_Post_Quantum_Algorithm
+                                                (X509.Sig_Algorithm (D.Peer_Leaf.Cert))))
+            then
+               Send_Encrypted_Alert (S, Bad_Certificate, Result);
+               pragma Assert (S.Last_Error /= Unexpected_Message);
+               return;
+            end if;
+
+            if Is_PQ_Sig_Scheme (Client_CV_Scheme)
+              and then X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (D.Peer_Leaf.Cert))
+            then
+               if X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (D.Peer_Leaf.Cert)) then
+                  S.HC.Peer_PQ_Auth := PQ_Auth_Pure;
+               else
+                  S.HC.Peer_PQ_Auth := PQ_Auth_Hybrid;
+               end if;
+            else
+               S.HC.Peer_PQ_Auth := PQ_Auth_None;
+            end if;
+
             --  Skip_Verify is the explicit "require any client
             --  certificate" mode: enforce leaf policy and proof of
             --  possession, but do not require a trusted issuer chain.
@@ -2261,17 +2346,18 @@ is
 
                Verdict :=
                  Validate_Chain_Anchored
-                   (Leaf_DER   => Cert_X (0 .. D.Peer_Leaf.DER_Len - 1),
-                    Leaf       => D.Peer_Leaf.Cert,
-                    Ints       => D.Peer_Ints,
-                    Int_Count  => D.Peer_Int_Count,
-                    Roots      => Cfg.Trust.Roots,
-                    Root_Count => Cfg.Trust.Root_Count,
-                    Now        => Cfg.Get_Time.all,
-                    Hostname   => "",
-                    Purpose    => Purpose_Client,
-                    Mode       => Cfg.Verify_Mode,
-                    Min_RSA_Bits => Cfg.Min_RSA_Bits);
+                   (Leaf_DER     => Cert_X (0 .. D.Peer_Leaf.DER_Len - 1),
+                    Leaf         => D.Peer_Leaf.Cert,
+                    Ints         => D.Peer_Ints,
+                    Int_Count    => D.Peer_Int_Count,
+                    Roots        => Cfg.Trust.Roots,
+                    Root_Count   => Cfg.Trust.Root_Count,
+                    Now          => Cfg.Get_Time.all,
+                    Hostname     => "",
+                    Purpose      => Purpose_Client,
+                    Mode         => Cfg.Verify_Mode,
+                    Min_RSA_Bits => Cfg.Min_RSA_Bits,
+                    PQ_Policy    => Cfg.PQ_Policy);
                --  Application veto (Config.Verify_Peer): consulted only
                --  after the core accepted the chain, never when
                --  Skip_Verify is set.
@@ -2294,6 +2380,36 @@ is
                   Send_Encrypted_Alert (S, Certificate_Unknown, Result);
                   pragma Assert (S.Last_Error /= Unexpected_Message);
                   return;
+               end if;
+
+               if Is_PQ_Sig_Scheme (Client_CV_Scheme)
+                 and then X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (D.Peer_Leaf.Cert))
+               then
+                  declare
+                     Chain_Pure : Boolean :=
+                       X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (D.Peer_Leaf.Cert))
+                       and then X509.Is_Post_Quantum_Algorithm
+                                  (X509.PK_Algorithm (Cfg.Trust.Roots (Verdict.Anchor_Index).Cert))
+                       and then X509.Is_Post_Quantum_Algorithm
+                                  (X509.Sig_Algorithm (Cfg.Trust.Roots (Verdict.Anchor_Index).Cert));
+                  begin
+                     for K in 0 .. Verdict.Int_Path_Len - 1 loop
+                        declare
+                           Idx : constant Natural := Verdict.Int_Path (K);
+                        begin
+                           if not X509.Is_Post_Quantum_Algorithm
+                                    (X509.PK_Algorithm (D.Peer_Ints (Idx).Cert))
+                             or else not X509.Is_Post_Quantum_Algorithm
+                                           (X509.Sig_Algorithm (D.Peer_Ints (Idx).Cert))
+                           then
+                              Chain_Pure := False;
+                           end if;
+                        end;
+                     end loop;
+                     S.HC.Peer_PQ_Auth := (if Chain_Pure then PQ_Auth_Pure else PQ_Auth_Hybrid);
+                  end;
+               else
+                  S.HC.Peer_PQ_Auth := PQ_Auth_None;
                end if;
             end if;
          end;
@@ -2850,8 +2966,11 @@ is
                  (if S.HC.Cfg.Get_Time /= null
                   then SPARKTLS.Tickets.To_Unix_Seconds (S.HC.Cfg.Get_Time.all)
                   else 0);
-               Plain.Kind        := SPARKTLS.Tickets.Kind_TLS13;
-               Plain.Client_Auth := Client_Auth;
+               Plain.Kind            := SPARKTLS.Tickets.Kind_TLS13;
+               Plain.Client_Auth     := Client_Auth;
+               Plain.Peer_Sig_Scheme := S.HC.Negotiated_Sig_Algo;
+               Plain.PQ_Auth         := S.HC.Local_PQ_Auth;
+               Plain.Client_PQ_Auth  := (if Client_Auth then S.HC.Peer_PQ_Auth else PQ_Auth_None);
                --  Also sealed: the NST's ticket_age_add (RFC 8446 4.2.11
                --  age recovery on resume), the SNI this ticket is issued
                --  under (RFC 6066 3 / RFC 8446 4.6.1), and whether the

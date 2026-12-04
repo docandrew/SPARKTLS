@@ -454,6 +454,10 @@ is
                            R.Hash_Algo, Resp_DER, R.S_Issuer_Key_Hash);
    end CertID_Matches;
 
+   function Effective_PQ_Policy
+     (Policy : Post_Quantum_Policy; Require_PQ : Boolean) return Post_Quantum_Policy
+   is (if Require_PQ then PQ_Pure_Only else Policy);
+
    --  RFC 6960 4.2.2.2: an embedded certificate is an authorized
    --  responder for Issuer when Issuer directly issued it, it carries
    --  id-kp-OCSPSigning, it is within its validity period, and its
@@ -462,6 +466,7 @@ is
      (Resp_DER   : in     X509.Byte_Seq; V : in X509.OCSP.OCSP_View;
       Issuer_DER : in     X509.Byte_Seq; Issuer : in X509.Certificate;
       Now        : in     X509.Date_Time;
+      Eff_PQ     : in     Post_Quantum_Policy;
       Signs      :    out Boolean)
    with Pre => Resp_DER'First = 0 and Resp_DER'Last < Max_OCSP_Response
                and X509.OCSP.Is_Valid (V)
@@ -495,12 +500,17 @@ is
                   end loop;
                   X509.Parse (Cand_DER, Cand, P_OK);
                   if P_OK
-                    and then X509.Is_Valid (Cand)
-                    and then X509.Is_Date_Valid (Cand, Now)
+                    and then X509.Is_Structurally_Valid (Cand, Now)
                     and then X509.Has_EKU_OCSP_Signing (Cand)
                     and then (not X509.Has_Key_Usage (Cand)
                               or else X509.KU_Digital_Signature (Cand))
-                    and then not X509.Has_Unknown_Critical_Extension (Cand)
+                    and then (Eff_PQ not in PQ_Required | PQ_Pure_Only
+                              or else X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Cand)))
+                    and then (Eff_PQ /= PQ_Pure_Only
+                              or else X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (Cand)))
+                    and then (Eff_PQ /= PQ_Required
+                              or else not X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Issuer))
+                              or else X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (Cand)))
                     and then X509.Issuer_Matches (Cand, Cand_DER, Issuer, Issuer_DER)
                     and then Cert_Verify.Verify_Cert_Signature (Cand_DER, Cand, Issuer)
                     and then Responder_Names (Resp_DER, V, Cand_DER, Cand)
@@ -524,10 +534,13 @@ is
       Now          : in     X509.Date_Time;
       Allow_SHA1   : in     Boolean;
       Skew_Seconds : in     Natural;
-      Result       :    out Revocation_Result)
+      Result       :    out Revocation_Result;
+      Require_PQ   : in     Boolean := False;
+      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred)
    is
-      V  : X509.OCSP.OCSP_View;
-      OK : Boolean;
+      V      : X509.OCSP.OCSP_View;
+      OK     : Boolean;
+      Eff_PQ : constant Post_Quantum_Policy := Effective_PQ_Policy (PQ_Policy, Require_PQ);
    begin
       Result := Rev_Malformed;
 
@@ -548,14 +561,29 @@ is
          return;
       end if;
 
+      if Eff_PQ = PQ_Pure_Only
+        and then not X509.Is_Post_Quantum_Algorithm (X509.OCSP.Sig_Algorithm (V))
+      then
+         return;
+      end if;
+
       --  RFC 6960 4.2.2.2: signer = the issuer itself, or a delegate.
       declare
+         Issuer_PQ_OK : constant Boolean :=
+           (if Eff_PQ = PQ_Pure_Only then
+              X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Issuer))
+            elsif Eff_PQ = PQ_Required
+              and then X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Issuer))
+            then
+              X509.Is_Post_Quantum_Algorithm (X509.OCSP.Sig_Algorithm (V))
+            else True);
          Signer_OK : Boolean :=
-           Responder_Names (Response, V, Issuer_DER, Issuer)
+           Issuer_PQ_OK
+           and then Responder_Names (Response, V, Issuer_DER, Issuer)
            and then Signed_By (Response, V, Issuer);
       begin
          if not Signer_OK then
-            Delegate_Signs (Response, V, Issuer_DER, Issuer, Now, Signer_OK);
+            Delegate_Signs (Response, V, Issuer_DER, Issuer, Now, Eff_PQ, Signer_OK);
          end if;
          if not Signer_OK then
             return;
@@ -619,9 +647,12 @@ is
       CRL          : in     X509.CRL.CRL_View;
       Now          : in     X509.Date_Time;
       Skew_Seconds : in     Natural;
-      Result       :    out Revocation_Result)
+      Result       :    out Revocation_Result;
+      Require_PQ   : in     Boolean := False;
+      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred)
    is
-      TBS : constant X509.Span := X509.CRL.TBS (CRL);
+      TBS    : constant X509.Span := X509.CRL.TBS (CRL);
+      Eff_PQ : constant Post_Quantum_Policy := Effective_PQ_Policy (PQ_Policy, Require_PQ);
    begin
       Result := Rev_Insufficient;
 
@@ -658,6 +689,25 @@ is
         and then not Span_Bytes_Equal (CRL_DER, X509.CRL.Authority_Key_ID (CRL),
                                        Issuer_DER, X509.Subject_Key_ID (Issuer))
       then
+         return;
+      end if;
+
+      --  From here on the CRL claims to be this issuer's. Enforce PQ policy
+      --  now (not before issuer/AKID matching, so unrelated classical CRLs
+      --  in a shared CRL_Store stay Rev_Insufficient rather than poisoning
+      --  with Rev_Malformed).
+      if Eff_PQ = PQ_Pure_Only
+        and then (not X509.Is_Post_Quantum_Algorithm (X509.CRL.Sig_Algorithm (CRL))
+                  or else not X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Issuer)))
+      then
+         Result := Rev_Malformed;
+         return;
+      end if;
+      if Eff_PQ = PQ_Required
+        and then X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Issuer))
+        and then not X509.Is_Post_Quantum_Algorithm (X509.CRL.Sig_Algorithm (CRL))
+      then
+         Result := Rev_Malformed;
          return;
       end if;
 
@@ -719,8 +769,8 @@ is
       then
          return;
       end if;
-      if not Cert_Verify.Verify_Raw_Signature
-               (To_NaCl (CRL_DER, TBS),
+      if not Cert_Verify.Verify_Raw_Signature_X509
+               (CRL_DER (TBS.First .. TBS.Last),
                 X509.CRL.Sig_Algorithm (CRL),
                 X509.CRL.Sig_Data (CRL),
                 Issuer)
@@ -770,9 +820,12 @@ is
       Root_Count   : in     Natural;
       Now          : in     X509.Date_Time;
       Skew_Seconds : in     Natural;
-      Result       :    out Revocation_Result)
+      Result       :    out Revocation_Result;
+      Require_PQ   : in     Boolean := False;
+      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred)
    is
-      Best : Revocation_Result := Rev_Insufficient;
+      Best   : Revocation_Result := Rev_Insufficient;
+      Eff_PQ : constant Post_Quantum_Policy := Effective_PQ_Policy (PQ_Policy, Require_PQ);
 
       --  RFC 5280 6.3.3 (f) fallback: another certificate of the SAME CA
       --  (same subject name as the leaf's issuer) may have signed the CRL
@@ -840,7 +893,8 @@ is
                   --  self-signed revocation claim
                   Check_CRL (Ints (J).DER (0 .. C_Last), Ints (J).Cert,
                              Ints (J).DER (0 .. C_Last), Ints (J).Cert,
-                             E.DER.all, E.View, Now, Skew_Seconds, R);
+                             E.DER.all, E.View, Now, Skew_Seconds, R,
+                             PQ_Policy => Eff_PQ);
                   if R = Rev_Revoked then
                      return True;
                   end if;
@@ -852,7 +906,8 @@ is
                            Check_CRL (Ints (J).DER (0 .. C_Last), Ints (J).Cert,
                                       Roots (Index).DER (0 .. Roots (Index).DER_Len - 1),
                                       Roots (Index).Cert,
-                                      E.DER.all, E.View, Now, Skew_Seconds, R);
+                                      E.DER.all, E.View, Now, Skew_Seconds, R,
+                                      PQ_Policy => Eff_PQ);
                            if R = Rev_Revoked then
                               return True;
                            end if;
@@ -863,7 +918,8 @@ is
                         Check_CRL (Ints (J).DER (0 .. C_Last), Ints (J).Cert,
                                    Ints (Index).DER (0 .. Ints (Index).DER_Len - 1),
                                    Ints (Index).Cert,
-                                   E.DER.all, E.View, Now, Skew_Seconds, R);
+                                   E.DER.all, E.View, Now, Skew_Seconds, R,
+                                   PQ_Policy => Eff_PQ);
                         if R = Rev_Revoked then
                            return True;
                         end if;
@@ -910,13 +966,15 @@ is
               and then (X509.Is_CA (Ints (J).Cert)
                         or else (X509.Has_Key_Usage (Ints (J).Cert)
                                  and then X509.KU_CRL_Sign (Ints (J).Cert)))
+              and then (Eff_PQ not in PQ_Required | PQ_Pure_Only
+                        or else X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Ints (J).Cert)))
             then
                declare
                   R2 : Revocation_Result;
                begin
                   Check_CRL (Leaf_DER, Leaf,
                              Ints (J).DER (0 .. Ints (J).DER_Len - 1), Ints (J).Cert,
-                             CRL_DER, CRL, Now, Skew_Seconds, R2);
+                             CRL_DER, CRL, Now, Skew_Seconds, R2, PQ_Policy => Eff_PQ);
                   --  The signer's own chain is validated in RFC 5280 mode on
                   --  purpose: a CRL signer is not a TLS end entity, and the
                   --  WebPKI profile would reject it for lacking a SAN. What
@@ -926,9 +984,11 @@ is
                     and then Cert_Verify.Validate_Chain
                                (Ints (J).DER (0 .. Ints (J).DER_Len - 1), Ints (J).Cert,
                                 Ints, Int_Count, Roots, Root_Count, Now,
-                                Hostname => "",
-                                Purpose  => Purpose_Any,
-                                Mode     => Mode_RFC5280) in Cert_Verify.Valid
+                                Hostname  => "",
+                                Purpose   => Purpose_Any,
+                                Mode      => Mode_RFC5280,
+                                PQ_Policy => Eff_PQ)
+                               in Cert_Verify.Valid
                     and then not Signer_Revoked (J)
                   then
                      R := R2;
@@ -955,7 +1015,8 @@ is
                   R : Revocation_Result;
                begin
                   Check_CRL (Leaf_DER, Leaf, Issuer_DER, Issuer,
-                             E.DER.all, E.View, Now, Skew_Seconds, R);
+                             E.DER.all, E.View, Now, Skew_Seconds, R,
+                             PQ_Policy => Eff_PQ);
                   case R is
                      when Rev_Ok | Rev_Revoked =>
                         Result := R;
@@ -987,26 +1048,33 @@ is
    ----------------------------------------------------------------------------
 
    procedure Evaluate
-     (Policy        : in     Revocation_Policy;
-      Staple_Asked  : in     Boolean;
-      Allow_SHA1    : in     Boolean;
-      Skew_Seconds  : in     Natural;
-      CRLs          : in     CRL_Store_Access;
-      Now           : in     X509.Date_Time;
-      Leaf_DER      : in     X509.Byte_Seq;
-      Leaf          : in     X509.Certificate;
-      Ints          : in     Cert_Pool;
-      Int_Count     : in     Natural;
-      Roots         : in     Root_Pool;
-      Root_Count    : in     Natural;
-      Stapled       : in     X509.Byte_Seq;
-      Stapled_Len   : in     X509.N32;
-      Stapled_Too_Big : in   Boolean;
-      Verdict       :    out Decision)
+     (Policy              : in     Revocation_Policy;
+      Staple_Asked        : in     Boolean;
+      Allow_SHA1          : in     Boolean;
+      Skew_Seconds        : in     Natural;
+      CRLs                : in     CRL_Store_Access;
+      Now                 : in     X509.Date_Time;
+      Leaf_DER            : in     X509.Byte_Seq;
+      Leaf                : in     X509.Certificate;
+      Ints                : in     Cert_Pool;
+      Int_Count           : in     Natural;
+      Roots               : in     Root_Pool;
+      Root_Count          : in     Natural;
+      Stapled             : in     X509.Byte_Seq;
+      Stapled_Len         : in     X509.N32;
+      Stapled_Too_Big     : in     Boolean;
+      Verdict             :    out Decision;
+      Require_PQ          : in     Boolean := False;
+      PQ_Policy           : in     Post_Quantum_Policy := PQ_Preferred;
+      Use_Validated_Chain : in     Boolean := False;
+      Validated_Anchor    : in     Natural := 0;
+      Validated_Ints      : in     Validated_Int_Path := (others => 0);
+      Validated_Int_Len   : in     Natural := 0)
    is
       Found    : Boolean;
       In_Roots : Boolean;
       Index    : Natural;
+      Eff_PQ   : constant Post_Quantum_Policy := Effective_PQ_Policy (PQ_Policy, Require_PQ);
       --  RFC 7633 4.2.1: the leaf demands a staple. Only meaningful when
       --  we asked for one (a server cannot staple unsolicited).
       Must_Staple : constant Boolean := Staple_Asked and then X509.Must_Staple (Leaf);
@@ -1030,8 +1098,19 @@ is
          return;
       end if;
 
-      Find_Issuer (Leaf_DER, Leaf, Ints, Int_Count, Roots, Root_Count,
-                   Found, In_Roots, Index);
+      if Use_Validated_Chain then
+         Found := True;
+         if Validated_Int_Len = 0 then
+            In_Roots := True;
+            Index := Validated_Anchor;
+         else
+            In_Roots := False;
+            Index := Validated_Ints (0);
+         end if;
+      else
+         Find_Issuer (Leaf_DER, Leaf, Ints, Int_Count, Roots, Root_Count,
+                      Found, In_Roots, Index);
+      end if;
       if not Found then
          --  Cannot verify any evidence without the issuer's key.
          if Must_Staple then
@@ -1060,7 +1139,8 @@ is
          elsif Stapled_Len > 0 then
             Check_Stapled_OCSP (Leaf_DER, Leaf, Issuer_DER, Issuer,
                                 Stapled (0 .. Stapled_Len - 1),
-                                Now, Allow_SHA1, Skew_Seconds, OCSP_R);
+                                Now, Allow_SHA1, Skew_Seconds, OCSP_R,
+                                PQ_Policy => Eff_PQ);
          end if;
 
          case OCSP_R is
@@ -1085,7 +1165,8 @@ is
             if CRLs /= null then
                Check_CRLs (Leaf_DER, Leaf, Issuer_DER, Issuer, CRLs.all,
                            Ints, Int_Count, Roots, Root_Count,
-                           Now, Skew_Seconds, CRL_R);
+                           Now, Skew_Seconds, CRL_R,
+                           PQ_Policy => Eff_PQ);
             end if;
             case CRL_R is
                when Rev_Revoked =>
@@ -1113,12 +1194,59 @@ is
       --  2. Every intermediate between the leaf and the trust anchor,
       --  against the CRLs. A revoked sub-CA key can mint a leaf and a
       --  delegated OCSP responder that staples "good", so the leaf's
-      --  evidence says nothing about the certificates above it. Climb by
-      --  Find_Issuer (name match plus signature) from the leaf's issuer
-      --  until a trust anchor is reached; under Hard_Fail each hop needs
-      --  a verdict of its own. A leaf issued directly by a root has no
-      --  intermediates.
+      --  evidence says nothing about the certificates above it.
       if In_Roots then
+         return;
+      end if;
+
+      if Use_Validated_Chain then
+         for K in 0 .. Validated_Int_Len - 1 loop
+            declare
+               Cur_Index : constant Natural := Validated_Ints (K);
+               Cur_Len   : constant X509.N32 := Ints (Cur_Index).DER_Len;
+               Cur_DER   : constant X509.Byte_Seq := Ints (Cur_Index).DER (0 .. Cur_Len - 1);
+               Cur       : constant X509.Certificate := Ints (Cur_Index).Cert;
+               R         : Revocation_Result := Rev_Insufficient;
+            begin
+               if CRLs /= null then
+                  if K + 1 < Validated_Int_Len then
+                     declare
+                        Up_Idx : constant Natural := Validated_Ints (K + 1);
+                     begin
+                        Check_CRLs (Cur_DER, Cur,
+                                    Ints (Up_Idx).DER (0 .. Ints (Up_Idx).DER_Len - 1),
+                                    Ints (Up_Idx).Cert, CRLs.all,
+                                    Ints, Int_Count, Roots, Root_Count,
+                                    Now, Skew_Seconds, R,
+                                    PQ_Policy => Eff_PQ);
+                     end;
+                  else
+                     Check_CRLs (Cur_DER, Cur,
+                                 Roots (Validated_Anchor).DER
+                                   (0 .. Roots (Validated_Anchor).DER_Len - 1),
+                                 Roots (Validated_Anchor).Cert, CRLs.all,
+                                 Ints, Int_Count, Roots, Root_Count,
+                                 Now, Skew_Seconds, R,
+                                 PQ_Policy => Eff_PQ);
+                  end if;
+               end if;
+               case R is
+                  when Rev_Revoked =>
+                     Verdict := Fail_Revoked;
+                     return;
+                  when Rev_Ok =>
+                     null;
+                  when Rev_Malformed =>
+                     Verdict := Fail_No_Evidence;
+                     return;
+                  when Rev_Insufficient =>
+                     if Policy = Hard_Fail then
+                        Verdict := Fail_No_Evidence;
+                        return;
+                     end if;
+               end case;
+            end;
+         end loop;
          return;
       end if;
 
@@ -1152,13 +1280,15 @@ is
                                  Roots (Up_Index).DER (0 .. Roots (Up_Index).DER_Len - 1),
                                  Roots (Up_Index).Cert, CRLs.all,
                                  Ints, Int_Count, Roots, Root_Count,
-                                 Now, Skew_Seconds, R);
+                                 Now, Skew_Seconds, R,
+                                 PQ_Policy => Eff_PQ);
                   else
                      Check_CRLs (Cur_DER, Cur,
                                  Ints (Up_Index).DER (0 .. Ints (Up_Index).DER_Len - 1),
                                  Ints (Up_Index).Cert, CRLs.all,
                                  Ints, Int_Count, Roots, Root_Count,
-                                 Now, Skew_Seconds, R);
+                                 Now, Skew_Seconds, R,
+                                 PQ_Policy => Eff_PQ);
                   end if;
                end if;
                case R is

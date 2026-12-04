@@ -25,6 +25,7 @@ package body Cmd_Verify is
       CA_Paths   : array (1 .. Max_Chain) of access String := (others => null);
       CA_Count   : Natural := 0;
       Hostname   : access String := null;
+      Require_PQ : Boolean := False;
       I          : Natural := 2;
 
       --  Chain: index 0 = leaf, 1..N = CAs (in order provided)
@@ -60,6 +61,8 @@ package body Cmd_Verify is
                   return;
                end if;
                Hostname := new String'(Argument (I));
+            elsif Arg = "require-pq" or else Arg = "--require-pq" then
+               Require_PQ := True;
             elsif Arg'Length > 0 and then Arg (Arg'First) = '-' then
                Put_Line (Standard_Error, "Unknown option: " & Arg);
                Set_Exit_Status (2);
@@ -81,7 +84,7 @@ package body Cmd_Verify is
          Put_Line (Standard_Error,
                    "Usage: sparktls_cli verify <cert.pem|cert.der>" &
                    " --ca <ca.pem|ca.der> [--ca <int.pem|int.der>]" &
-                   " [--host hostname]");
+                   " [--host hostname] [require-pq]");
          Set_Exit_Status (2);
          return;
       end if;
@@ -152,7 +155,7 @@ package body Cmd_Verify is
             Idx : constant String := Natural'Image (J);
          begin
             Put_Line ("  [" & Idx (Idx'First + 1 .. Idx'Last) & "] CN=" &
-                      CN_Str & " (" & Chain (J).Label.all & ")");
+                      CLI_Util.Printable (CN_Str) & " (" & Chain (J).Label.all & ")");
          end;
       end loop;
       New_Line;
@@ -182,6 +185,21 @@ package body Cmd_Verify is
                            else ""));
                if not DV then All_OK := False; end if;
             end;
+
+            --  Post-quantum requirement (if require-pq specified)
+            if Require_PQ then
+               declare
+                  PK_PQ  : constant Boolean :=
+                    X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (Chain (J).Cert));
+                  Sig_PQ : constant Boolean :=
+                    X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (Chain (J).Cert));
+                  PQ_OK  : constant Boolean := PK_PQ and then Sig_PQ;
+               begin
+                  Put_Check (J, "Post-Quantum algorithm", PQ_OK,
+                             (if not PQ_OK then "non-ML-DSA key or signature" else ""));
+                  if not PQ_OK then All_OK := False; end if;
+               end;
+            end if;
 
             --  Chain checks (leaf and intermediates against their issuer)
             if J < N_Certs - 1 then
@@ -219,14 +237,21 @@ package body Cmd_Verify is
                      if not ES then All_OK := False; end if;
                   end;
 
-                  --  Name constraints
+                  --  Name constraints (RFC 5280 6.1.3: check against ALL
+                  --  ancestor CAs in the chain, not only immediate issuer)
                   declare
-                     NC : constant Boolean :=
-                        X509.Satisfies_Name_Constraints
-                          (Chain (J).Cert, Chain (J).Data.all,
-                           Chain (Issuer_Idx).Cert,
-                           Chain (Issuer_Idx).Data.all);
+                     NC : Boolean := True;
                   begin
+                     for Anc in J + 1 .. N_Certs - 1 loop
+                        if not (J > 0 and then X509.Is_Self_Issued (Chain (J).Cert, Chain (J).Data.all)) then
+                           if not X509.Satisfies_Name_Constraints
+                                    (Chain (J).Cert, Chain (J).Data.all,
+                                     Chain (Anc).Cert, Chain (Anc).Data.all)
+                           then
+                              NC := False;
+                           end if;
+                        end if;
+                     end loop;
                      Put_Check (J, "Name constraints", NC);
                      if not NC then All_OK := False; end if;
                   end;

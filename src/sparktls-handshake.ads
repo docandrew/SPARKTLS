@@ -69,13 +69,14 @@ is
    Empty_Message : constant Byte_Seq (1 .. 0) := (others => 0);
 
    --  Schemes a TLS 1.3 CertificateVerify may carry; TLS 1.2 also allows
-   --  PKCS#1 v1.5.
+   --  PKCS#1 v1.5, and strictly forbids ML-DSA (draft-ietf-tls-mldsa 3).
    function Valid_TLS13_Scheme (S : Maybe_Sig_Scheme) return Boolean
    is (S in Sig_ECDSA_P256_SHA256 | Sig_ECDSA_P384_SHA384
            | Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512
-           | Sig_Ed25519);
+           | Sig_Ed25519
+           | Sig_MLDSA_44 | Sig_MLDSA_65 | Sig_MLDSA_87);
    function Valid_TLS12_Scheme (S : Maybe_Sig_Scheme) return Boolean
-   is (Valid_TLS13_Scheme (S)
+   is ((Valid_TLS13_Scheme (S) and then not Is_PQ_Sig_Scheme (S))
        or else S in Sig_RSA_PKCS1_SHA256 | Sig_RSA_PKCS1_SHA384 | Sig_RSA_PKCS1_SHA512);
 
    --  Hash (Message) under the hash the scheme names. Digest_Len is 0 for
@@ -114,7 +115,8 @@ is
              and then Digest'Last = 63
              and then Digest_Len in 0 | 32 | 48 | 64
              and then Sig'First = 0
-             and then Sig'Length in 512 .. 1024,
+             and then Sig'Length in 512 .. 5120
+             and then (if Is_PQ_Sig_Scheme (Scheme) then Sig'Length >= Max_CV_Sig_Bytes),
      Post => (if Sig_OK then
                 Sig_Len in 1 .. Sig'Length
                 and then (if For_TLS13 then Valid_TLS13_Scheme (Scheme)
@@ -153,6 +155,9 @@ is
                                         Sig_RSA_PKCS1_SHA256
                                         | Sig_RSA_PKCS1_SHA384
                                         | Sig_RSA_PKCS1_SHA512),
+                  when Sign_MLDSA_44 => Scheme = Sig_MLDSA_44,
+                  when Sign_MLDSA_65 => Scheme = Sig_MLDSA_65,
+                  when Sign_MLDSA_87 => Scheme = Sig_MLDSA_87,
                   when Sign_None => False));
 
    function Pick_Sig_Algo
@@ -172,5 +177,12 @@ is
      Pre => Sig_Algs'Last < N32'Last and then Count <= Max_Sig_Algos,
      Post =>
        Sig_Algo_Compatible_With_Cert (Pick_Sig_Algo_With_Prefs'Result, Cert, Allow_PKCS1_v1_5);
+
+   ----------------------------------------------------------------------------
+   --  SP 800-56A Rev. 3 5.6.1.2.2 ephemeral EC private scalar generation
+   --  (rejection sampling in [1, n - 1] with constant-time range check).
+   ----------------------------------------------------------------------------
+   procedure Draw_P256_Scalar (SK : out Bytes_32; OK : out Boolean);
+   procedure Draw_P384_Scalar (SK : out Bytes_48; OK : out Boolean);
 
 end SPARKTLS.Handshake;
