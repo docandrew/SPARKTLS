@@ -455,7 +455,6 @@ UNSUPPORTED_SKIPS=(
   # Despite the ALPN prefix, this TLS 1.2 case disables tickets and expects
   # session-ID resumption through BoringSSL's async session callback.
   'ALPNServer-Async-TLS-TLS12'
-   'FragmentAcrossChangeCipherSpec-Client-Resume-Packed'
   
   # BoringSSL rewrites its own serialized shim ticket internals for this test.
   # SPARKTLS TLS 1.2 tickets use RFC 5077 stateless TEKs, and TLS 1.3 tickets

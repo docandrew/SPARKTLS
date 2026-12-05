@@ -2494,8 +2494,12 @@ is
       end if;
 
       if Rec.Content /= Records.Content_Handshake then
+         --  RFC 5246 6.2.1 / 7.1: unexpected ChangeCipherSpec (non-resuming),
+         --  Application_Data, or unknown record types during ServerFlight MUST
+         --  fail closed with unexpected_message rather than being ignored.
          S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-         Result := OK;
+         Reset (D.Reasm);
+         Send_Alert_And_Error (S, Unexpected_Message, Result);
          return;
       end if;
 
