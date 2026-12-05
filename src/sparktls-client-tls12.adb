@@ -2462,7 +2462,11 @@ is
               Rec.Fragment_Len = 1 and then S.Input.Storage (Ix (CCS_Pos)) = 16#01#;
          begin
             S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-            if not CCS_Byte_OK then
+            --  RFC 5246 7.1: ChangeCipherSpec MUST NOT arrive in the middle
+            --  of a fragmented handshake message (BoGo
+            --  FragmentAcrossChangeCipherSpec-Client-Resume).
+            if not CCS_Byte_OK or else Used (D.Reasm) /= 0 then
+               Reset (D.Reasm);
                Send_Alert_And_Error (S, Unexpected_Message, Result);
                return;
             end if;
@@ -3189,14 +3193,14 @@ is
                Send_Alert_And_Error (S, Unexpected_Message, Result);
                return;
             end if;
-            if CCS_Byte_OK then
+            if not CCS_Byte_OK or else Used (D.Reasm) /= 0 then
+               --  RFC 5246 7.1: ChangeCipherSpec payload MUST be 0x01 and
+               --  MUST NOT interleave a fragmented handshake message.
+               Reset (D.Reasm);
+               Send_Alert_And_Error (S, Unexpected_Message, Result);
+            else
                S.HC.CCS_Received := True;
                Result := OK;
-            else
-               --  RFC 5246 7.1: ChangeCipherSpec payload MUST be the
-               --  single byte 0x01. BoGo BadChangeCipherSpec-* sends
-               --  other bytes / lengths -> unexpected_message.
-               Send_Alert_And_Error (S, Unexpected_Message, Result);
             end if;
          end;
       elsif Rec.Content = Records.Content_Handshake then

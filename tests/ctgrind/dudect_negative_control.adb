@@ -39,7 +39,7 @@ procedure Dudect_Negative_Control is
    C   : aliased Byte_Seq (0 .. 4095);
    Tag : Bytes_16;
 
-   Leak : Natural := 16;
+   Leak : Natural := 256;
 
    --  Shared buffers written by Prepare, read by Subject.
    Cur    : SPARKNaCl.Core.ChaCha20_Key;
@@ -66,8 +66,11 @@ procedure Dudect_Negative_Control is
       SPARKTLSCrypto.ChaCha20_Poly1305.Encrypt
         (C => C, Tag => Tag, M => M, N => Nonce, K => Cur, AAD => AAD);
       --  THE PLANTED LEAK: work proportional to a secret bit.
+      --  A 64-bit LCG multiply forces a true serial 3-cycle imul chain (~768
+      --  cycles at Leak=256, ~1.5% of the 4 KiB AEAD subject) so the canary
+      --  stays well above noisy CI-runner variance without masking regressions.
       for I in 1 .. Extra loop
-         A := A * 3 + Unsigned_64 (I);
+         A := A * 16#5851_F42D_4C95_7F2D# + Unsigned_64 (I);
       end loop;
       Acc := A;
    end Encrypt_Then_Leak;
