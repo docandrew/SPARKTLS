@@ -42,7 +42,14 @@ is
 
    --  Forward declarations
    procedure Advance_Handshake
-     (S : in out Server_Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action);
+     (S : in out Server_Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
+   with
+     Pre  =>
+       S.State = Wait_Client_Hello
+       and then Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Send_Alert_And_Error (S : in out Session; Err : Error_Code; Result : out Action)
    with
@@ -50,9 +57,9 @@ is
      Post =>
        S.State = Error_State
        and then S.Last_Error = Err
+       and then not Has_Plaintext (S)
        and then S.Role = S.Role'Old
        and then Result in Has_Output | Error_Alert
-       and then S.Role = S.Role'Old
        and then S.Input.Read_Pos = S.Input.Read_Pos'Old
        and then S.Input.Write_Pos = S.Input.Write_Pos'Old
    is
@@ -86,6 +93,7 @@ is
      Pre  => S.State not in Idle | Closed | Closing | Error_State,
      Post =>
        S.State = Error_State
+       and then not Has_Plaintext (S)
        and then Result in Has_Output | Error_Alert
        and then S.Role = S.Role'Old
        and then S.Input.Read_Pos = S.Input.Read_Pos'Old
@@ -127,6 +135,7 @@ is
          HC     => (Cfg => Cfg, others => <>),
          others => <>)
       do
+         Init_Policy_Snapshot (S, Cfg);
          --  A module started in FIPS mode offers approved algorithms only.
          if not Server_Config_Can_Start (Cfg)
            or else (Module_Mode = FIPS and then Cfg.Algorithms = Non_FIPS)
@@ -144,14 +153,76 @@ is
    end Configure;
 
 
+   --  Isolate key/ticket/HC scrubbing from Advance_Server_Non_Handshake and
+   --  Server.Advance so heavy array-zeroing axioms do not enter Connected/Closing
+   --  policy proofs.
+   procedure Close_Drained_Error_Session (S : in out Session)
+   with
+     Pre  => S.State = Error_State,
+     Post => S.State = Closed and then Session_Security_Invariant (S)
+   is
+   begin
+      Sanitize_Keys (S);
+      Scrub_Ticket_Secrets (S);
+      Set_State (S, Closed);
+   end Close_Drained_Error_Session;
+
+   procedure Close_Completed_Shutdown_Session (S : in out Session)
+   with
+     Pre  => S.State = Closing,
+     Post => S.State = Closed and then Session_Security_Invariant (S)
+   is
+   begin
+      Sanitize_Keys (S);
+      Set_State (S, Closed);
+   end Close_Completed_Shutdown_Session;
+
+   procedure Release_Error_Slot
+     (S : in out Server_Session; Pool : in out Handshake_Pool; Slot : Slot_Index)
+   with
+     Pre  => S.State = Error_State and then Slot <= Pool.Size,
+     Post => S.State = Error_State and then not Has_Plaintext (S)
+   is
+   begin
+      Sanitize_Keys (S);
+      Scrub_Ticket_Secrets (S);
+      Scrub_Handshake_Context (S.HC);
+      SPARKTLS.HS_Pool.Release (Pool, Slot);
+      S.Slot := No_Slot;
+   end Release_Error_Slot;
+
+   procedure Release_Finished_Slot
+     (S : in out Server_Session; Pool : in out Handshake_Pool; Slot : Slot_Index)
+   with
+     Pre  => S.State in Connected | Closed and then Slot <= Pool.Size,
+     Post =>
+       S.State = S.State'Old
+       and then Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and then Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and then Has_Plaintext (S) = Has_Plaintext (S)'Old
+   is
+   begin
+      Scrub_Handshake_Context (S.HC);
+      SPARKTLS.HS_Pool.Release (Pool, Slot);
+      S.Slot := No_Slot;
+   end Release_Finished_Slot;
+
    procedure Advance_Server_Non_Handshake
      (S : in out Session; Result : out Action; Handled : out Boolean)
    with
-     Pre =>
+     Pre  =>
        S.Role = Role_Server
        and then S.App_Data_Len <= Max_Record_Plaintext
        and then Warning_Alerts_Bounded_RFC_8446_6_1 (S)
        and then Empty_Records_Bounded_RFC_8446_5_2 (S)
+       and then Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       and then (if not Handled
+                 then
+                   S.State = S.State'Old
+                   and then S.State not in Connected | Closing | Closed | Error_State | Idle)
    is
    begin
       Handled := True;
@@ -201,8 +272,7 @@ is
                --  buffer draining -- is what completes a TLS close.
                --  Zero the connection's key material here, where the
                --  connection is genuinely finished.
-               Sanitize_Keys (S);
-               Set_State (S, Closed);
+               Close_Completed_Shutdown_Session (S);
                Result := Shutdown;
             else
                --  Half-duplex close in progress (RFC 8446 6.1). We have
@@ -232,9 +302,7 @@ is
             if Output_Pending (S) > 0 then
                Result := Has_Output;
             else
-               Sanitize_Keys (S);
-               Scrub_Ticket_Secrets (S);
-               Set_State (S, Closed);
+               Close_Drained_Error_Session (S);
                Result := Error_Alert;
             end if;
 
@@ -307,24 +375,21 @@ is
             end case;
          end if;
 
-         if S.State in Connected | Error_State | Closed then
-            S.Peer_Cert_Valid := Pool.Slots (Slot).Peer_Leaf.Present;
-            S.Use_EMS := S.HC.Use_EMS;
-            S.Negotiated_Group := (if S.HC.KE.Negotiated then S.HC.KE.Curve else Group_None);
-            S.Negotiated_Sig_Scheme := S.HC.Negotiated_Sig_Algo;
+         pragma Assert_And_Cut
+           (Session_Security_Invariant (S)
+            and then (if S.State = Error_State then Result /= Plaintext_Ready)
+            and then Slot in 1 .. Pool.Size);
+
+         if S.State = Connected then
+            S.Peer_Cert_Valid :=
+              Pool.Slots (Slot).Peer_Leaf.Present or else S.Auth.Resumed_Client_Auth;
             S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
             S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
-            --  A handshake that failed leaves no connection behind:
-            --  zero its key material and ticket secrets as well.
-            if S.State = Error_State then
-               Sanitize_Keys (S);
-               Scrub_Ticket_Secrets (S);
-            end if;
-            --  Zero ALL key material, then free the slot (Release wipes
-            --  the data-plane).
-            Scrub_Handshake_Context (S.HC);
-            SPARKTLS.HS_Pool.Release (Pool, Slot);
-            S.Slot := No_Slot;
+            Release_Finished_Slot (S, Pool, Slot);
+         elsif S.State = Error_State then
+            Release_Error_Slot (S, Pool, Slot);
+         elsif S.State = Closed then
+            Release_Finished_Slot (S, Pool, Slot);
          end if;
       end if;
    end Advance;
@@ -335,7 +400,14 @@ is
       Candidate_Version : in TLS_Version;
       Candidate_12      : in Supported_Suite;
       Result            : out Action)
-   with Pre => S.State = Wait_Client_Hello and then S.Role = Role_Server;
+   with
+     Pre  =>
+       S.State = Wait_Client_Hello
+       and then S.Role = Role_Server
+       and then Used (D.Reasm) = 0,
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    --  Can the client use identity Id? Version-dependent (RFC 8446 4.4.2.2,
    --  RFC 5246 7.4.1.4.1, RFC 8422 5.1.1):
@@ -606,7 +678,11 @@ is
      --  "precondition might fail" findings in this unit (round 30).
      --  Discharged trivially: the sole caller is the
      --  "when Wait_Client_Hello =>" arm of Advance_Handshake's case.
-   with Pre => S.State = Wait_Client_Hello;
+   with
+     Pre  => S.State = Wait_Client_Hello,
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Handle_Wait_Client_Hello
      (S : in out Server_Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action) is
@@ -687,11 +763,14 @@ is
          declare
             procedure Process_Handshake_Record
             with
-              Pre =>
+              Pre  =>
                 S.State = Wait_Client_Hello
                 and then S.Role = Role_Server
                 and then Handshake_Record_Fragment_Ready (Rec)
-                and then Rec.Record_Len <= Available (S.Input);
+                and then Rec.Record_Len <= Available (S.Input),
+              Post =>
+                Session_Security_Invariant (S)
+                and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
             procedure Process_Handshake_Record is
                Frag_Start : constant N32 := S.Input.Read_Pos + Rec.Fragment_Pos;
@@ -708,6 +787,7 @@ is
                    and then S.Role = S.Role'Old
                    and then S.State = S.State'Old
                    and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+                   and then Used (D.Reasm) = 0
                is
                begin
                   Reset (D.Reasm);
@@ -715,13 +795,16 @@ is
 
                procedure Continue_Reassembly
                with
-                 Pre =>
+                 Pre  =>
                    S.State = Wait_Client_Hello
                    and then S.Role = Role_Server
                    and then Handshake_Record_Fragment_Ready (Rec)
                    and then Rec.Record_Len <= Available (S.Input)
                    and then Frag_Start <= S.Input.Write_Pos - 1
-                   and then Frag_Len <= S.Input.Write_Pos - Frag_Start;
+                   and then Frag_Len <= S.Input.Write_Pos - Frag_Start,
+                 Post =>
+                   Session_Security_Invariant (S)
+                   and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
                procedure Continue_Reassembly is
                   More_Input_Needed : Boolean;
@@ -734,6 +817,8 @@ is
                       and then Header_Ready (D.Reasm),
                     Post =>
                       S.State in Wait_Client_Hello | Error_State
+                      and then (if S.State = Error_State
+                                then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
                       and then (if S.State = Wait_Client_Hello then S.Role = Role_Server)
                       and then
                         (if S.State = Wait_Client_Hello
@@ -784,8 +869,11 @@ is
                       and then Frag_Start <= S.Input.Write_Pos - 1
                       and then Frag_Len <= S.Input.Write_Pos - Frag_Start,
                     Post =>
-                      (if S.State = Wait_Client_Hello and then not More_Input_Needed
-                       then S.Role = Role_Server)
+                      S.State in Wait_Client_Hello | Error_State
+                      and then (if S.State = Error_State
+                                then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+                      and then (if S.State = Wait_Client_Hello and then not More_Input_Needed
+                                then S.Role = Role_Server)
                       and then
                         (if S.State = Wait_Client_Hello
                          then
@@ -801,6 +889,7 @@ is
                      declare
                         Copy_Len : constant HS_Msg_Len :=
                           N32'Min (N32'Min (Wanted (D.Reasm), Frag_Len), Free_Space (D.Reasm));
+                        Extra    : HS_Msg_Len := 0;
                      begin
                         if Copy_Len > 0 then
                            Append
@@ -830,11 +919,22 @@ is
                                       (S.Input.Storage
                                          (Ix (Frag_Start + Copy_Len)
                                           .. Ix (Frag_Start + Copy_Len + More - 1))));
+                                 Extra := More;
                               end if;
                            end;
                         end if;
+                        S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
+
+                        --  RFC 8446 5.1 / RFC 5246 6.2.1: ClientHello is the
+                        --  sole message of the client's first flight; trailing
+                        --  bytes coalesced behind a completed fragmented CH1
+                        --  are excess handshake data (unexpected_message).
+                        if Has_Message (D.Reasm) and then Copy_Len + Extra < Frag_Len then
+                           Free_Reasm;
+                           Send_Alert_And_Error (S, Unexpected_Message, Result);
+                           return;
+                        end if;
                      end;
-                     S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
 
                      --  Once four bytes are present the peer's declared size
                      --  is readable, so this is where the bound check runs.
@@ -870,10 +970,13 @@ is
                     --  a Pre that leaves out a fact the body needs and the caller
                     --  holds.
                   with
-                    Pre =>
+                    Pre  =>
                       Has_Message (D.Reasm)
                       and then S.State = Wait_Client_Hello
-                      and then S.Role = Role_Server;
+                      and then S.Role = Role_Server,
+                    Post =>
+                      Session_Security_Invariant (S)
+                      and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
                   procedure Parse_Completed_Reassembly is
                      Parse_OK          : Boolean;
@@ -1042,7 +1145,7 @@ is
 
                procedure Process_Fresh_Handshake_Record
                with
-                 Pre =>
+                 Pre  =>
                    S.State = Wait_Client_Hello
                    and then S.Role = Role_Server
                    and then Handshake_Record_Fragment_Ready (Rec)
@@ -1050,11 +1153,14 @@ is
                    and then S.Input.Read_Pos <= IO_Buffer_Capacity - Rec.Record_Len
                    and then Frag_Start <= S.Input.Write_Pos - 1
                    and then Frag_Len <= S.Input.Write_Pos - Frag_Start
-                   and then Frag_Len < Transcript_Capacity;
+                   and then Frag_Len < Transcript_Capacity,
+                 Post =>
+                   Session_Security_Invariant (S)
+                   and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
                procedure Parse_Single_Record_Client_Hello
                with
-                 Pre =>
+                 Pre  =>
                    S.State = Wait_Client_Hello
                    and then S.Role = Role_Server
                    and then Handshake_Record_Fragment_Ready (Rec)
@@ -1063,7 +1169,10 @@ is
                    and then Frag_Len >= 4
                    and then Frag_Start <= S.Input.Write_Pos - 1
                    and then Frag_Len <= S.Input.Write_Pos - Frag_Start
-                   and then Frag_Len < Transcript_Capacity;
+                   and then Frag_Len < Transcript_Capacity,
+                 Post =>
+                   Session_Security_Invariant (S)
+                   and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
                procedure Parse_Single_Record_Client_Hello is
                   Parse_OK          : Boolean;
@@ -1217,13 +1326,14 @@ is
 
                procedure Start_Header_Pending_Reassembly
                with
-                 Pre =>
+                 Pre  =>
                    S.State = Wait_Client_Hello
                    and then Frag_Len in 1 .. 3
                    and then Rec.Record_Len <= Available (S.Input)
                    and then S.Input.Read_Pos <= IO_Buffer_Capacity - Rec.Record_Len
                    and then Frag_Start <= S.Input.Write_Pos - 1
-                   and then Frag_Len <= S.Input.Write_Pos - Frag_Start;
+                   and then Frag_Len <= S.Input.Write_Pos - Frag_Start,
+                 Post => S.State = Wait_Client_Hello;
 
                procedure Start_Header_Pending_Reassembly is
                begin
@@ -1240,7 +1350,7 @@ is
 
                procedure Start_Known_Length_Reassembly (HS_Total : N32)
                with
-                 Pre =>
+                 Pre  =>
                    S.State = Wait_Client_Hello
                    and then Frag_Len >= 4
                    and then HS_Total in 4 .. Max_HS_Msg
@@ -1248,7 +1358,8 @@ is
                    and then Rec.Record_Len <= Available (S.Input)
                    and then S.Input.Read_Pos <= IO_Buffer_Capacity - Rec.Record_Len
                    and then Frag_Start <= S.Input.Write_Pos - 1
-                   and then Frag_Len <= S.Input.Write_Pos - Frag_Start;
+                   and then Frag_Len <= S.Input.Write_Pos - Frag_Start,
+                 Post => S.State = Wait_Client_Hello;
 
                procedure Start_Known_Length_Reassembly (HS_Total : N32) is
                begin
@@ -1399,6 +1510,10 @@ is
          when TLS_Undetermined =>
             return;
       end case;
+      pragma Assert
+        (S.State = Connected
+         and then Auth_Invariant (S)
+         and then Policy_Invariant (S));
       --  RFC 8446 6.1: our one close_notify is out; the write side is now
       --  closed and a later call finds Closing and sends nothing.
       Set_State (S, Closing);

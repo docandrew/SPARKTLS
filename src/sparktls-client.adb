@@ -115,14 +115,24 @@ is
 
    --  Advance the version-neutral ClientHello/ServerHello prefix.
    procedure Advance_Handshake
-     (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action);
+     (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
+   with
+     Pre  =>
+       S.State in Client_Hello_Sent | Wait_Server_Hello
+       and then Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Handle_WSH_Frame
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
    with
-     Pre =>
+     Pre  =>
        S.State = Wait_Server_Hello
-       and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length);
+       and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Handle_WSH_HS_Frame
      (S      : in out Session;
@@ -142,7 +152,10 @@ is
        and then Rec.Record_Len = Rec.Fragment_Pos + Rec.Fragment_Len
        and then S.Input.Read_Pos <= N32'Last - Rec.Record_Len
        and then S.Input.Read_Pos + Rec.Record_Len <= S.Input.Write_Pos
-       and then S.Input.Read_Pos + Rec.Record_Len <= IO_Buffer_Capacity;
+       and then S.Input.Read_Pos + Rec.Record_Len <= IO_Buffer_Capacity,
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Parse_SH_From_Reasm
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
@@ -152,15 +165,21 @@ is
        and then Has_Message (D.Reasm)
        and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length),
      Post =>
-       (if Result = OK and then S.State = Wait_Server_Hello
-        then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length));
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if Result = OK and then S.State = Wait_Server_Hello
+                 then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length));
 
    procedure Finalize_SH_Processing
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
    with
-     Pre =>
+     Pre  =>
        S.State = Wait_Server_Hello
-       and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length);
+       and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Reassemble_For_SH
      (S      : in out Session;
@@ -181,10 +200,13 @@ is
        and then S.Input.Read_Pos + Rec.Record_Len <= S.Input.Write_Pos
        and then S.Input.Read_Pos + Rec.Record_Len <= IO_Buffer_Capacity,
      Post =>
-       (if Result = OK
-        then
-          S.State = Wait_Server_Hello
-          and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length));
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if Result = OK
+                 then
+                   S.State = Wait_Server_Hello
+                   and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length));
 
    procedure Reasm_Fresh_Fragment
      (S          : in out Session;
@@ -212,13 +234,22 @@ is
        and then Frag_Start + Frag_Len <= IO_Buffer_Capacity
        and then (if Frag_Len >= 4 then Frag_Start <= IO_Buffer_Capacity - 4),
      Post =>
-       (if Result = OK
-        then
-          S.State = Wait_Server_Hello
-          and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length));
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if Result = OK
+                 then
+                   S.State = Wait_Server_Hello
+                   and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length));
 
    procedure Initialize_Client_Handshake
      (S : in out Client_Session; D : in out SPARKTLS.HS_Pool.HS_Data; OK : out Boolean)
+   with
+     Pre  => S.State = Client_Hello_Sent,
+     Post =>
+       (if OK
+        then S.State = Client_Hello_Sent
+        else S.State = Error_State and then not Has_Plaintext (S))
    is
       CH_Buf  : Byte_Seq (0 .. Handshake.Client_Msgs.Max_Client_Hello - 1);
       CH_Len  : N32;
@@ -347,6 +378,7 @@ is
          HC => (Cfg => Cfg, others => <>),
          others => <>)
       do
+         Init_Policy_Snapshot (S, Cfg);
          --  A module started in FIPS mode offers approved algorithms only.
          if not Client_Config_Can_Start (Cfg, Resume_Usable)
            or else (Module_Mode = FIPS and then Cfg.Algorithms = Non_FIPS)
@@ -639,6 +671,28 @@ is
             Result := Error_Alert;
             return;
          end if;
+      elsif Has_Message (D.Reasm) then
+         --  RFC 8446 5.1: ServerHello is the last plaintext handshake message
+         --  before switching to handshake traffic keys; trailing bytes
+         --  coalesced in the same record span the key change and MUST be
+         --  rejected with unexpected_message.
+         if Used (D.Reasm) > Message_Length (D.Reasm) then
+            Reset (D.Reasm);
+            declare
+               Ignored_A : N32;
+            begin
+               Abort_Flight (S);
+               Records.Build_Plaintext_Alert
+                 (Level     => 2,
+                  Desc      => Alert_Desc (Unexpected_Message),
+                  Output    => S.Output,
+                  Bytes_Out => Ignored_A);
+            end;
+            Enter_Error_State (S, Unexpected_Message);
+            Result := (if Output_Pending (S) > 0 then Has_Output else Error_Alert);
+            return;
+         end if;
+         Consume (D.Reasm);
       else
          Reset (D.Reasm);
       end if;
@@ -667,6 +721,7 @@ is
       end if;
 
       if S.Version = TLS_1_3 then
+         S.Auth.PSK_Resumed := S.HC.Using_PSK;
          SPARKTLS.Client.TLS13.Complete_Server_Hello_13 (S, D);
       else
          --  RFC 5077 3.4 client-side resume detection.
@@ -690,9 +745,10 @@ is
            and then Same_Hostname (S.HC.Cfg.TLS12_Resume_Ticket.Server_Name, S.HC.Cfg.Server_Name)
          then
             S.HC.T12.Resuming := True;
+            S.Auth.PSK_Resumed := True;
             S.HC.Master_Secret_12 := S.HC.Cfg.TLS12_Resume_Ticket.Master_Secret;
          end if;
-         S.State := Wait_Server_Finished;
+         Set_State (S, Wait_Server_Finished);
       end if;
       Result := OK;
    end Finalize_SH_Processing;
@@ -957,10 +1013,14 @@ is
                     Rec.Fragment_Len = 1 and then S.Input.Storage (Ix (CCS_Pos)) = 16#01#;
                begin
                   S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-                  if CCS_OK and then not S.HC.CCS_Received then
+                  if CCS_OK
+                    and then not S.HC.CCS_Received
+                    and then Used (D.Reasm) = 0
+                  then
                      S.HC.CCS_Received := True;
                      Result := OK;
                   else
+                     Reset (D.Reasm);
                      --  Pre-key state: plaintext alert.
                      declare
                         A : N32;
@@ -992,15 +1052,32 @@ is
                   if Rec.Fragment_Len /= 2 then
                      Enter_Error_State (S, Decode_Error);
                      Result := Error_Alert;
-                  elsif S.Input.Storage (Ix (Alert_Pos)) = 1 and then S.Input.Storage (Ix (Alert_Pos + 1)) /= 0
-                  then
-                     if S.Warning_Alerts_Recvd >= Max_Warning_Alerts then
-                        Enter_Error_State (S, Decode_Error);
-                        Result := Error_Alert;
-                     else
-                        S.Warning_Alerts_Recvd := S.Warning_Alerts_Recvd + 1;
-                        Result := OK;
-                     end if;
+                   elsif S.Input.Storage (Ix (Alert_Pos)) = 1 and then S.Input.Storage (Ix (Alert_Pos + 1)) /= 0
+                   then
+                      --  RFC 8446 5.1 / RFC 5246 6.2.1: alerts must not
+                      --  interleave a fragmented handshake message.
+                      if Used (D.Reasm) /= 0 then
+                         Reset (D.Reasm);
+                         declare
+                            A : N32;
+                         begin
+                            Abort_Flight (S);
+                            Records.Build_Plaintext_Alert
+                              (Level     => 2,
+                               Desc      => Alert_Desc (Unexpected_Message),
+                               Output    => S.Output,
+                               Bytes_Out => A);
+                            pragma Assert (A <= N32 (S.Output.Storage'Length));
+                         end;
+                         Enter_Error_State (S, Unexpected_Message);
+                         Result := (if Output_Pending (S) > 0 then Has_Output else Error_Alert);
+                      elsif S.Warning_Alerts_Recvd >= Max_Warning_Alerts then
+                         Enter_Error_State (S, Decode_Error);
+                         Result := Error_Alert;
+                      else
+                         S.Warning_Alerts_Recvd := S.Warning_Alerts_Recvd + 1;
+                         Result := OK;
+                      end if;
                   elsif S.Input.Storage (Ix (Alert_Pos + 1)) = 0 then
                      --  close_notify before ServerHello: the peer
                      --  hung up mid-handshake. Unchanged behaviour.
@@ -1064,7 +1141,8 @@ is
        S.Role = Role_Client
        and then S.App_Data_Len <= Max_Record_Plaintext
        and then Warning_Alerts_Bounded_RFC_8446_6_1 (S)
-       and then Empty_Records_Bounded_RFC_8446_5_2 (S),
+       and then Empty_Records_Bounded_RFC_8446_5_2 (S)
+       and then Session_Security_Invariant (S),
      --  Frame, scoped deliberately to the not-Handled path.
      --
      --  That is the only path Advance continues on, and it is the
@@ -1075,11 +1153,14 @@ is
      --  through that chain previously turned one finding into six and
      --  had to be reverted, so it is avoided here on purpose.
      Post =>
-       (if not Handled
-        then
-          S.State = S.State'Old
-          and then S.Role = S.Role'Old
-          and then Has_Context (S) = Has_Context (S)'Old)
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       and then (if not Handled
+                 then
+                   S.State = S.State'Old
+                   and then S.State not in Connected | Closing | Closed | Error_State
+                   and then S.Role = S.Role'Old
+                   and then Has_Context (S) = Has_Context (S)'Old)
    is
    begin
       Handled := True;
@@ -1246,35 +1327,39 @@ is
                end case;
             end if;
 
-            if S.State = Connected or S.State = Error_State then
+            pragma Assert_And_Cut
+              (Session_Security_Invariant (S)
+               and then (if S.State = Error_State then Result /= Plaintext_Ready)
+               and then Sl in 1 .. Pool.Size);
+
+            if S.State = Connected then
                S.Peer_Cert_Valid := Pool.Slots (Sl).Peer_Leaf.Present;
-               S.Use_EMS := S.HC.Use_EMS;
-               S.Negotiated_Group := (if S.HC.KE.Negotiated then S.HC.KE.Curve else Group_None);
                --  Persist resumption flags and PQ authentication provenance
                --  out of HC before free. On PSK resumption, restore the
                --  original peer signature scheme and PQ auth level from the
                --  ticket so Is_Post_Quantum / Is_Pure_Post_Quantum stay
                --  accurate across resumptions.
                S.Resumed_From_PSK := S.HC.Using_PSK;
-               if S.HC.Using_PSK then
-                  S.Negotiated_Sig_Scheme := S.HC.Cfg.Resume_Ticket.Peer_Sig_Scheme;
-                  S.Peer_PQ_Auth := S.HC.Cfg.Resume_Ticket.PQ_Auth;
-                  S.Local_PQ_Auth := S.HC.Cfg.Resume_Ticket.Client_PQ_Auth;
+               if S.Auth.PSK_Resumed then
+                  if S.HC.Using_PSK then
+                     S.Negotiated_Sig_Scheme := S.HC.Cfg.Resume_Ticket.Peer_Sig_Scheme;
+                     S.Peer_PQ_Auth := S.HC.Cfg.Resume_Ticket.PQ_Auth;
+                     S.Local_PQ_Auth := S.HC.Cfg.Resume_Ticket.Client_PQ_Auth;
+                  else
+                     S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
+                     S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
+                  end if;
                else
                   S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
                   S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
                end if;
-               --  Zero the key material on error (the Connected path
-               --  keeps it); a failed connection has nothing to resume,
-               --  so the ticket secrets go too.
-               if S.State = Error_State then
-                  Sanitize_Keys (S);
-                  Scrub_Ticket_Secrets (S);
-               end if;
+               Scrub_Handshake_Context (S.HC);
+               SPARKTLS.HS_Pool.Release (Pool, Sl);
+               S.Slot := No_Slot;
+            elsif S.State = Error_State then
                --  Zero ALL key material before freeing S.HC.
-               --  This includes ephemeral keys (forward secrecy),
-               --  transcript (contains plaintext handshake), and
-               --  PSK material (resumption secrets).
+               Sanitize_Keys (S);
+               Scrub_Ticket_Secrets (S);
                Scrub_Handshake_Context (S.HC);
                SPARKTLS.HS_Pool.Release (Pool, Sl);
                S.Slot := No_Slot;
@@ -1328,6 +1413,10 @@ is
             null;
       end case;
 
+      pragma Assert_And_Cut
+        (S.State = Connected
+         and then Auth_Invariant (S)
+         and then Policy_Invariant (S));
       Set_State (S, Closing);
    end Close_Notify;
 

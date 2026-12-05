@@ -2,13 +2,15 @@
 # tests/x509/run.sh --update-baseline; document every change in git.
 # Corpus: C2SP/x509-limbo @ 1187213 (2026-09-14), pinned in generate.sh.
 #
-# 23 cases (21 from 2026-09-14, 2 from 2026-09-15; rfc9881--ml-dsa-44/65/87
-#   fixed 2026-12-03 with RFC 9881 ML-DSA + KeyUsage Section 5 support):
+# 22 cases (20 from 2026-09-14, 2 from 2026-09-15; rfc9881--ml-dsa-44/65/87
+#   fixed 2026-12-03 with RFC 9881 ML-DSA + KeyUsage Section 5 support;
+#   webpki--san--public-suffix-wildcard-san fixed 2026-12-05 by enforcing
+#   RFC 6125 6.4.3 / CABF >=2 non-empty labels after "*." in X509.Names):
 #   webpki--san--public-suffix-multi-label-wildcard-san,
-#   webpki--san--public-suffix-private-namespace-wildcard-san (2): same class as
-#     public-suffix-wildcard-san below; both need the Public Suffix List.
+#   webpki--san--public-suffix-private-namespace-wildcard-san (2): both need
+#     the Public Suffix List (*.co.uk, *.s3.amazonaws.com).
 #
-# The 21 from 2026-09-14, all policy decisions rather than open bugs:
+# The 20 from 2026-09-14, all policy decisions rather than open bugs:
 #   bettertls--pathbuilding--tc61..68 (8): Max_Pool_Size = 8 intermediates; these
 #     paths need 9-35. A bounded pool is the design.
 #   webpki--cn--* (9): CN-in-SAN is a CA/Browser Forum issuance rule, not a
@@ -16,8 +18,6 @@
 #   cve--cve-2024-0567 (1): path-building cycle case, under triage.
 #   pathlen--validation-ignores-pathlen-in-leaf (1): leaf pathLen policy, under triage.
 #   rfc5280--ca-as-leaf (1): CA certificate used as a leaf, policy under triage.
-#   webpki--san--public-suffix-wildcard-san (1): needs the Mozilla Public Suffix
-#     List, which we do not ship.
 bettertls--pathbuilding--tc61
 bettertls--pathbuilding--tc62
 bettertls--pathbuilding--tc63
@@ -40,4 +40,3 @@ webpki--cn--punycode-not-in-san
 webpki--cn--utf8-vs-punycode-mismatch
 webpki--san--public-suffix-multi-label-wildcard-san
 webpki--san--public-suffix-private-namespace-wildcard-san
-webpki--san--public-suffix-wildcard-san

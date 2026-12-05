@@ -109,6 +109,9 @@ is
    function Write_Keys (S : Session) return Traffic_Keys;
    function Write_Cache_Erased (S : Session) return Boolean;
    procedure Fill_Output (S : in out Session);
+   procedure Fill_Output_Leaving (S : in out Session; Free_Bytes : N32);
+   procedure Inject_App_Data (S : in out Session; Data : Byte_Seq);
+   function App_Data_Zeroed (S : Session) return Boolean;
 
    --  Non-ghost views of both traffic key sets, for the Error_State scrub
    --  regression (SPARKTLS.Client_App / Server_App are ghost).

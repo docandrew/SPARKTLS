@@ -29,16 +29,71 @@ is
       return X;
    end TS16;
 
-   --  Helper: compute nonce by XOR-ing IV with 64-bit sequence number
-   function Make_Nonce (IV : Bytes_12; Counter : Unsigned_64) return Bytes_12 is
-      Nonce : Bytes_12 := IV;
+   procedure Scrub_Local (R : out Byte_Seq)
+   with
+     Global => null,
+     No_Inline,
+     Post   => (for all I in R'Range => R (I) = 0);
+
+   procedure Scrub_Local (R : out Byte_Seq) is
    begin
-      for I in 0 .. 7 loop
-         Nonce (N32 (4 + I)) :=
-           Nonce (N32 (4 + I)) xor Byte (Shift_Right (Counter, (7 - I) * 8) and 16#FF#);
-      end loop;
-      return Nonce;
-   end Make_Nonce;
+      R := (others => 0);
+      pragma Inspection_Point (R);
+   end Scrub_Local;
+
+   --  Helper: compute nonce by XOR-ing IV with 64-bit sequence number
+   --  RFC 8446 5.3: nonce = IV xor (0^32 || BE64(Counter)).
+   function Make_Nonce (IV : Bytes_12; Counter : Unsigned_64) return Bytes_12 is
+     (0  => IV (0),
+      1  => IV (1),
+      2  => IV (2),
+      3  => IV (3),
+      4  => IV (4) xor Byte (Shift_Right (Counter, 56) and 16#FF#),
+      5  => IV (5) xor Byte (Shift_Right (Counter, 48) and 16#FF#),
+      6  => IV (6) xor Byte (Shift_Right (Counter, 40) and 16#FF#),
+      7  => IV (7) xor Byte (Shift_Right (Counter, 32) and 16#FF#),
+      8  => IV (8) xor Byte (Shift_Right (Counter, 24) and 16#FF#),
+      9  => IV (9) xor Byte (Shift_Right (Counter, 16) and 16#FF#),
+      10 => IV (10) xor Byte (Shift_Right (Counter, 8) and 16#FF#),
+      11 => IV (11) xor Byte (Counter and 16#FF#));
+
+   --  Formal injectivity lemma (RFC 8446 5.3): for a fixed traffic IV,
+   --  strictly distinct sequence numbers produce strictly distinct AEAD nonces.
+   procedure Lemma_Nonce_Injective (IV : Bytes_12; C1, C2 : Unsigned_64)
+   with
+     Ghost,
+     Pre  => C1 /= C2,
+     Post => Make_Nonce (IV, C1) /= Make_Nonce (IV, C2);
+
+   procedure Lemma_Nonce_Injective (IV : Bytes_12; C1, C2 : Unsigned_64) is
+      N1 : constant Bytes_12 := Make_Nonce (IV, C1);
+      N2 : constant Bytes_12 := Make_Nonce (IV, C2);
+   begin
+      pragma Assert
+        ((N1 (4) xor IV (4)) = Byte (Shift_Right (C1, 56) and 16#FF#)
+         and (N2 (4) xor IV (4)) = Byte (Shift_Right (C2, 56) and 16#FF#));
+      pragma Assert
+        ((N1 (5) xor IV (5)) = Byte (Shift_Right (C1, 48) and 16#FF#)
+         and (N2 (5) xor IV (5)) = Byte (Shift_Right (C2, 48) and 16#FF#));
+      pragma Assert
+        ((N1 (6) xor IV (6)) = Byte (Shift_Right (C1, 40) and 16#FF#)
+         and (N2 (6) xor IV (6)) = Byte (Shift_Right (C2, 40) and 16#FF#));
+      pragma Assert
+        ((N1 (7) xor IV (7)) = Byte (Shift_Right (C1, 32) and 16#FF#)
+         and (N2 (7) xor IV (7)) = Byte (Shift_Right (C2, 32) and 16#FF#));
+      pragma Assert
+        ((N1 (8) xor IV (8)) = Byte (Shift_Right (C1, 24) and 16#FF#)
+         and (N2 (8) xor IV (8)) = Byte (Shift_Right (C2, 24) and 16#FF#));
+      pragma Assert
+        ((N1 (9) xor IV (9)) = Byte (Shift_Right (C1, 16) and 16#FF#)
+         and (N2 (9) xor IV (9)) = Byte (Shift_Right (C2, 16) and 16#FF#));
+      pragma Assert
+        ((N1 (10) xor IV (10)) = Byte (Shift_Right (C1, 8) and 16#FF#)
+         and (N2 (10) xor IV (10)) = Byte (Shift_Right (C2, 8) and 16#FF#));
+      pragma Assert
+        ((N1 (11) xor IV (11)) = Byte (C1 and 16#FF#)
+         and (N2 (11) xor IV (11)) = Byte (C2 and 16#FF#));
+   end Lemma_Nonce_Injective;
 
    --  Write bytes into output buffer
    procedure Write_To_Output (Output : in out IO_Buffer; Data : in Byte_Seq; OK : out Boolean)
@@ -531,6 +586,7 @@ is
       end case;
 
       if not Valid then
+         Scrub_Local (Decrypted);
          return;
       end if;
 
@@ -555,12 +611,15 @@ is
             pragma Loop_Invariant (Last_Nonzero <= Unsigned_32 (Cipher_Len - 1));
             pragma Loop_Invariant (CT_Byte <= 255);
             declare
-               V  : constant Unsigned_32 := Unsigned_32 (Decrypted (I));
+               V    : constant Unsigned_32 := Unsigned_32 (Decrypted (I));
+               Prev : constant Unsigned_32 := Last_Nonzero with Ghost;
                --  All-ones iff V /= 0: (V or -V) has its top bit set
                --  exactly when V is non-zero.
-               NZ : constant Unsigned_32 := 0 - Shift_Right (V or (0 - V), 31);
+               NZ   : constant Unsigned_32 := 0 - Shift_Right (V or (0 - V), 31);
             begin
+               pragma Assert (NZ = 0 or else NZ = 16#FFFF_FFFF#);
                Last_Nonzero := (Last_Nonzero and not NZ) or (Unsigned_32 (I) and NZ);
+               pragma Assert (Last_Nonzero = (if NZ = 0 then Prev else Unsigned_32 (I)));
                CT_Byte      := (CT_Byte and not NZ) or (V and NZ);
                Found_Mask   := Found_Mask or NZ;
             end;
@@ -573,6 +632,7 @@ is
             --  Caller checks Inner_Type and sends unexpected_message.
             Inner_Type := 0;
             Plain_Len := 0;
+            Scrub_Local (Decrypted);
             --  Copy nothing to Plaintext (Plain_Len = 0)
             return;
          end if;
@@ -586,6 +646,7 @@ is
          if Plain_Len > 0 and then Plain_Len - 1 <= Plaintext'Last then
             Plaintext (0 .. Plain_Len - 1) := Decrypted (0 .. Plain_Len - 1);
          end if;
+         Scrub_Local (Decrypted);
       end;
    end Decrypt_Record;
 

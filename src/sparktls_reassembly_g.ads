@@ -126,7 +126,9 @@ package SPARKTLS_Reassembly_G with SPARK_Mode => On is
    function Wanted (B : Buffer) return HS_Msg_Len;
 
    function Message_Length (B : Buffer) return HS_Msg_Len
-   with Pre => Has_Message (B), Post => Message_Length'Result >= 4;
+   with
+     Pre  => Has_Message (B),
+     Post => Message_Length'Result >= 4 and then Message_Length'Result <= Used (B);
 
    --  A complete handshake message handed back to a caller.
    --
@@ -169,7 +171,9 @@ package SPARKTLS_Reassembly_G with SPARK_Mode => On is
    --  peer's length against Free_Space. A partial copy would silently turn
    --  our own flow-control error into "data".
    procedure Append (B : in out Buffer; Data : Wire_Chunk)
-   with Pre => Data'Length <= Free_Space (B);
+   with
+     Pre  => Data'Length <= Free_Space (B),
+     Post => Used (B) = Used (B)'Old + N32 (Data'Length);
 
    --  Drop the message at offset 0; shift any trailing bytes down.
    procedure Consume (B : in out Buffer)

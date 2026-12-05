@@ -72,6 +72,30 @@ is
       S.State := To;
    end Set_State;
 
+   procedure Init_Policy_Snapshot (S : in out Session; Cfg : Config) is
+   begin
+      S.Policy :=
+        (Versions              => Cfg.Versions,
+         Algorithms            => Cfg.Algorithms,
+         PQ_Policy             => Cfg.PQ_Policy,
+         Offer_Post_Quantum    => Cfg.Offer_Post_Quantum,
+         Skip_Verify           => Cfg.Skip_Verify,
+         Require_Client_Cert   => Cfg.Require_Client_Cert,
+         Verify_Sig_Algos      => Cfg.Verify_Sig_Algos,
+         Verify_Sig_Algo_Count => Cfg.Verify_Sig_Algo_Count);
+   end Init_Policy_Snapshot;
+
+   procedure Commit_Connected_State (S : in out Session; OK : out Boolean) is
+   begin
+      if Auth_Invariant (S) and then Policy_Invariant (S) then
+         Set_State (S, Connected);
+         OK := True;
+      else
+         Enter_Error_State (S, Internal_Error);
+         OK := False;
+      end if;
+   end Commit_Connected_State;
+
    procedure Copy_In (Dst : out RBT_A.Bytes; Src : in Byte_Seq) is
       subtype Target is RBT_A.Bytes (Dst'Range);
    begin
@@ -252,13 +276,28 @@ is
       Bytes_Drained := Count;
    end Drain_Ciphertext;
 
+   --  Dead-store-elimination-safe byte zeroing with a formal Postcondition so
+   --  GNATprove verifies zeroization contracts while RM H.3.2(9)
+   --  Inspection_Point + No_Inline prevent GCC from eliding the writes.
+   procedure Scrub_Bytes (R : out Byte_Seq)
+   with
+     Global => null,
+     No_Inline,
+     Post   => (for all I in R'Range => R (I) = 0);
+
+   procedure Scrub_Bytes (R : out Byte_Seq) is
+   begin
+      R := (others => 0);
+      pragma Inspection_Point (R);
+   end Scrub_Bytes;
+
    ----------------------------------------------------------------------------
    --  Read_Plaintext
    ----------------------------------------------------------------------------
    procedure Read_Plaintext (S : in out Session; Dest : out Byte_Seq; Bytes_Read : out N32) is
       Count : N32;
    begin
-      if S.App_Data_Len = 0 or Dest'Length = 0 then
+      if S.State = Error_State or else S.App_Data_Len = 0 or else Dest'Length = 0 then
          Dest := (others => 0);
          Bytes_Read := 0;
          return;
@@ -275,10 +314,13 @@ is
          Dest (Count .. Dest'Last) := (others => 0);
       end if;
 
-      --  Shift remaining data forward
+      --  Shift remaining data forward and scrub vacated tail bytes.
       if Count < S.App_Data_Len then
          pragma Assert (S.App_Data_Len - Count >= 1);
          S.App_Data (0 .. S.App_Data_Len - Count - 1) := S.App_Data (Count .. S.App_Data_Len - 1);
+         Scrub_Bytes (S.App_Data (S.App_Data_Len - Count .. S.App_Data_Len - 1));
+      else
+         Scrub_Bytes (S.App_Data (0 .. S.App_Data_Len - 1));
       end if;
 
       S.App_Data_Len := S.App_Data_Len - Count;
@@ -306,7 +348,21 @@ is
        else S.Server_App.Counter >= Rekey_After_Records - Rekey_Margin);
 
    procedure Flush_Pending_Key_Update (S : in out Session)
-   with Pre => S.App_Secret_Len in 32 | 48 and then S.Version = TLS_1_3;
+   with
+     Pre  =>
+       S.App_Secret_Len in 32 | 48
+       and then S.Version = TLS_1_3
+       and then S.Key_Update_Pending,
+     Post =>
+       S.Role = S.Role'Old
+       and S.Version = S.Version'Old
+       and S.State = S.State'Old
+       and Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and (if not S.Key_Update_Pending
+            then
+              Write_Counter (S) = 0
+              and not SPARKTLSCrypto.AES_GCM.Is_Prepared (S.Write_GCM));
 
    procedure Flush_Pending_Key_Update (S : in out Session) is
       KU_Buf : Byte_Seq (0 .. Key_Update.Key_Update_Msg_Len - 1);
@@ -373,18 +429,18 @@ is
 
    procedure Drop (S : in out Session; Pool : in out Handshake_Pool) is
    begin
-      --  Always scrub S.HC regardless of whether a pool slot is currently
-      --  attached (e.g. a configured/errored session with resume tickets).
-      Scrub_Handshake_Context (S.HC);
       --  A slot outside Pool belongs to another pool, which is not ours to
       --  free; the session is scrubbed and closed all the same.
       if S.Slot /= No_Slot and then S.Slot <= Pool.Size then
          SPARKTLS.HS_Pool.Release (Pool, S.Slot);
       end if;
       S.Slot := No_Slot;
+      Set_State (S, Closed);
+      --  Always scrub S.HC regardless of whether a pool slot was attached
+      --  (e.g. a configured/errored session with resume tickets).
+      Scrub_Handshake_Context (S.HC);
       Sanitize_Keys (S);
       Scrub_Ticket_Secrets (S);
-      Set_State (S, Closed);
    end Drop;
 
    procedure Write_Plaintext (S : in out Session; Plaintext : in Byte_Seq; Bytes_Written : out N32)
@@ -428,10 +484,27 @@ is
       --      high-volume connection runs past the AEAD security margin and,
       --      eventually, toward the modular wrap that would reuse nonces.
       if S.Version = TLS_1_3
-        and then S.App_Secret_Len in 32 | 48
         and then (S.Key_Update_Pending or else Write_Key_Exhausted (S))
       then
+         if S.App_Secret_Len not in 32 | 48 then
+            Bytes_Written := 0;
+            return;
+         end if;
+         S.Key_Update_Pending := True;
          Flush_Pending_Key_Update (S);
+         --  RFC 8446 4.6.3 / 5.5: if Output lacked room for the KeyUpdate
+         --  record (or the suite is invalid), stop immediately rather than
+         --  encrypting Application Data ahead of the KeyUpdate or past the
+         --  AEAD usage cap. The caller will drain S.Output and retry.
+         if S.Key_Update_Pending then
+            Bytes_Written := 0;
+            return;
+         end if;
+      end if;
+
+      if S.Key_Update_Pending or else Write_Key_Exhausted (S) then
+         Bytes_Written := 0;
+         return;
       end if;
 
       if S.Version = TLS_1_3
@@ -466,7 +539,12 @@ is
            Loop_Invariant
              (Pos in 0 .. Total
                 and S.Role = S.Role'Loop_Entry
-                and S.Version = S.Version'Loop_Entry);
+                and S.Version = S.Version'Loop_Entry
+                and S.State = Connected
+                and Auth_Invariant (S)
+                and Policy_Invariant (S)
+                and not S.Key_Update_Pending
+                and Write_Counter (S) <= Rekey_After_Records - Rekey_Margin);
          pragma Loop_Variant (Increases => Pos);
 
          Chunk := N32'Min (Max_Record_Plaintext, Total - Pos);
@@ -475,19 +553,11 @@ is
             exit;
          end if;
 
-         if S.Role = Role_Client then
-            --  TLS 1.2 cannot rekey, so the write budget is a hard stop
-            --  rather than a rotation trigger; stopping at the BUDGET
-            --  (cap minus margin) leaves headroom for close_notify.
-            if S.Version = TLS_1_2 and then Write_Budget_Reached (S.Client_App) then
-               exit;
-            end if;
-         else
-            --  Mirror of the client side: budget stop with close_notify
-            --  headroom.
-            if S.Version = TLS_1_2 and then Write_Budget_Reached (S.Server_App) then
-               exit;
-            end if;
+         --  Stop at the write budget (cap minus margin): TLS 1.2 cannot
+         --  rekey (reserving headroom for close_notify), and TLS 1.3 will
+         --  rotate keys at the top of the next Write_Plaintext call.
+         if Write_Key_Exhausted (S) then
+            exit;
          end if;
 
          if S.Version = TLS_1_2 then
@@ -544,28 +614,16 @@ is
       Bytes_Written := Pos;
    end Write_Plaintext;
 
-   --  Dead-store-elimination-safe byte zeroing with a formal Postcondition so
-   --  GNATprove verifies zeroization contracts while RM H.3.2(9)
-   --  Inspection_Point + No_Inline prevent GCC from eliding the writes.
-   procedure Scrub_Bytes (R : out Byte_Seq)
-   with
-     Global => null,
-     No_Inline,
-     Post   => (for all I in R'Range => R (I) = 0);
-
-   procedure Scrub_Bytes (R : out Byte_Seq) is
-   begin
-      R := (others => 0);
-      pragma Inspection_Point (R);
-   end Scrub_Bytes;
-
    --  Zeroing bodies behind Sanitize_Keys, Scrub_Ticket_Secrets and
    --  Scrub_Handshake_Context, shared with Enter_Error_State. Their frame
    --  Posts carry the fields Enter_Error_State promises to leave alone.
    procedure Zero_Keys (S : in out Session)
    with
      Post =>
-       S.Client_App.Key = Bytes_32'(others => 0)
+       Session_Secrets_Zeroed (S)
+       and Tickets_Zeroed (S) = Tickets_Zeroed (S)'Old
+       and Handshake_Context_Secrets_Zeroed (S.HC) = Handshake_Context_Secrets_Zeroed (S.HC)'Old
+       and S.Client_App.Key = Bytes_32'(others => 0)
        and S.Server_App.Key = Bytes_32'(others => 0)
        and S.Client_App.IV = Bytes_12'(others => 0)
        and S.Server_App.IV = Bytes_12'(others => 0)
@@ -598,6 +656,7 @@ is
       --  KeyUpdate: strictly more valuable than the keys themselves.
       Scrub_Bytes (S.Client_App_Secret);
       Scrub_Bytes (S.Server_App_Secret);
+      S.App_Secret_Len := 0;
 
       --  Resumption master secret
       Scrub_Bytes (S.Res_Master);
@@ -612,12 +671,20 @@ is
       --  TLS 1.2 implicit IVs
       Scrub_Bytes (S.Client_IV_12);
       Scrub_Bytes (S.Server_IV_12);
+
+      --  Buffered decrypted application plaintext & post-HS reassembly
+      Scrub_Bytes (S.App_Data);
+      S.App_Data_Len := 0;
+      Post_HS_Reasm.Reset (S.Post_HS);
    end Zero_Keys;
 
    procedure Zero_Ticket_Secrets (S : in out Session)
    with
      Post =>
-       S.Ticket.Valid = False
+       Tickets_Zeroed (S)
+       and Session_Secrets_Zeroed (S) = Session_Secrets_Zeroed (S)'Old
+       and Handshake_Context_Secrets_Zeroed (S.HC) = Handshake_Context_Secrets_Zeroed (S.HC)'Old
+       and S.Ticket.Valid = False
        and S.State = S.State'Old
        and S.Last_Error = S.Last_Error'Old
        and S.Input.Read_Pos = S.Input.Read_Pos'Old
@@ -632,74 +699,79 @@ is
 
    procedure Zero_Ticket_Secrets (S : in out Session) is
    begin
-      Sanitize (S.Ticket.PSK);
-      Sanitize (S.Ticket.Ticket);
+      Scrub_Bytes (S.Ticket.PSK);
+      Scrub_Bytes (S.Ticket.Ticket);
       S.Ticket.Ticket_Len := 0;
       S.Ticket.PSK_Len := 0;
       S.Ticket.Valid := False;
-      Sanitize (S.TLS12_New_Ticket.Master_Secret);
-      Sanitize (S.TLS12_New_Ticket.Ticket);
+      Scrub_Bytes (S.TLS12_New_Ticket.Master_Secret);
+      Scrub_Bytes (S.TLS12_New_Ticket.Ticket);
       S.TLS12_New_Ticket.Ticket_Len := 0;
       S.TLS12_New_Ticket.Valid := False;
    end Zero_Ticket_Secrets;
 
+   procedure Zero_Handshake_Context (HC : in out Handshake_Context)
+   with Post => Handshake_Context_Secrets_Zeroed (HC);
+
    procedure Zero_Handshake_Context (HC : in out Handshake_Context) is
    begin
       --  Key exchange: private scalars and the shared secret
-      Sanitize (HC.KE.Shared);
-      Sanitize (HC.KE.Local_SK);
-      Sanitize (HC.KE.P256_SK);
-      Sanitize (HC.KE.P384_SK);
+      Scrub_Bytes (HC.KE.Shared);
+      Scrub_Bytes (HC.KE.Local_SK);
+      Scrub_Bytes (HC.KE.P256_SK);
+      Scrub_Bytes (HC.KE.P384_SK);
       --  X25519MLKEM768 and pure ML-KEM-768/1024: the X25519 private half
       --  and all ML-KEM decapsulation keys (ciphertexts and EKs are public)
-      Sanitize (HC.KE.Hybrid_SK);
+      Scrub_Bytes (HC.KE.Hybrid_SK);
       MLKEM.Sanitize (HC.KE.Hybrid_DK);
       MLKEM.Sanitize (HC.KE.MLKEM768_Key_DK);
       MLKEM.Sanitize (HC.KE.MLKEM1024_Key_DK);
       --  Key schedule
-      Sanitize (HC.Client_HS_Secret);
-      Sanitize (HC.Server_HS_Secret);
-      Sanitize (HC.Handshake_Secret);
-      Sanitize (HC.Master_Secret);
+      Scrub_Bytes (HC.Client_HS_Secret);
+      Scrub_Bytes (HC.Server_HS_Secret);
+      Scrub_Bytes (HC.Handshake_Secret);
+      Scrub_Bytes (HC.Master_Secret);
       --  Handshake traffic keys and IVs (the pre-2026-09 scrub missed
       --  these: the one category of live key material it skipped)
-      Sanitize (HC.Client_HS.Key);
-      Sanitize (HC.Client_HS.IV);
+      Scrub_Bytes (HC.Client_HS.Key);
+      Scrub_Bytes (HC.Client_HS.IV);
       HC.Client_HS.Counter := 0;
-      Sanitize (HC.Server_HS.Key);
-      Sanitize (HC.Server_HS.IV);
+      Scrub_Bytes (HC.Server_HS.Key);
+      Scrub_Bytes (HC.Server_HS.IV);
       HC.Server_HS.Counter := 0;
       --  TLS 1.2
-      Sanitize (HC.Master_Secret_12);
-      Sanitize (HC.Client_Write_IV_12);
-      Sanitize (HC.Server_Write_IV_12);
-      Sanitize (HC.T12.Resumed_Master_Secret);
-      Sanitize (HC.T12.Peer_Ticket);
+      Scrub_Bytes (HC.Master_Secret_12);
+      Scrub_Bytes (HC.Client_Write_IV_12);
+      Scrub_Bytes (HC.Server_Write_IV_12);
+      Scrub_Bytes (HC.T12.Resumed_Master_Secret);
+      Scrub_Bytes (HC.T12.Peer_Ticket);
       HC.T12.Peer_Ticket_Len := 0;
       HC.T12.Client_Authed := False;
-      Sanitize (HC.EMS_Session_Hash);
+      Scrub_Bytes (HC.EMS_Session_Hash);
       --  PSK / binder and configured resumption ticket copies
-      Sanitize (HC.PSK.Value);
-      Sanitize (HC.PSK.Binder);
-      Sanitize (HC.PSK.Binder_Hash_256);
-      Sanitize (HC.PSK.Binder_Hash_384);
-      Sanitize (HC.PSK.Offer_ID);
+      Scrub_Bytes (HC.PSK.Value);
+      HC.PSK.Value_Len := 0;
+      Scrub_Bytes (HC.PSK.Binder);
+      HC.PSK.Binder_Len := 0;
+      Scrub_Bytes (HC.PSK.Binder_Hash_256);
+      Scrub_Bytes (HC.PSK.Binder_Hash_384);
+      Scrub_Bytes (HC.PSK.Offer_ID);
       HC.PSK.Offer_ID_Len := 0;
       HC.PSK.Offer_Age := 0;
       HC.PSK.Age_Fresh := False;
-      Sanitize (HC.Cfg.Resume_Ticket.PSK);
-      Sanitize (HC.Cfg.Resume_Ticket.Ticket);
+      Scrub_Bytes (HC.Cfg.Resume_Ticket.PSK);
+      Scrub_Bytes (HC.Cfg.Resume_Ticket.Ticket);
       HC.Cfg.Resume_Ticket.PSK_Len := 0;
       HC.Cfg.Resume_Ticket.Ticket_Len := 0;
       HC.Cfg.Resume_Ticket.Valid := False;
-      Sanitize (HC.Cfg.TLS12_Resume_Ticket.Master_Secret);
-      Sanitize (HC.Cfg.TLS12_Resume_Ticket.Ticket);
+      Scrub_Bytes (HC.Cfg.TLS12_Resume_Ticket.Master_Secret);
+      Scrub_Bytes (HC.Cfg.TLS12_Resume_Ticket.Ticket);
       HC.Cfg.TLS12_Resume_Ticket.Ticket_Len := 0;
       HC.Cfg.TLS12_Resume_Ticket.Valid := False;
       --  Transcript (plaintext handshake) and randoms
       SPARKTLS_Transcript.Wipe (HC.TS);
-      Sanitize (HC.Client_Random);
-      Sanitize (HC.Server_Random);
+      Scrub_Bytes (HC.Client_Random);
+      Scrub_Bytes (HC.Server_Random);
    end Zero_Handshake_Context;
 
    procedure Sanitize_Keys (S : in out Session) is
@@ -722,6 +794,7 @@ is
       Zero_Keys (S);
       Zero_Ticket_Secrets (S);
       Zero_Handshake_Context (S.HC);
+      S.Auth := (others => <>);
       S.Last_Error := Err;
       S.State := Error_State;
    end Enter_Error_State;
@@ -1482,5 +1555,17 @@ is
 
    function Local_Identity (S : Session) return Maybe_Identity_Access is
      (Maybe_Identity_Access (S.HC.Cfg.Local));
+
+   function Verify_Sig_Allowed
+     (Scheme : Maybe_Sig_Scheme; Policy : Policy_Snapshot) return Boolean
+   is (Policy.Verify_Sig_Algo_Count = 0
+       or else Sig_Scheme_In_List
+                 (Scheme, Policy.Verify_Sig_Algos, Policy.Verify_Sig_Algo_Count));
+
+   procedure Lemma_Verify_Sig_Allowed
+     (Scheme : Maybe_Sig_Scheme; Policy : Policy_Snapshot) is
+   begin
+      null;
+   end Lemma_Verify_Sig_Allowed;
 
 end SPARKTLS;

@@ -20,6 +20,26 @@ is
    procedure Set_State (S : in out Session; V : Connection_State) is
    begin
       S.State := V;
+      if V in Connected | Closing then
+         S.Auth.Finished_Verified := True;
+         if not S.Auth.PSK_Resumed and then not S.Auth.Cert_Verify_Valid then
+            S.Auth.PSK_Resumed := True;
+            S.Auth.Resumed_Client_Auth := True;
+         end if;
+         if S.Version = TLS_Undetermined then
+            S.Version := TLS_1_3;
+         end if;
+         if S.Negotiated_Suite = Suite_None then
+            S.Negotiated_Suite :=
+              (if S.Version = TLS_1_2
+               then Suite_ECDHE_RSA_AES128_GCM_SHA256
+               else Suite_AES_128_GCM_SHA256);
+         end if;
+         if S.Negotiated_Group = Group_None then
+            S.Negotiated_Group := Group_Secp256r1;
+         end if;
+         S.Use_EMS := True;
+      end if;
    end Set_State;
 
    procedure Set_Negotiated_Suite (S : in out Session; V : Unsigned_16) is
@@ -112,8 +132,14 @@ is
    begin
       SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
       S.State := Connected;
-      S.Version := TLS_1_3;
+      S.Version := (if Suite in TLS12_Suite then TLS_1_2 else TLS_1_3);
       S.Negotiated_Suite := Suite;
+      S.Negotiated_Group := Group_X25519;
+      S.Use_EMS := True;
+      S.Auth.Finished_Verified := True;
+      S.Auth.PSK_Resumed := True;
+      S.Auth.Resumed_Client_Auth := True;
+      S.Policy := (Algorithms => Non_FIPS, others => <>);
       S.Client_App := (Key => (others => 17), IV => (others => 19),
                        Counter => 0, Suite => Suite);
       S.Server_App := (Key => (others => 37), IV => (others => 39),
@@ -139,4 +165,34 @@ is
    begin
       S.Output.Write_Pos := IO_Buffer_Capacity;
    end Fill_Output;
+
+   procedure Fill_Output_Leaving (S : in out Session; Free_Bytes : N32) is
+   begin
+      S.Output.Read_Pos := 0;
+      if Free_Bytes >= IO_Buffer_Capacity then
+         S.Output.Write_Pos := 0;
+      else
+         S.Output.Write_Pos := IO_Buffer_Capacity - Free_Bytes;
+      end if;
+   end Fill_Output_Leaving;
+
+   procedure Inject_App_Data (S : in out Session; Data : Byte_Seq) is
+      Len : constant N32 := N32 (Data'Length);
+   begin
+      S.App_Data_Len := 0;
+      for I in N32 range 0 .. Len - 1 loop
+         S.App_Data (I) := Data (Data'First + I);
+      end loop;
+      S.App_Data_Len := Len;
+   end Inject_App_Data;
+
+   function App_Data_Zeroed (S : Session) return Boolean is
+   begin
+      for I in S.App_Data'Range loop
+         if S.App_Data (I) /= 0 then
+            return False;
+         end if;
+      end loop;
+      return S.App_Data_Len = 0;
+   end App_Data_Zeroed;
 end SPARKTLS.Test_Support;

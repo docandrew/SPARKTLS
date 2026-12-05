@@ -1,4 +1,5 @@
 with SPARKTLS.HS_Pool;
+with SPARKTLS_Reassembly;
 
 --  TLS 1.3 client state machine (RFC 8446).
 --
@@ -14,24 +15,37 @@ is
    procedure Complete_Server_Hello_13
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data)
    with
-     Pre =>
+     Pre  =>
        S.Version = TLS_1_3
-       and then S.State = Wait_Server_Hello;
+       and then S.State = Wait_Server_Hello
+       and then SPARKTLS_Reassembly.Used (D.Reasm) = 0,
+     Post => Session_Security_Invariant (S);
 
    --  Step the TLS 1.3 handshake after ServerHello.
    procedure Advance_Handshake_13
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
    with
-     Pre => S.Version = TLS_1_3;
+     Pre  =>
+       S.Version = TLS_1_3
+       and then S.State not in Connected | Closing | Closed | Error_State | Idle
+       and then Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    --  Process records in Connected/Closing state using TLS 1.3 framing.
    procedure Process_Connected_13 (S : in out Session; Result : out Action)
    with
-     Pre =>
+     Pre  =>
        S.Version = TLS_1_3
        and then S.State in Connected | Closing
        and then S.App_Data_Len <= Max_Record_Plaintext
        and then Warning_Alerts_Bounded_RFC_8446_6_1 (S)
-       and then Empty_Records_Bounded_RFC_8446_5_2 (S);
+       and then Empty_Records_Bounded_RFC_8446_5_2 (S)
+       and then Auth_Invariant (S)
+       and then Policy_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
 end SPARKTLS.Client.TLS13;

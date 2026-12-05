@@ -986,6 +986,7 @@ is
                SPARKTLS.RFLX_Borrow.Discard (Buf);
                return;
             end if;
+            HC.Negotiated_Sig_Algo := Sig_Scheme;
          end;
       end;
 

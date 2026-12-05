@@ -38,15 +38,27 @@ is
    --    CKE_Received_12, !CCS_Received â waiting for server CCS
    --    CKE_Received_12, CCS_Received  â waiting for server Finished
    procedure Advance_Handshake_12
-     (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action);
+     (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
+   with
+     Pre  =>
+       S.State not in Connected | Closing | Closed | Error_State | Idle
+       and then Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    --  Process records in Connected state for TLS 1.2.
    --  Decrypts incoming records using TLS 1.2 GCM (explicit nonce).
    procedure Process_Connected_12 (S : in out Session; Result : out Action)
    with
-     Pre =>
+     Pre  =>
        S.State in Connected | Closing
        and then Warning_Alerts_Bounded_RFC_8446_6_1 (S)
-       and then Empty_Records_Bounded_RFC_8446_5_2 (S);
+       and then Empty_Records_Bounded_RFC_8446_5_2 (S)
+       and then Auth_Invariant (S)
+       and then Policy_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
 end SPARKTLS.Client.TLS12;

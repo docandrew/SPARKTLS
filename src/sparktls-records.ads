@@ -203,10 +203,16 @@ is
           --  only appears in unencrypted records.
        and SPARKTLS.Inner_Type_Valid_RFC_8446_5_4 (Inner_Type),             --  RFC 8446 5.5
      Post =>
-       (if Bytes_Out > 0 then Keys.Counter = Keys.Counter'Old + 1
-        --  RFC 8446 5.3
-        else
-          Keys.Counter = Keys.Counter'Old)
+       Keys.Key = Keys'Old.Key
+       and then Keys.IV = Keys'Old.IV
+       and then Keys.Suite = Keys'Old.Suite
+       and then (if Keys'Old.Counter >= Record_Counter'Last
+                 then Bytes_Out = 0 and then Keys.Counter = Keys'Old.Counter)
+       and then (if Bytes_Out > 0
+                 then Keys'Old.Counter < Record_Counter'Last
+                   and then Keys.Counter = Keys'Old.Counter + 1
+                 --  RFC 8446 5.3
+                 else Keys.Counter = Keys'Old.Counter)
        and then (if Free_Space (Output)'Old
                    >= Record_Header_Size + N32 (Plaintext'Length) + 1 + Tag_Size
                  then Output.Write_Pos = Output.Write_Pos'Old + Bytes_Out);
@@ -248,7 +254,9 @@ is
        and (if Keys'Old.Counter < Record_Counter'Last
             then Keys.Counter in Keys'Old.Counter .. Keys'Old.Counter + 1
             else Keys.Counter = Keys'Old.Counter and not Valid)
-       and (if Valid then (Plain_Len = 0 or else Plain_Len - 1 <= Plaintext'Last));     --  bounds
+       and (if Valid then (Plain_Len = 0 or else Plain_Len - 1 <= Plaintext'Last))
+       and (if not Valid
+            then Plain_Len = 0 and (for all I in Plaintext'Range => Plaintext (I) = 0));     --  bounds & zero-on-fail
 
    --  RFC 8446 5: Build a Change Cipher Spec record.
    --  Always exactly 6 bytes: header(5) + payload(1 byte = 0x01).
@@ -268,8 +276,15 @@ is
    with
      Pre => SPARKTLS.Alert_Level_Description_Valid_RFC_8446_6_1 (Level, Desc),
      Post =>
-       (if Free_Space (Output)'Old >= Record_Header_Size + 3 + Tag_Size
-        then Output.Write_Pos = Output.Write_Pos'Old + Bytes_Out);
+       Keys.Key = Keys'Old.Key
+       and then Keys.IV = Keys'Old.IV
+       and then Keys.Suite = Keys'Old.Suite
+       and then (if Bytes_Out > 0
+                 then Keys'Old.Counter < Record_Counter'Last
+                   and then Keys.Counter = Keys'Old.Counter + 1
+                 else Keys.Counter = Keys'Old.Counter)
+       and then (if Free_Space (Output)'Old >= Record_Header_Size + 3 + Tag_Size
+                 then Output.Write_Pos = Output.Write_Pos'Old + Bytes_Out);
 
    --  Build a plaintext alert record (no encryption).
    --  Uses RFLX-generated alert serializer for the payload.

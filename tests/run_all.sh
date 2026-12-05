@@ -253,6 +253,8 @@ if echo "$SUITES" | grep -q "unit"; then
         case "$t" in
             test_ocsp_staple)
                 run_unit "$t" bin/tests/$t tests/certs/p256.crt tests/certs/p256.key ;;
+            test_security_invariants)
+                run_unit "$t" bin/tests/$t tests/certs/p256.crt tests/certs/p256.key ;;
             test_external_sign)
                 run_unit "$t" bin/tests/$t tests/certs/p256.crt tests/certs/p256.key tests/certs/rsa.crt tests/certs/rsa.key ;;
             test_rsa_crt)

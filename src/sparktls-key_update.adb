@@ -16,6 +16,18 @@ is
    --  prefix, so only the suffix is given here.
    Traffic_Update_Label : constant String := "traffic upd";
 
+   procedure Scrub_Key_Bytes (R : out Byte_Seq)
+   with
+     Global => null,
+     No_Inline,
+     Post   => (for all I in R'Range => R (I) = 0);
+
+   procedure Scrub_Key_Bytes (R : out Byte_Seq) is
+   begin
+      R := (others => 0);
+      pragma Inspection_Point (R);
+   end Scrub_Key_Bytes;
+
    --  Re-derive key and IV from a (new) traffic secret. This mirrors the
    --  Set_Traffic_Keys helpers in Client and Server -- which are duplicated
    --  there already -- rather than adding a third copy to each.
@@ -34,6 +46,8 @@ is
                Key_Schedule.Derive_Traffic_Key_IV_256 (K384, IV384, Secret);
                TK.Key := Bytes_32 (Byte_Seq (K384));
                TK.IV := Bytes_12 (Byte_Seq (IV384));
+               Scrub_Key_Bytes (Byte_Seq (K384));
+               Scrub_Key_Bytes (Byte_Seq (IV384));
             end;
 
          when Suite_AES_128_GCM_SHA256 =>
@@ -45,6 +59,8 @@ is
                TK.Key := (others => 0);
                TK.Key (0 .. 15) := Bytes_16 (Byte_Seq (K128));
                TK.IV := Bytes_12 (Byte_Seq (IV12));
+               Scrub_Key_Bytes (Byte_Seq (K128));
+               Scrub_Key_Bytes (Byte_Seq (IV12));
             end;
 
          when others =>
@@ -56,6 +72,8 @@ is
                Key_Schedule.Derive_Traffic_Key_IV (K32, IV12, Secret (0 .. 31));
                TK.Key := Bytes_32 (Byte_Seq (K32));
                TK.IV := Bytes_12 (Byte_Seq (IV12));
+               Scrub_Key_Bytes (Byte_Seq (K32));
+               Scrub_Key_Bytes (Byte_Seq (IV12));
             end;
       end case;
 
@@ -86,6 +104,7 @@ is
                Label   => Traffic_Update_Label,
                Context => Empty);
             New_Secret (0 .. 47) := Bytes_48 (Byte_Seq (OKM));
+            Scrub_Key_Bytes (Byte_Seq (OKM));
          end;
       else
          declare
@@ -97,6 +116,7 @@ is
                Label   => Traffic_Update_Label,
                Context => Empty);
             New_Secret (0 .. 31) := Bytes_32 (Byte_Seq (OKM));
+            Scrub_Key_Bytes (Byte_Seq (OKM));
          end;
       end if;
 
@@ -107,7 +127,7 @@ is
       --  derive every later generation. That is inherent to the scheme,
       --  not a defect here.)
       Secret := New_Secret;
-      New_Secret := (others => 0);
+      Scrub_Key_Bytes (New_Secret);
 
       Install_Keys (TK, Secret, Suite);
    end Update_Secret;

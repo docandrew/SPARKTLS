@@ -73,7 +73,9 @@ is
      --  rather than stated as a Post: the conjunct exhausts the provers
      --  (Configure builds the ClientHello) and contracts do not execute in
      --  shipped builds.
-     Post => Configure'Result.Role = Role_Client;
+     Post =>
+       Configure'Result.Role = Role_Client
+       and Session_Security_Invariant (Configure'Result);
 
    ----------------------------------------------------------------------------
    --  Advance
@@ -90,7 +92,14 @@ is
    --  RFC 8446 4.1: Step the client handshake / record processing
    --  state machine.
    procedure Advance (S : in out Session; Pool : in out Handshake_Pool; Result : out Action)
-   with Pre => State (S) /= Idle and Role (S) = Role_Client;
+   with
+     Pre  =>
+       State (S) /= Idle
+       and Role (S) = Role_Client
+       and Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and (if State (S) = Error_State then Result /= Plaintext_Ready);
 
    --  RFC 8446 6.1: Send a close_notify alert.
    procedure Close_Notify (S : in out Session)
@@ -99,11 +108,15 @@ is
      --  application cannot distinguish them. On a finished session this is a
      --  no-op (the body returns before touching the scrubbed keys).
    with
-     Pre  => Role (S) = Role_Client and not Write_Limit_Reached (S),
+     Pre  =>
+       Role (S) = Role_Client
+       and not Write_Limit_Reached (S)
+       and Session_Security_Invariant (S),
      Post =>
        (if State (S)'Old in Connected | Closing
         then State (S) = Closing)             --  RFC 8446 6.1
-       and (State (S)'Old in Connected | Closing or State (S) = State (S)'Old);
+       and (State (S)'Old in Connected | Closing or State (S) = State (S)'Old)
+       and Session_Security_Invariant (S);
 
    --  True if a peer certificate has been received and parsed.
    function Has_Peer_Certificate (S : Session) return Boolean;
