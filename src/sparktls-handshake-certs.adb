@@ -133,6 +133,7 @@ is
       if C12.Field_Size (Ctx, C12.F_Certificate_List) > 0 then
          declare
             Entries_Ctx : C12_Entries.Context;
+            Bad_Leaf    : Boolean := False;
          begin
             if not C12.Has_Buffer (Ctx) then
                return;
@@ -215,6 +216,13 @@ is
                               end if;
                            end;
                            Cert_Idx := Cert_Idx + 1;
+                        else
+                           --  Empty or oversize entry: never promote a later
+                           --  intermediate into Peer_Leaf.
+                           if Cert_Idx = 0 then
+                              Bad_Leaf := True;
+                           end if;
+                           Cert_Idx := Cert_Idx + 1;
                         end if;
                      end;
                   end if;
@@ -246,8 +254,13 @@ is
 
             C12_Entries.Take_Buffer (Entries_Ctx, Buf);
             SPARKTLS.RFLX_Borrow.Discard (Buf);
-            OK := True;
-            Err := No_Error;
+            if Bad_Leaf then
+               OK := False;
+               Err := Decode_Error;
+            else
+               OK := True;
+               Err := No_Error;
+            end if;
             return;
          end;
       end if;

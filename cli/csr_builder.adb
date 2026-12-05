@@ -6,6 +6,10 @@ with SPARKTLSCrypto.P256.ECDSA;
 with SPARKTLSCrypto.P384.ECDSA;
 with SPARKTLSCrypto.Ed25519;
 with SPARKTLSCrypto.RFC6979;
+with MLDSA;
+with MLDSA.ML_DSA_44;
+with MLDSA.ML_DSA_65;
+with MLDSA.ML_DSA_87;
 with CLI_Random;
 
 package body CSR_Builder is
@@ -14,12 +18,13 @@ package body CSR_Builder is
    use type SPARKNaCl.N32;
    use DER_Builder;
 
-   --  Randomness for ECDSA blinding: the module's generator (see
-   --  CLI_Random), started on first use. All zero on failure.
-   procedure Get_Random (Output : out X509.Byte_Seq) is
-      OK : Boolean;
+   procedure Get_Random (Output : out X509.Byte_Seq; OK : out Boolean) is
    begin
+      Output := (others => 0);
       CLI_Random.Get (Output, OK);
+      if not OK then
+         Key_Util.Sanitize_Bytes (Output);
+      end if;
    end Get_Random;
 
    --  Write a DN
@@ -58,6 +63,12 @@ package body CSR_Builder is
             Put_OID (Buf, Pos, X509.Byte_Seq (OID_SHA256_With_ECDSA));
          when Key_Util.Algo_P384 =>
             Put_OID (Buf, Pos, X509.Byte_Seq (OID_SHA384_With_ECDSA));
+         when Key_Util.Algo_MLDSA44 =>
+            Put_OID (Buf, Pos, X509.Byte_Seq (OID_ML_DSA_44));
+         when Key_Util.Algo_MLDSA65 =>
+            Put_OID (Buf, Pos, X509.Byte_Seq (OID_ML_DSA_65));
+         when Key_Util.Algo_MLDSA87 =>
+            Put_OID (Buf, Pos, X509.Byte_Seq (OID_ML_DSA_87));
       end case;
       End_Sequence (Buf, Pos, Seq);
    end Put_Sig_Algorithm;
@@ -123,7 +134,7 @@ package body CSR_Builder is
                for I in Data'Range loop
                   Data_N (N32 (I)) := Byte (Data (I));
                end loop;
-               SPARKNaCl.Sign.Utils.Construct (Bytes_64 (Key.Raw), SK);
+               SPARKNaCl.Sign.Utils.Construct (Bytes_64 (Key.Raw (0 .. 63)), SK);
                SPARKNaCl.Sign.Sign (SM, Data_N, SK);
                Sig_Len := 64;
                for I in X509.N32 range 0 .. 63 loop
@@ -155,14 +166,23 @@ package body CSR_Builder is
                   declare
                      Blind_X : X509.Byte_Seq (0 .. 39);   --  scalar/coordinate blinding
                      Blind   : Byte_Seq (0 .. 39);
+                     R_OK    : Boolean;
                   begin
-                     Get_Random (Blind_X);
-                     for I in N32 range 0 .. 39 loop
-                        Blind (I) := Byte (Blind_X (X509.N32 (I)));
-                     end loop;
-                     SPARKTLSCrypto.P256.ECDSA.Sign (H, D, Byte_Seq (K), Blind, R_Out, S_Out, OK);
+                     Get_Random (Blind_X, R_OK);
+                     if not R_OK then
+                        OK := False;
+                     else
+                        for I in N32 range 0 .. 39 loop
+                           Blind (I) := Byte (Blind_X (X509.N32 (I)));
+                        end loop;
+                        Key_Util.Sanitize_Bytes (Blind_X);
+                        SPARKTLSCrypto.P256.ECDSA.Sign (H, D, Byte_Seq (K), Blind, R_Out, S_Out, OK);
+                        SPARKNaCl.Sanitize (Blind);
+                     end if;
                   end;
                end if;
+               SPARKNaCl.Sanitize (Byte_Seq (D));
+               SPARKNaCl.Sanitize (K);
                if OK then
                   ECDSA_To_DER (Byte_Seq (R_Out), Byte_Seq (S_Out), 32,
                                 Sig_DER, Sig_Len);
@@ -193,15 +213,120 @@ package body CSR_Builder is
                declare
                   Blind_X : X509.Byte_Seq (0 .. 55);   --  scalar/coordinate blinding
                   Blind   : Byte_Seq (0 .. 55);
+                  R_OK    : Boolean;
                begin
-                  Get_Random (Blind_X);
-                  for I in N32 range 0 .. 55 loop
-                     Blind (I) := Byte (Blind_X (X509.N32 (I)));
-                  end loop;
-                  SPARKTLSCrypto.P384.ECDSA.Sign (H, D, Byte_Seq (K), Blind, R_Out, S_Out, OK);
+                  Get_Random (Blind_X, R_OK);
+                  if not R_OK then
+                     OK := False;
+                  else
+                     for I in N32 range 0 .. 55 loop
+                        Blind (I) := Byte (Blind_X (X509.N32 (I)));
+                     end loop;
+                     Key_Util.Sanitize_Bytes (Blind_X);
+                     SPARKTLSCrypto.P384.ECDSA.Sign (H, D, Byte_Seq (K), Blind, R_Out, S_Out, OK);
+                     SPARKNaCl.Sanitize (Blind);
+                  end if;
                end;
+               SPARKNaCl.Sanitize (D);
+               SPARKNaCl.Sanitize (K);
                if OK then
                   ECDSA_To_DER (R_Out, S_Out, 48, Sig_DER, Sig_Len);
+               end if;
+            end;
+
+         when Key_Util.Algo_MLDSA44 =>
+            declare
+               Msg_M : MLDSA.Byte_Seq (0 .. MLDSA.I32 (Data'Length) - 1);
+               SK_M  : MLDSA.ML_DSA_44.Secret_Key;
+               Rnd_X : X509.Byte_Seq (0 .. 31);
+               Rnd_M : MLDSA.Bytes_32;
+               Sig_M : MLDSA.ML_DSA_44.Signature;
+               R_OK  : Boolean;
+            begin
+               CLI_Random.Get (Rnd_X, R_OK);
+               if not R_OK then return; end if;
+               for I in Data'Range loop
+                  Msg_M (MLDSA.I32 (I - Data'First)) := MLDSA.Byte (Data (I));
+               end loop;
+               for I in SK_M'Range loop
+                  SK_M (I) := MLDSA.Byte (Key.Raw (N32 (I)));
+               end loop;
+               for I in 0 .. 31 loop
+                  Rnd_M (MLDSA.I32 (I)) := MLDSA.Byte (Rnd_X (X509.N32 (I)));
+               end loop;
+               MLDSA.ML_DSA_44.Sign
+                 (SK_M, Msg_M, MLDSA.ML_DSA_44.Empty_Context, Rnd_M, Sig_M, OK);
+               MLDSA.Sanitize (SK_M);
+               MLDSA.Sanitize (Rnd_M);
+               if OK then
+                  Sig_Len := X509.N32 (MLDSA.ML_DSA_44.Signature_Bytes);
+                  for I in Sig_M'Range loop
+                     Sig_DER (X509.N32 (I)) := X509.Byte (Sig_M (I));
+                  end loop;
+               end if;
+            end;
+
+         when Key_Util.Algo_MLDSA65 =>
+            declare
+               Msg_M : MLDSA.Byte_Seq (0 .. MLDSA.I32 (Data'Length) - 1);
+               SK_M  : MLDSA.ML_DSA_65.Secret_Key;
+               Rnd_X : X509.Byte_Seq (0 .. 31);
+               Rnd_M : MLDSA.Bytes_32;
+               Sig_M : MLDSA.ML_DSA_65.Signature;
+               R_OK  : Boolean;
+            begin
+               CLI_Random.Get (Rnd_X, R_OK);
+               if not R_OK then return; end if;
+               for I in Data'Range loop
+                  Msg_M (MLDSA.I32 (I - Data'First)) := MLDSA.Byte (Data (I));
+               end loop;
+               for I in SK_M'Range loop
+                  SK_M (I) := MLDSA.Byte (Key.Raw (N32 (I)));
+               end loop;
+               for I in 0 .. 31 loop
+                  Rnd_M (MLDSA.I32 (I)) := MLDSA.Byte (Rnd_X (X509.N32 (I)));
+               end loop;
+               MLDSA.ML_DSA_65.Sign
+                 (SK_M, Msg_M, MLDSA.ML_DSA_65.Empty_Context, Rnd_M, Sig_M, OK);
+               MLDSA.Sanitize (SK_M);
+               MLDSA.Sanitize (Rnd_M);
+               if OK then
+                  Sig_Len := X509.N32 (MLDSA.ML_DSA_65.Signature_Bytes);
+                  for I in Sig_M'Range loop
+                     Sig_DER (X509.N32 (I)) := X509.Byte (Sig_M (I));
+                  end loop;
+               end if;
+            end;
+
+         when Key_Util.Algo_MLDSA87 =>
+            declare
+               Msg_M : MLDSA.Byte_Seq (0 .. MLDSA.I32 (Data'Length) - 1);
+               SK_M  : MLDSA.ML_DSA_87.Secret_Key;
+               Rnd_X : X509.Byte_Seq (0 .. 31);
+               Rnd_M : MLDSA.Bytes_32;
+               Sig_M : MLDSA.ML_DSA_87.Signature;
+               R_OK  : Boolean;
+            begin
+               CLI_Random.Get (Rnd_X, R_OK);
+               if not R_OK then return; end if;
+               for I in Data'Range loop
+                  Msg_M (MLDSA.I32 (I - Data'First)) := MLDSA.Byte (Data (I));
+               end loop;
+               for I in SK_M'Range loop
+                  SK_M (I) := MLDSA.Byte (Key.Raw (N32 (I)));
+               end loop;
+               for I in 0 .. 31 loop
+                  Rnd_M (MLDSA.I32 (I)) := MLDSA.Byte (Rnd_X (X509.N32 (I)));
+               end loop;
+               MLDSA.ML_DSA_87.Sign
+                 (SK_M, Msg_M, MLDSA.ML_DSA_87.Empty_Context, Rnd_M, Sig_M, OK);
+               MLDSA.Sanitize (SK_M);
+               MLDSA.Sanitize (Rnd_M);
+               if OK then
+                  Sig_Len := X509.N32 (MLDSA.ML_DSA_87.Signature_Bytes);
+                  for I in Sig_M'Range loop
+                     Sig_DER (X509.N32 (I)) := X509.Byte (Sig_M (I));
+                  end loop;
                end if;
             end;
       end case;
@@ -273,26 +398,29 @@ package body CSR_Builder is
                               Str : constant String := S.Name (1 .. S.Name_Len);
                               Octet : Natural := 0;
                               Idx : X509.N32 := 0;
+                              Has_Digit : Boolean := False;
                            begin
                               Addr_OK := True;
                               for C of Str loop
                                  if C in '0'..'9' then
+                                    Has_Digit := True;
                                     Octet := Octet * 10 +
                                        (Character'Pos (C) - Character'Pos ('0'));
                                     if Octet > 255 then
                                        Addr_OK := False;   --  "999.1.1.1"
                                        exit;
                                     end if;
-                                 elsif C = '.' and then Idx < 3 then
+                                 elsif C = '.' and then Idx < 3 and then Has_Digit then
                                     Addr (Idx) := X509.Byte (Octet);
                                     Idx := Idx + 1;
                                     Octet := 0;
+                                    Has_Digit := False;
                                  else
                                     Addr_OK := False;
                                     exit;
                                  end if;
                               end loop;
-                              if Addr_OK and then Idx = 3 then
+                              if Addr_OK and then Idx = 3 and then Has_Digit then
                                  Addr (3) := X509.Byte (Octet);
                               else
                                  Addr_OK := False;
@@ -349,7 +477,7 @@ package body CSR_Builder is
       declare
          CRI : constant X509.Byte_Seq :=
             X509.Byte_Seq (CRI_Buf (0 .. CRI_Pos - 1));
-         Sig_DER : X509.Byte_Seq (0 .. 255) := (others => 0);
+         Sig_DER : X509.Byte_Seq (0 .. 4626) := (others => 0);
          Sig_Len : X509.N32 := 0;
          Sig_OK  : Boolean;
          Outer   : X509.N32;
@@ -379,9 +507,10 @@ package body CSR_Builder is
    is
       Pos : X509.N32 := 0;
 
-      --  Simple ASN.1 length parser
+      --  Strict canonical DER tag+length reader bounded by Limit.
       procedure Skip_Tag_Length
         (P       : in out X509.N32;
+         Limit   : X509.N32;
          Content : out X509.N32;
          Len     : out X509.N32;
          P_OK    : out Boolean)
@@ -390,23 +519,26 @@ package body CSR_Builder is
          Content := 0;
          Len := 0;
          P_OK := False;
-         if P > DER'Last then return; end if;
+         if P > Limit or else P > DER'Last then return; end if;
          P := P + 1;  --  skip tag
-         if P > DER'Last then return; end if;
+         if P > Limit or else P > DER'Last then return; end if;
          if DER (P) < 16#80# then
             Len := X509.N32 (DER (P));
             P := P + 1;
          elsif DER (P) = 16#81# then
-            if P + 1 > DER'Last then return; end if;
+            if P + 1 > Limit or else P + 1 > DER'Last then return; end if;
             Len := X509.N32 (DER (P + 1));
+            if Len < 128 then return; end if;  --  non-minimal DER length
             P := P + 2;
          elsif DER (P) = 16#82# then
-            if P + 2 > DER'Last then return; end if;
+            if P + 2 > Limit or else P + 2 > DER'Last then return; end if;
             Len := X509.N32 (DER (P + 1)) * 256 + X509.N32 (DER (P + 2));
+            if Len < 256 then return; end if;  --  non-minimal DER length
             P := P + 3;
          else
             return;
          end if;
+         if Len > Limit - P + 1 then return; end if;
          Content := P;
          P_OK := True;
       end Skip_Tag_Length;
@@ -463,80 +595,81 @@ package body CSR_Builder is
 
       if DER'Length < 10 then return; end if;
 
-      --  Outer SEQUENCE
+      --  Outer SEQUENCE must span the entire DER input (no trailing bytes)
       declare
          Outer_Content, Outer_Len : X509.N32;
          P_OK : Boolean;
       begin
          if DER (0) /= 16#30# then return; end if;
-         Skip_Tag_Length (Pos, Outer_Content, Outer_Len, P_OK);
-         if not P_OK then return; end if;
+         Skip_Tag_Length (Pos, DER'Last, Outer_Content, Outer_Len, P_OK);
+         if not P_OK or else Outer_Len = 0 or else Outer_Content + Outer_Len - 1 /= DER'Last then
+            return;
+         end if;
       end;
 
       --  CertificationRequestInfo SEQUENCE
       declare
-         CRI_Start : constant X509.N32 := Pos;
          CRI_Content, CRI_Len : X509.N32;
          P_OK : Boolean;
       begin
-         if DER (Pos) /= 16#30# then return; end if;
-         Skip_Tag_Length (Pos, CRI_Content, CRI_Len, P_OK);
-         if not P_OK then return; end if;
+         if Pos > DER'Last or else DER (Pos) /= 16#30# then return; end if;
+         Skip_Tag_Length (Pos, DER'Last, CRI_Content, CRI_Len, P_OK);
+         if not P_OK or else CRI_Len = 0 then return; end if;
 
          declare
             CRI_End : constant X509.N32 := CRI_Content + CRI_Len - 1;
          begin
-            --  Skip version INTEGER
+            --  Version INTEGER (RFC 2986: must be v1 = 0)
             if Pos > CRI_End or else DER (Pos) /= 16#02# then return; end if;
             declare
                V_Content, V_Len : X509.N32;
             begin
-               Skip_Tag_Length (Pos, V_Content, V_Len, P_OK);
-               if not P_OK then return; end if;
+               Skip_Tag_Length (Pos, CRI_End, V_Content, V_Len, P_OK);
+               if not P_OK or else V_Len /= 1 or else DER (V_Content) /= 0 then return; end if;
                Pos := V_Content + V_Len;
             end;
 
             --  Subject Name SEQUENCE
             if Pos > CRI_End or else DER (Pos) /= 16#30# then return; end if;
             declare
-               Subj_Start : constant X509.N32 := Pos;
                Subj_Content, Subj_Len : X509.N32;
             begin
-               Skip_Tag_Length (Pos, Subj_Content, Subj_Len, P_OK);
+               Skip_Tag_Length (Pos, CRI_End, Subj_Content, Subj_Len, P_OK);
                if not P_OK then return; end if;
-               declare
-                  Subj_End : constant X509.N32 := Subj_Content + Subj_Len - 1;
-               begin
-                  --  Extract CN
+               if Subj_Len > 0 then
                   declare
-                     CN : constant String :=
-                        Find_RDN_Value (Subj_Content, Subj_End,
-                           X509.Byte_Seq (OID_Common_Name));
-                     L : constant Natural :=
-                        Natural'Min (CN'Length, Subject.CN'Length);
+                     Subj_End : constant X509.N32 := Subj_Content + Subj_Len - 1;
                   begin
-                     if L > 0 then
-                        Subject.CN (1 .. L) := CN (1 .. L);
-                        Subject.CN_Len := L;
-                     end if;
-                  end;
+                     --  Extract CN
+                     declare
+                        CN : constant String :=
+                           Find_RDN_Value (Subj_Content, Subj_End,
+                              X509.Byte_Seq (OID_Common_Name));
+                        L : constant Natural :=
+                           Natural'Min (CN'Length, Subject.CN'Length);
+                     begin
+                        if L > 0 then
+                           Subject.CN (1 .. L) := CN (1 .. L);
+                           Subject.CN_Len := L;
+                        end if;
+                     end;
 
-                  --  Extract Org
-                  declare
-                     O : constant String :=
-                        Find_RDN_Value (Subj_Content, Subj_End,
-                           X509.Byte_Seq (OID_Organization));
-                     L : constant Natural :=
-                        Natural'Min (O'Length, Subject.Org'Length);
-                  begin
-                     if L > 0 then
-                        Subject.Org (1 .. L) := O (1 .. L);
-                        Subject.Org_Len := L;
-                     end if;
+                     --  Extract Org
+                     declare
+                        O : constant String :=
+                           Find_RDN_Value (Subj_Content, Subj_End,
+                              X509.Byte_Seq (OID_Organization));
+                        L : constant Natural :=
+                           Natural'Min (O'Length, Subject.Org'Length);
+                     begin
+                        if L > 0 then
+                           Subject.Org (1 .. L) := O (1 .. L);
+                           Subject.Org_Len := L;
+                        end if;
+                     end;
                   end;
-
-                  Pos := Subj_Content + Subj_Len;
-               end;
+               end if;
+               Pos := Subj_Content + Subj_Len;
             end;
 
             --  SubjectPublicKeyInfo SEQUENCE — copy the whole thing
@@ -545,8 +678,8 @@ package body CSR_Builder is
                SPKI_Start : constant X509.N32 := Pos;
                SPKI_Content, SPKI_L : X509.N32;
             begin
-               Skip_Tag_Length (Pos, SPKI_Content, SPKI_L, P_OK);
-               if not P_OK then return; end if;
+               Skip_Tag_Length (Pos, CRI_End, SPKI_Content, SPKI_L, P_OK);
+               if not P_OK or else SPKI_L = 0 then return; end if;
                Pos := SPKI_Content + SPKI_L;
                declare
                   Total : constant X509.N32 := Pos - SPKI_Start;
@@ -566,29 +699,39 @@ package body CSR_Builder is
    procedure Verify_CSR (DER : X509.Byte_Seq; OK : out Boolean) is
       Pos : X509.N32 := 0;
 
-      procedure TL (P : in out X509.N32; Tag : X509.Byte;
-                    Content : out X509.N32; Len : out X509.N32; Good : out Boolean) is
+      procedure TL
+        (Buf     : X509.Byte_Seq;
+         P       : in out X509.N32;
+         Limit   : X509.N32;
+         Tag     : X509.Byte;
+         Content : out X509.N32;
+         Len     : out X509.N32;
+         Good    : out Boolean) is
       begin
          Content := 0; Len := 0; Good := False;
-         if P > DER'Last or else DER (P) /= Tag then return; end if;
+         if P > Limit or else P > Buf'Last or else Buf (P) /= Tag then return; end if;
          P := P + 1;
-         if P > DER'Last then return; end if;
-         if DER (P) < 16#80# then
-            Len := X509.N32 (DER (P)); P := P + 1;
-         elsif DER (P) = 16#81# and then P + 1 <= DER'Last then
-            Len := X509.N32 (DER (P + 1)); P := P + 2;
-         elsif DER (P) = 16#82# and then P + 2 <= DER'Last then
-            Len := X509.N32 (DER (P + 1)) * 256 + X509.N32 (DER (P + 2)); P := P + 3;
+         if P > Limit or else P > Buf'Last then return; end if;
+         if Buf (P) < 16#80# then
+            Len := X509.N32 (Buf (P)); P := P + 1;
+         elsif Buf (P) = 16#81# and then P + 1 <= Limit and then P + 1 <= Buf'Last then
+            Len := X509.N32 (Buf (P + 1));
+            if Len < 128 then return; end if;
+            P := P + 2;
+         elsif Buf (P) = 16#82# and then P + 2 <= Limit and then P + 2 <= Buf'Last then
+            Len := X509.N32 (Buf (P + 1)) * 256 + X509.N32 (Buf (P + 2));
+            if Len < 256 then return; end if;
+            P := P + 3;
          else
             return;
          end if;
-         if Len > DER'Last - P + 1 then return; end if;
+         if Len > Limit - P + 1 then return; end if;
          Content := P;
          Good := True;
       end TL;
 
       --  ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER } into two
-      --  fixed halves, right-aligned, leading zero stripped.
+      --  fixed halves, right-aligned, leading zero stripped (canonical DER).
       procedure Split_Sig (Sig : X509.Byte_Seq; N : X509.N32;
                            R, S : out X509.Byte_Seq; Good : out Boolean) is
          P : X509.N32 := Sig'First;
@@ -600,12 +743,16 @@ package body CSR_Builder is
             if P > Sig'Last or else Sig (P) /= 16#02# then return; end if;
             P := P + 1;
             if P > Sig'Last then return; end if;
+            if Sig (P) >= 16#80# then return; end if;
             IL := X509.N32 (Sig (P)); P := P + 1;
             if IL = 0 or else IL > Sig'Last - P + 1 then return; end if;
             IC := P; P := P + IL;
-            while IL > 0 and then Sig (IC) = 0 loop
+            if Sig (IC) = 0 then
+               if IL < 2 or else Sig (IC + 1) < 16#80# then return; end if;
                IC := IC + 1; IL := IL - 1;
-            end loop;
+            elsif Sig (IC) >= 16#80# then
+               return;
+            end if;
             if IL > N then return; end if;
             for I in 0 .. IL - 1 loop
                Out_H (Out_H'First + (N - IL) + I) := Sig (IC + I);
@@ -618,53 +765,103 @@ package body CSR_Builder is
          if P > Sig'Last or else Sig (P) /= 16#30# then return; end if;
          P := P + 1;
          if P > Sig'Last then return; end if;
+         if Sig (P) >= 16#80# then return; end if;
          L := X509.N32 (Sig (P)); P := P + 1;
-         if L > Sig'Last - P + 1 then return; end if;
+         if L > Sig'Last - P + 1 or else P + L - 1 /= Sig'Last then return; end if;
          C := P;
          Half (R, G1); Half (S, G2);
          Good := G1 and G2 and P = C + L;
       end Split_Sig;
 
+      --  Canonical AlgorithmIdentifier inner content bytes (exact match,
+      --  parameters absent for Ed25519 / ECDSA-sig / ML-DSA, namedCurve OID
+      --  for ECDSA SPKI).
+      SPKI_Alg_Ed25519 : constant X509.Byte_Seq :=
+        (16#06#, 16#03#, 16#2B#, 16#65#, 16#70#);
+      SPKI_Alg_P256    : constant X509.Byte_Seq :=
+        (16#06#, 16#07#, 16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#02#, 16#01#,
+         16#06#, 16#08#, 16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#03#, 16#01#, 16#07#);
+      SPKI_Alg_P384    : constant X509.Byte_Seq :=
+        (16#06#, 16#07#, 16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#02#, 16#01#,
+         16#06#, 16#05#, 16#2B#, 16#81#, 16#04#, 16#00#, 16#22#);
+      Alg_MLDSA44      : constant X509.Byte_Seq :=
+        (16#06#, 16#09#, 16#60#, 16#86#, 16#48#, 16#01#,
+         16#65#, 16#03#, 16#04#, 16#03#, 16#11#);
+      Alg_MLDSA65      : constant X509.Byte_Seq :=
+        (16#06#, 16#09#, 16#60#, 16#86#, 16#48#, 16#01#,
+         16#65#, 16#03#, 16#04#, 16#03#, 16#12#);
+      Alg_MLDSA87      : constant X509.Byte_Seq :=
+        (16#06#, 16#09#, 16#60#, 16#86#, 16#48#, 16#01#,
+         16#65#, 16#03#, 16#04#, 16#03#, 16#13#);
+      Sig_Alg_P256     : constant X509.Byte_Seq :=
+        (16#06#, 16#08#, 16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#04#, 16#03#, 16#02#);
+      Sig_Alg_P384     : constant X509.Byte_Seq :=
+        (16#06#, 16#08#, 16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#04#, 16#03#, 16#03#);
+
       Outer_C, Outer_L, CRI_C, CRI_L, Alg_C, Alg_L, Sig_C, Sig_L : X509.N32;
       G : Boolean;
       CRI_Start : X509.N32;
-      SPKI      : X509.Byte_Seq (0 .. 511) := (others => 0);
+      SPKI      : X509.Byte_Seq (0 .. Key_Util.Max_SPKI_DER - 1) := (others => 0);
       SPKI_Len  : X509.N32;
       Subject   : Cert_Builder.DN;
-      Bits_First, Bits_Len : X509.N32;
-      Bits_OK   : Boolean;
+      SPKI_Pos, SPKI_Seq_C, SPKI_Seq_L : X509.N32;
+      SPKI_Alg_C, SPKI_Alg_L, SPKI_Bit_C, SPKI_Bit_L : X509.N32;
    begin
       OK := False;
-      TL (Pos, 16#30#, Outer_C, Outer_L, G);
-      if not G then return; end if;
+      if DER'Length < 10 then return; end if;
+
+      --  Strict outer CertificationRequest SEQUENCE with zero trailing bytes
+      TL (DER, Pos, DER'Last, 16#30#, Outer_C, Outer_L, G);
+      if not G or else Outer_L = 0 or else Outer_C + Outer_L - 1 /= DER'Last then
+         return;
+      end if;
       CRI_Start := Pos;
-      TL (Pos, 16#30#, CRI_C, CRI_L, G);                    --  CertificationRequestInfo
-      if not G then return; end if;
+      TL (DER, Pos, DER'Last, 16#30#, CRI_C, CRI_L, G);     --  CertificationRequestInfo
+      if not G or else CRI_L = 0 then return; end if;
       Pos := CRI_C + CRI_L;
-      TL (Pos, 16#30#, Alg_C, Alg_L, G);                    --  signatureAlgorithm
-      if not G then return; end if;
+      TL (DER, Pos, DER'Last, 16#30#, Alg_C, Alg_L, G);     --  signatureAlgorithm
+      if not G or else Alg_L = 0 then return; end if;
       Pos := Alg_C + Alg_L;
-      TL (Pos, 16#03#, Sig_C, Sig_L, G);                    --  signature BIT STRING
+      TL (DER, Pos, DER'Last, 16#03#, Sig_C, Sig_L, G);     --  signature BIT STRING
       if not G or else Sig_L < 2 or else DER (Sig_C) /= 0 then return; end if;
+      if Sig_C + Sig_L - 1 /= DER'Last then return; end if;  --  trailing bytes forbidden
 
       Parse_CSR (DER, Subject, SPKI, SPKI_Len, G);
       if not G or else SPKI_Len = 0 then return; end if;
-      Cert_Builder.Public_Key_Bits (SPKI (0 .. SPKI_Len - 1), Bits_First, Bits_Len, Bits_OK);
-      if not Bits_OK then return; end if;
+
+      --  Strictly parse SPKI ::= SEQUENCE { algorithm AlgorithmIdentifier,
+      --                                     subjectPublicKey BIT STRING }
+      --  with zero trailing bytes and unused_bits = 0.
+      SPKI_Pos := 0;
+      TL (SPKI, SPKI_Pos, SPKI_Len - 1, 16#30#, SPKI_Seq_C, SPKI_Seq_L, G);
+      if not G or else SPKI_Seq_L = 0 or else SPKI_Seq_C + SPKI_Seq_L /= SPKI_Len then
+         return;
+      end if;
+      TL (SPKI, SPKI_Pos, SPKI_Len - 1, 16#30#, SPKI_Alg_C, SPKI_Alg_L, G);
+      if not G or else SPKI_Alg_L = 0 then return; end if;
+      SPKI_Pos := SPKI_Alg_C + SPKI_Alg_L;
+      TL (SPKI, SPKI_Pos, SPKI_Len - 1, 16#03#, SPKI_Bit_C, SPKI_Bit_L, G);
+      if not G or else SPKI_Bit_L < 2 or else SPKI (SPKI_Bit_C) /= 0 then return; end if;
+      if SPKI_Bit_C + SPKI_Bit_L /= SPKI_Len then return; end if;
 
       declare
-         CRI     : constant X509.Byte_Seq := DER (CRI_Start .. CRI_C + CRI_L - 1);
-         Sig     : constant X509.Byte_Seq := DER (Sig_C + 1 .. Sig_C + Sig_L - 1);
-         Key     : constant X509.Byte_Seq := SPKI (Bits_First .. Bits_First + Bits_Len - 1);
-         Is_Ed   : constant Boolean :=
-           (for some I in SPKI'First .. SPKI_Len - 5 =>
-              SPKI (I .. I + 4) = X509.Byte_Seq'(16#06#, 16#03#, 16#2B#, 16#65#, 16#70#));
-         Is_P256 : constant Boolean :=
-           (for some I in SPKI'First .. SPKI_Len - 8 =>
-              SPKI (I .. I + 7) = X509.Byte_Seq'(16#2A#, 16#86#, 16#48#, 16#CE#, 16#3D#, 16#03#, 16#01#, 16#07#));
-         Is_P384 : constant Boolean :=
-           (for some I in SPKI'First .. SPKI_Len - 5 =>
-              SPKI (I .. I + 4) = X509.Byte_Seq'(16#2B#, 16#81#, 16#04#, 16#00#, 16#22#));
+         CRI      : constant X509.Byte_Seq := DER (CRI_Start .. CRI_C + CRI_L - 1);
+         Sig_Alg  : constant X509.Byte_Seq := DER (Alg_C .. Alg_C + Alg_L - 1);
+         Sig      : constant X509.Byte_Seq := DER (Sig_C + 1 .. Sig_C + Sig_L - 1);
+         SPKI_Alg : constant X509.Byte_Seq := SPKI (SPKI_Alg_C .. SPKI_Alg_C + SPKI_Alg_L - 1);
+         Key      : constant X509.Byte_Seq := SPKI (SPKI_Bit_C + 1 .. SPKI_Bit_C + SPKI_Bit_L - 1);
+         Is_Ed    : constant Boolean :=
+           SPKI_Alg = SPKI_Alg_Ed25519 and then Sig_Alg = SPKI_Alg_Ed25519;
+         Is_P256  : constant Boolean :=
+           SPKI_Alg = SPKI_Alg_P256 and then Sig_Alg = Sig_Alg_P256;
+         Is_P384  : constant Boolean :=
+           SPKI_Alg = SPKI_Alg_P384 and then Sig_Alg = Sig_Alg_P384;
+         Is_M44   : constant Boolean :=
+           SPKI_Alg = Alg_MLDSA44 and then Sig_Alg = Alg_MLDSA44;
+         Is_M65   : constant Boolean :=
+           SPKI_Alg = Alg_MLDSA65 and then Sig_Alg = Alg_MLDSA65;
+         Is_M87   : constant Boolean :=
+           SPKI_Alg = Alg_MLDSA87 and then Sig_Alg = Alg_MLDSA87;
       begin
          if Is_Ed then
             if Key'Length /= 32 or else Sig'Length /= 64 then return; end if;
@@ -731,6 +928,72 @@ package body CSR_Builder is
                   SN (I) := Byte (S (X509.N32 (I)));
                end loop;
                OK := SPARKTLSCrypto.P384.ECDSA.Verify (Bytes_48 (H), Qx, Qy, RN, SN);
+            end;
+         elsif Is_M44 then
+            if Key'Length /= MLDSA.ML_DSA_44.Public_Key_Bytes
+              or else Sig'Length /= MLDSA.ML_DSA_44.Signature_Bytes
+            then
+               return;
+            end if;
+            declare
+               PK_M  : MLDSA.ML_DSA_44.Public_Key;
+               Sig_M : MLDSA.ML_DSA_44.Signature;
+               Msg_M : MLDSA.Byte_Seq (0 .. MLDSA.I32 (CRI'Length) - 1);
+            begin
+               for I in PK_M'Range loop
+                  PK_M (I) := MLDSA.Byte (Key (Key'First + X509.N32 (I)));
+               end loop;
+               for I in Sig_M'Range loop
+                  Sig_M (I) := MLDSA.Byte (Sig (Sig'First + X509.N32 (I)));
+               end loop;
+               for I in Msg_M'Range loop
+                  Msg_M (I) := MLDSA.Byte (CRI (CRI'First + X509.N32 (I)));
+               end loop;
+               OK := MLDSA.ML_DSA_44.Verify (PK_M, Msg_M, MLDSA.ML_DSA_44.Empty_Context, Sig_M);
+            end;
+         elsif Is_M65 then
+            if Key'Length /= MLDSA.ML_DSA_65.Public_Key_Bytes
+              or else Sig'Length /= MLDSA.ML_DSA_65.Signature_Bytes
+            then
+               return;
+            end if;
+            declare
+               PK_M  : MLDSA.ML_DSA_65.Public_Key;
+               Sig_M : MLDSA.ML_DSA_65.Signature;
+               Msg_M : MLDSA.Byte_Seq (0 .. MLDSA.I32 (CRI'Length) - 1);
+            begin
+               for I in PK_M'Range loop
+                  PK_M (I) := MLDSA.Byte (Key (Key'First + X509.N32 (I)));
+               end loop;
+               for I in Sig_M'Range loop
+                  Sig_M (I) := MLDSA.Byte (Sig (Sig'First + X509.N32 (I)));
+               end loop;
+               for I in Msg_M'Range loop
+                  Msg_M (I) := MLDSA.Byte (CRI (CRI'First + X509.N32 (I)));
+               end loop;
+               OK := MLDSA.ML_DSA_65.Verify (PK_M, Msg_M, MLDSA.ML_DSA_65.Empty_Context, Sig_M);
+            end;
+         elsif Is_M87 then
+            if Key'Length /= MLDSA.ML_DSA_87.Public_Key_Bytes
+              or else Sig'Length /= MLDSA.ML_DSA_87.Signature_Bytes
+            then
+               return;
+            end if;
+            declare
+               PK_M  : MLDSA.ML_DSA_87.Public_Key;
+               Sig_M : MLDSA.ML_DSA_87.Signature;
+               Msg_M : MLDSA.Byte_Seq (0 .. MLDSA.I32 (CRI'Length) - 1);
+            begin
+               for I in PK_M'Range loop
+                  PK_M (I) := MLDSA.Byte (Key (Key'First + X509.N32 (I)));
+               end loop;
+               for I in Sig_M'Range loop
+                  Sig_M (I) := MLDSA.Byte (Sig (Sig'First + X509.N32 (I)));
+               end loop;
+               for I in Msg_M'Range loop
+                  Msg_M (I) := MLDSA.Byte (CRI (CRI'First + X509.N32 (I)));
+               end loop;
+               OK := MLDSA.ML_DSA_87.Verify (PK_M, Msg_M, MLDSA.ML_DSA_87.Empty_Context, Sig_M);
             end;
          end if;
       end;

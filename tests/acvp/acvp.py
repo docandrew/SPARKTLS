@@ -68,7 +68,17 @@ def kas_ecc(vs, g):
             and g.get("scheme") == "ephemeralUnified")
 
 def mlkem(vs, g):
-    return g.get("parameterSet") == "ML-KEM-768"
+    return g.get("parameterSet") in ("ML-KEM-768", "ML-KEM-1024")
+
+def mldsa(vs, g):
+    if g.get("parameterSet") not in ("ML-DSA-44", "ML-DSA-65", "ML-DSA-87"):
+        return False
+    mode = vs.get("mode")
+    if mode == "keyGen":
+        return True
+    if mode in ("sigGen", "sigVer"):
+        return g.get("signatureInterface") == "internal"
+    return False
 
 def ecdsa_sigver(vs, g):
     # The pairings TLS uses: the verifier takes a digest of the curve's size.
@@ -102,6 +112,8 @@ NIST = [
     ("TLS-v1.2-KDF-RFC7627", tls12), ("TLS-v1.3-KDF-RFC8446", tls13),
     ("hmacDRBG-SP800-90Ar1", drbg),
     ("ML-KEM-keyGen-FIPS203", mlkem), ("ML-KEM-encapDecap-FIPS203", mlkem),
+    ("ML-DSA-keyGen-FIPS204", mldsa), ("ML-DSA-sigGen-FIPS204", mldsa),
+    ("ML-DSA-sigVer-FIPS204", mldsa),
     ("ECDSA-SigVer-FIPS186-5", ecdsa_sigver), ("EDDSA-SigVer-1.0", eddsa_sigver),
     ("RSA-SigVer-FIPS186-5", rsa_sigver),
 ]
@@ -110,7 +122,7 @@ BSSL = [
     ("ACVP-AES-GCM", aes_gcm), ("SHA2-256", sha2), ("SHA2-384", sha2), ("SHA2-512", sha2),
     ("HMAC-SHA2-256", hmac), ("HMAC-SHA2-384", hmac),
     ("KDA", hkdf), ("TLS12", tls12), ("TLS13", tls13), ("hmacDRBG", drbg), ("KAS-ECC-SSC", kas_ecc),
-    ("ML-KEM", mlkem), ("ECDSA", ecdsa_sigver), ("EDDSA", eddsa_sigver), ("RSA", rsa_sigver),
+    ("ML-KEM", mlkem), ("ML-DSA", mldsa), ("ECDSA", ecdsa_sigver), ("EDDSA", eddsa_sigver), ("RSA", rsa_sigver),
 ]
 
 # ---------------------------------------------------------------------------

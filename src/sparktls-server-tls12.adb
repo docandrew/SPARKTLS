@@ -454,7 +454,7 @@ is
             when Sign_Ed25519    =>
                return Scheme = Sig_Ed25519;
 
-            when Sign_None       =>
+            when Sign_None | Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87 =>
                return False;
          end case;
       end Compatible_Local_Sig;
@@ -486,7 +486,7 @@ is
             when Sign_Ed25519    =>
                Negotiated := Sig_Ed25519;
 
-            when Sign_None       =>
+            when Sign_None | Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87 =>
                null;
          end case;
          --  RFC 5246 7.4.1.4.1 strong-hash invariant: every value
@@ -569,7 +569,7 @@ is
                         exit;
                      end if;
 
-                  when Sign_None       =>
+                  when Sign_None | Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87 =>
                      null;
                end case;
             end;
@@ -662,14 +662,14 @@ is
                end if;
 
             when Group_Secp256r1 =>
-               Draw (Byte_Seq (S.HC.KE.P256_SK), Rand_OK);
+               SPARKTLS.Handshake.Draw_P256_Scalar (S.HC.KE.P256_SK, Rand_OK);
                if not Rand_OK then
                   Send_Alert_And_Error (S, Entropy_Failure, Result);
                   return;
                end if;
 
             when Group_Secp384r1 =>
-               Draw (Byte_Seq (S.HC.KE.P384_SK), Rand_OK);
+               SPARKTLS.Handshake.Draw_P384_Scalar (S.HC.KE.P384_SK, Rand_OK);
                if not Rand_OK then
                   Send_Alert_And_Error (S, Entropy_Failure, Result);
                   return;
@@ -682,6 +682,26 @@ is
          if Cfg.Require_ALPN and then not SPARKTLS.Handshake.Server_Msgs.Has_ALPN_Match (S.HC) then
             Send_Alert_And_Error (S, No_Application_Protocol, Result);
             return;
+         end if;
+
+         --  Decide whether a live TEK is available BEFORE emitting ServerHello
+         --  so we never advertise session_ticket without a real sealing key.
+         S.HC.T12.Ticket_Will_Issue := False;
+         if S.HC.T12.Ticket_Offered
+           and then Cfg.Get_Active_TEK /= null
+           and then Cfg.Get_Time /= null
+         then
+            declare
+               Probe_ID  : Byte_Seq (0 .. 3) := (others => 0);
+               Probe_TEK : Byte_Seq (0 .. 31) := (others => 0);
+               Have_TEK  : Boolean := False;
+            begin
+               Cfg.Get_Active_TEK.all (Probe_ID, Probe_TEK, Have_TEK);
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (Probe_TEK);
+               pragma Warnings (GNATProve, On, "statement has no effect");
+               S.HC.T12.Ticket_Will_Issue := Have_TEK;
+            end;
          end if;
 
          --  1. ServerHello
@@ -1064,9 +1084,11 @@ is
       begin
          --  Get_Time /= null for the same reason as the full flight: an
          --  unexpirable ticket is worse than no ticket. Have_TEK stays
-         --  False, which the NST path already reads as "issue nothing".
+         --  False, which gates both the SH session_ticket echo and NST.
+         S.HC.T12.Ticket_Will_Issue := False;
          if Cfg.Get_Active_TEK /= null and then Cfg.Get_Time /= null then
             Cfg.Get_Active_TEK.all (Active_Key_ID, Active_TEK, Have_TEK);
+            S.HC.T12.Ticket_Will_Issue := Have_TEK;
          end if;
          --  Mirror the full-flight setup that Build_Server_Flight_12_Full
          --  did before we diverted. We don't pick a group (no ECDHE), we
@@ -1082,6 +1104,9 @@ is
          begin
             Draw (Byte_Seq (Server_Random), Rand_OK);
             if not Rand_OK then
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (Active_TEK);
+               pragma Warnings (GNATProve, On, "statement has no effect");
                Send_Alert_And_Error (S, Entropy_Failure, Result);
                return;
             end if;
@@ -1089,23 +1114,31 @@ is
          end;
 
          if Cfg.Require_ALPN and then not SPARKTLS.Handshake.Server_Msgs.Has_ALPN_Match (S.HC) then
+            pragma Warnings (GNATProve, Off, "statement has no effect");
+            Sanitize (Active_TEK);
+            pragma Warnings (GNATProve, On, "statement has no effect");
             Send_Alert_And_Error (S, No_Application_Protocol, Result);
             return;
          end if;
 
-         --  1. ServerHello (with empty session_ticket ext, since
-         --     TLS12_Ticket_Offered + TLS12_Ticket_Keys are set).
+         --  1. ServerHello (with empty session_ticket ext iff Have_TEK).
          declare
             Hello_Buf : Byte_Seq (0 .. Max_Server_Hello_12 - 1);
             Hello_Len : N32;
          begin
             if S.HC.Cfg not in Ready_Config then
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (Active_TEK);
+               pragma Warnings (GNATProve, On, "statement has no effect");
                Enter_Error_State (S, Internal_Error);
                Result := Error_Alert;
                return;
             end if;
             Build_Server_Hello_12 (S.Negotiated_Suite, S.Negotiated_ALPN, S.HC, Hello_Buf, Hello_Len);
             if Hello_Len = 0 then
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (Active_TEK);
+               pragma Warnings (GNATProve, On, "statement has no effect");
                Send_Alert_And_Error
                  (S, (if S.HC.Ext_Parse_Err = Entropy_Failure then Entropy_Failure else Internal_Error), Result);
                return;
@@ -1113,6 +1146,9 @@ is
             Append_Transcript (S.HC, Hello_Buf (0 .. Hello_Len - 1));
             Records.Build_Handshake_Record (Hello_Buf (0 .. Hello_Len - 1), S.Output, Rec_Out);
             if Rec_Out = 0 then
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (Active_TEK);
+               pragma Warnings (GNATProve, On, "statement has no effect");
                Send_Alert_And_Error (S, Insufficient_Buffer, Result);
                return;
             end if;
@@ -1123,22 +1159,28 @@ is
          Derive_Keys_Resumed_12 (S, Cfg);
 
          --  3. NewSessionTicket (re-issued under our active TEK with a
-         --     fresh nonce). RFC 5077 3.3: the server MUST send NST in
-         --     the resumed flight if it advertised session_ticket in SH.
-         Issue_Resumed_NST_12
-           (S,
-            Cfg,
-            SPARKTLS.Tickets.Bytes_4 (Active_Key_ID),
-            SPARKTLS.Tickets.Bytes_32 (Active_TEK),
-            NST_OK,
-            NST_Err);
-         pragma Warnings (GNATProve, Off, "statement has no effect");
-         Sanitize (Active_TEK);
-         pragma Warnings (GNATProve, On, "statement has no effect");
+         --     fresh nonce), ONLY when Have_TEK = True (never seal under an
+         --     all-zero TEK).
+         if Have_TEK then
+            Issue_Resumed_NST_12
+              (S,
+               Cfg,
+               SPARKTLS.Tickets.Bytes_4 (Active_Key_ID),
+               SPARKTLS.Tickets.Bytes_32 (Active_TEK),
+               NST_OK,
+               NST_Err);
+            pragma Warnings (GNATProve, Off, "statement has no effect");
+            Sanitize (Active_TEK);
+            pragma Warnings (GNATProve, On, "statement has no effect");
 
-         if not NST_OK then
-            Send_Alert_And_Error (S, NST_Err, Result);
-            return;
+            if not NST_OK then
+               Send_Alert_And_Error (S, NST_Err, Result);
+               return;
+            end if;
+         else
+            pragma Warnings (GNATProve, Off, "statement has no effect");
+            Sanitize (Active_TEK);
+            pragma Warnings (GNATProve, On, "statement has no effect");
          end if;
 
          --  4. ChangeCipherSpec (plaintext, content type 20).
@@ -1755,7 +1797,7 @@ is
          when Group_Secp384r1 =>
             Shared_Secret_P384_12 (KE, OK, Err);
 
-         when Group_X25519MLKEM768 =>
+         when Group_X25519MLKEM768 | Group_MLKEM768 | Group_MLKEM1024 =>
             --  TLS 1.3 only; never negotiated by the TLS 1.2 server.
             OK := False;
             Err := Handshake_Failure;
@@ -2345,10 +2387,10 @@ is
             return;
          end if;
          --  Ed25519 CertificateVerify in TLS 1.2 signs the raw handshake
-         --  transcript, which the streaming transcript cannot replay, so
-         --  the scheme is not one we can verify here: illegal_parameter,
+         --  transcript, which the streaming transcript cannot replay, and
+         --  ML-DSA is TLS 1.3 only (draft-ietf-tls-mldsa): illegal_parameter,
          --  not a signature failure (RFC 5246 7.4.8).
-         if Scheme = Sig_Ed25519 then
+         if Scheme in Sig_Ed25519 | Sig_MLDSA_44 | Sig_MLDSA_65 | Sig_MLDSA_87 then
             Send_Alert_And_Error (S, Illegal_Parameter, Result);
             return;
          end if;
@@ -2359,6 +2401,11 @@ is
                    (Scheme, S.HC.Cfg.Verify_Sig_Algos, S.HC.Cfg.Verify_Sig_Algo_Count)
          then
             Send_Alert_And_Error (S, Illegal_Parameter, Result);
+            return;
+         end if;
+
+         if Sig_Len = 0 or else Sig_Len > X509.Max_Sig_Bytes then
+            Send_Alert_And_Error (S, Decode_Error, Result);
             return;
          end if;
 
@@ -2542,6 +2589,7 @@ is
       if S.HC.T12.Ticket_Offered
         and then S.HC.Cfg.Get_Active_TEK /= null
         --  Fail closed without a clock: Created_At would be 0 and the
+        and then S.HC.T12.Ticket_Will_Issue
         --  decrypt-side age check would pass forever, so the ticket
         --  would never expire. Issue none instead.
         and then S.HC.Cfg.Get_Time /= null
@@ -2562,8 +2610,19 @@ is
             Rand_OK     : Boolean;
          begin
             S.HC.Cfg.Get_Active_TEK.all (Key_ID_Buf, TEK_Buf, Have_TEK);
+            if not Have_TEK then
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (TEK_Buf);
+               pragma Warnings (GNATProve, On, "statement has no effect");
+               Enter_Error_State (S, Internal_Error);
+               OK := False;
+               return;
+            end if;
             Draw (Nonce_Buf, Rand_OK);
             if not Rand_OK then
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (TEK_Buf);
+               pragma Warnings (GNATProve, On, "statement has no effect");
                --  No nonce, no ticket, and the flight is aborted with the
                --  reason.
                Enter_Error_State (S, Entropy_Failure);

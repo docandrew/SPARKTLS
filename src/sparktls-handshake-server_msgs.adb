@@ -190,6 +190,54 @@ is
       Present := True;
    end Copy_Hybrid_KS;
 
+   --  Pure ML-KEM-768 client share: encapsulation key (1184 bytes).
+   procedure Copy_MLKEM768_KS
+     (Data    : in Byte_Seq;
+      Pos     : in N32;
+      Peer_EK : out MLKEM768_EK;
+      Present : out Boolean)
+   with
+     Pre => Data'First = 0
+            and then Pos <= N32'Last - (4 + MLKEM768_Client_Share_Len - 1)
+            and then Pos + (4 + MLKEM768_Client_Share_Len - 1) <= Data'Last,
+     Post => Present;
+
+   procedure Copy_MLKEM768_KS
+     (Data    : in Byte_Seq;
+      Pos     : in N32;
+      Peer_EK : out MLKEM768_EK;
+      Present : out Boolean) is
+   begin
+      for I in Peer_EK'Range loop
+         Peer_EK (I) := MLKEM.Byte (Data (Pos + 4 + N32 (I)));
+      end loop;
+      Present := True;
+   end Copy_MLKEM768_KS;
+
+   --  Pure ML-KEM-1024 client share: encapsulation key (1568 bytes).
+   procedure Copy_MLKEM1024_KS
+     (Data    : in Byte_Seq;
+      Pos     : in N32;
+      Peer_EK : out MLKEM1024_EK;
+      Present : out Boolean)
+   with
+     Pre => Data'First = 0
+            and then Pos <= N32'Last - (4 + MLKEM1024_Client_Share_Len - 1)
+            and then Pos + (4 + MLKEM1024_Client_Share_Len - 1) <= Data'Last,
+     Post => Present;
+
+   procedure Copy_MLKEM1024_KS
+     (Data    : in Byte_Seq;
+      Pos     : in N32;
+      Peer_EK : out MLKEM1024_EK;
+      Present : out Boolean) is
+   begin
+      for I in Peer_EK'Range loop
+         Peer_EK (I) := MLKEM.Byte (Data (Pos + 4 + N32 (I)));
+      end loop;
+      Present := True;
+   end Copy_MLKEM1024_KS;
+
    procedure Parse_KS_Data (Data : in Byte_Seq; HC : in out Handshake_Context) is
    begin
       if Data'Length < 2 then
@@ -280,6 +328,31 @@ is
                      Copy_Hybrid_KS
                        (Data, Pos, HC.KE.Hybrid_Peer_EK, HC.KE.Hybrid_Peer_PK,
                         HC.Client_Has_X25519MLKEM768);
+                     Pos := Pos + 4 + KL;
+                  elsif Group = Group_MLKEM768_Wire then
+                     if HC.Client_Has_MLKEM768 then
+                        HC.Ext_Parse_Err := Illegal_Parameter;
+                        return;
+                     end if;
+                     if KL /= MLKEM768_Client_Share_Len then
+                        HC.Ext_Parse_Err := Illegal_Parameter;
+                        return;
+                     end if;
+                     pragma Assert (Pos + 4 + MLKEM768_Client_Share_Len - 1 <= Data'Last);
+                     Copy_MLKEM768_KS (Data, Pos, HC.KE.MLKEM768_Peer_EK, HC.Client_Has_MLKEM768);
+                     Pos := Pos + 4 + KL;
+                  elsif Group = Group_MLKEM1024_Wire then
+                     if HC.Client_Has_MLKEM1024 then
+                        HC.Ext_Parse_Err := Illegal_Parameter;
+                        return;
+                     end if;
+                     if KL /= MLKEM1024_Client_Share_Len then
+                        HC.Ext_Parse_Err := Illegal_Parameter;
+                        return;
+                     end if;
+                     pragma Assert (Pos + 4 + MLKEM1024_Client_Share_Len - 1 <= Data'Last);
+                     Copy_MLKEM1024_KS
+                       (Data, Pos, HC.KE.MLKEM1024_Peer_EK, HC.Client_Has_MLKEM1024);
                      Pos := Pos + 4 + KL;
                   else
                      Pos := Pos + 4 + KL;
@@ -453,10 +526,12 @@ is
       --  In-place scan through the generated callback getter (no copy, no
       --  heap); the results are folded into HC afterwards.
       Cap    : constant N32 := HC.Cfg.DoS_Caps.Max_Supported_Groups;
-      X25519 : Boolean := False;
-      P256   : Boolean := False;
-      P384   : Boolean := False;
-      Hybrid : Boolean := False;   --  X25519MLKEM768
+      X25519    : Boolean := False;
+      P256      : Boolean := False;
+      P384      : Boolean := False;
+      Hybrid    : Boolean := False;   --  X25519MLKEM768
+      KEM768    : Boolean := False;   --  MLKEM768
+      KEM1024   : Boolean := False;   --  MLKEM1024
       Shape_Bad : Boolean := False;
 
       procedure Scan (Data : RBT.Bytes);
@@ -493,6 +568,10 @@ is
                   P384 := True;
                elsif Grp = Group_X25519MLKEM768_Wire then
                   Hybrid := True;
+               elsif Grp = Group_MLKEM768_Wire then
+                  KEM768 := True;
+               elsif Grp = Group_MLKEM1024_Wire then
+                  KEM1024 := True;
                end if;
             end;
          end loop;
@@ -519,6 +598,12 @@ is
       end if;
       if Hybrid then
          HC.Client_Supports_X25519MLKEM768 := True;
+      end if;
+      if KEM768 then
+         HC.Client_Supports_MLKEM768 := True;
+      end if;
+      if KEM1024 then
+         HC.Client_Supports_MLKEM1024 := True;
       end if;
    end Parse_Supported_Groups_Extension;
 
@@ -1316,7 +1401,13 @@ is
       then
          if Negotiated = Suite_None then
             Negotiated := To_Suite (Val);
-         elsif Val = Wire_Suite_CHACHA20_POLY1305_SHA256 then
+         elsif HC.Cfg.PQ_Policy /= PQ_Preferred
+           and then Val = Wire_Suite_AES_256_GCM_SHA384
+         then
+            Negotiated := Suite_AES_256_GCM_SHA384;
+         elsif HC.Cfg.PQ_Policy = PQ_Preferred
+           and then Val = Wire_Suite_CHACHA20_POLY1305_SHA256
+         then
             Negotiated := To_Suite (Val);
          end if;
       end if;

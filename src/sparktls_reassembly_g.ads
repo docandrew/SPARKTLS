@@ -50,8 +50,11 @@ package SPARKTLS_Reassembly_G with SPARK_Mode => On is
    Max_Record_Size : constant := Max_Record_Plaintext + Max_Record_Overhead;
 
    --  Capacity of the IO buffers wire data is sliced from. Large enough for
-   --  two max-size records so the caller need not drain after every record.
-   IO_Buffer_Capacity : constant N32 := 2 * Max_Record_Size;
+   --  five max-size records (~83 KB) so an entire post-quantum server flight
+   --  (ML-KEM-1024 ServerHello + up to 65 KB multi-cert ML-DSA-87 Certificate
+   --  chain + ML-DSA-87 CertificateVerify + Finished) fits in one flight
+   --  without mid-flight draining.
+   IO_Buffer_Capacity : constant N32 := 5 * Max_Record_Size;
 
    --  Data that came off the wire: a slice of a bounded IO buffer.
    --

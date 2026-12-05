@@ -156,7 +156,7 @@ EOF
 make_client_certs
 #  The signature_algorithms our server advertises in CertificateRequest,
 #  for the scripts that check that list (-s).
-SERVER_SIGALGS="ed25519 ecdsa_secp256r1_sha256 ecdsa_secp384r1_sha384 rsa_pss_rsae_sha256 rsa_pss_rsae_sha384 rsa_pss_rsae_sha512"
+SERVER_SIGALGS="mldsa65 mldsa87 mldsa44 ed25519 ecdsa_secp256r1_sha256 ecdsa_secp384r1_sha384 rsa_pss_rsae_sha256 rsa_pss_rsae_sha384 rsa_pss_rsae_sha512"
 
 # All TLS 1.3 test scripts
 ALL_TESTS=(

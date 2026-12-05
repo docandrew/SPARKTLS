@@ -29,7 +29,7 @@ package CSR_Builder is
       SPKI     : out X509.Byte_Seq;
       SPKI_Len : out X509.N32;
       OK       : out Boolean)
-   with Pre => DER'First = 0 and SPKI'First = 0 and SPKI'Length >= 256;
+   with Pre => DER'First = 0 and SPKI'First = 0 and SPKI'Length >= Key_Util.Max_SPKI_DER;
 
    --  Proof of possession: the CSR's signature, over its
    --  CertificationRequestInfo, verifies with the public key it carries.

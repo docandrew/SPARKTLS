@@ -12,10 +12,13 @@ gnat = ">=14.2.1"
 sparktls = "~0.0.0"
 [[depends-on]]
 sparkentropy = "~0.0.1"
+[[depends-on]]
+sparkmldsa = "~0.0.1"
 
 [[pins]]
 sparktls = { path='..' }
 sparkentropy = { path='../../sparkentropy' }
+sparkmldsa = { path='../../sparkmldsa' }
 
 #  FIPS 140-3 integrity test: write the module MACs into every executable
 #  this crate links (tools/fips_inject); without it RBG.Init refuses to start.

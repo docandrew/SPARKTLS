@@ -91,6 +91,45 @@ def chacha_poly_args(group, test):
             _empty_to_sentinel(test.get('tag', ''))]
 
 
+def ecdh_ecpoint_args(group, test):
+    return [_empty_to_sentinel(test.get('public', '')),
+            _empty_to_sentinel(test.get('private', '')),
+            _empty_to_sentinel(test.get('shared', ''))]
+
+
+def mldsa_verify_args(level):
+    def build(group, test):
+        return [level,
+                _empty_to_sentinel(group.get('publicKey', '')),
+                _empty_to_sentinel(test.get('msg', '')),
+                _empty_to_sentinel(test.get('ctx', '')),
+                _empty_to_sentinel(test.get('sig', ''))]
+    return build
+
+
+def mldsa_sign_args(level, from_seed):
+    def build(group, test):
+        key_hex = group.get('privateSeed', '') if from_seed else group.get('privateKey', '')
+        is_internal = 'Internal' in test.get('flags', []) and 'msg' not in test
+        if is_internal:
+            mode = 'seed_mu' if from_seed else 'sk_mu'
+            data_hex = test.get('mu', '')
+            ctx_hex = ''
+        else:
+            mode = 'seed' if from_seed else 'sk'
+            data_hex = test.get('msg', '')
+            ctx_hex = test.get('ctx', '')
+        rnd_hex = test.get('rnd', '')
+        return [level,
+                mode,
+                _empty_to_sentinel(key_hex),
+                _empty_to_sentinel(data_hex),
+                _empty_to_sentinel(ctx_hex),
+                _empty_to_sentinel(rnd_hex),
+                _empty_to_sentinel(test.get('sig', ''))]
+    return build
+
+
 SET_SPECS = {
     'rsa_signature_2048_sha256_test':
         ('rsa_pkcs1_sha256', rsa_args(32)),
@@ -130,8 +169,30 @@ SET_SPECS = {
         ('ecdsa_p256_sha256', ecdsa_args(32)),
     'ecdsa_secp384r1_sha384_test':
         ('ecdsa_p384_sha384', ecdsa_args(48)),
+    'ecdh_secp256r1_ecpoint_test':
+        ('ecdh_p256', ecdh_ecpoint_args),
+    'ecdh_secp384r1_ecpoint_test':
+        ('ecdh_p384', ecdh_ecpoint_args),
     'ed25519_test':
         ('ed25519', ed25519_args),
+    'mldsa_44_verify_test':
+        ('mldsa_verify', mldsa_verify_args('44')),
+    'mldsa_65_verify_test':
+        ('mldsa_verify', mldsa_verify_args('65')),
+    'mldsa_87_verify_test':
+        ('mldsa_verify', mldsa_verify_args('87')),
+    'mldsa_44_sign_noseed_test':
+        ('mldsa_sign', mldsa_sign_args('44', from_seed=False)),
+    'mldsa_65_sign_noseed_test':
+        ('mldsa_sign', mldsa_sign_args('65', from_seed=False)),
+    'mldsa_87_sign_noseed_test':
+        ('mldsa_sign', mldsa_sign_args('87', from_seed=False)),
+    'mldsa_44_sign_seed_test':
+        ('mldsa_sign', mldsa_sign_args('44', from_seed=True)),
+    'mldsa_65_sign_seed_test':
+        ('mldsa_sign', mldsa_sign_args('65', from_seed=True)),
+    'mldsa_87_sign_seed_test':
+        ('mldsa_sign', mldsa_sign_args('87', from_seed=True)),
     'aes_gcm_test':
         ('aes_gcm_decrypt', aes_gcm_args),
     'chacha20_poly1305_test':

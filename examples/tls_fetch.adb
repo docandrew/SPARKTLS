@@ -251,6 +251,7 @@ procedure TLS_Fetch is
    Insecure     : Boolean := False;
    Use_RFC5280  : Boolean := False;
    Algorithms   : SPARKTLS.FIPS_Mode := SPARKTLS.FIPS;
+   PQ_Policy    : SPARKTLS.Post_Quantum_Policy := SPARKTLS.PQ_Preferred;
    URL_Arg      : Natural := 0;
    CAFile_Arg   : Natural := 0;
 
@@ -266,14 +267,20 @@ begin
             Headers_Only := True;
          elsif Arg = "-k" or Arg = "--insecure" then
             Insecure := True;
-         elsif Arg = "--cafile" and I < Ada.Command_Line.Argument_Count then
+         elsif (Arg = "--cafile" or else Arg = "--ca") and I < Ada.Command_Line.Argument_Count then
             CAFile_Arg := I + 1;
          elsif CAFile_Arg = I then
-            null;  --  consumed by --cafile
+            null;  --  consumed by --cafile/--ca
          elsif Arg = "--rfc5280" then
             Use_RFC5280 := True;
          elsif Arg = "--non-fips" then
             Algorithms := SPARKTLS.Non_FIPS;
+         elsif Arg = "--pq=preferred" then
+            PQ_Policy := SPARKTLS.PQ_Preferred;
+         elsif Arg = "--pq=required" then
+            PQ_Policy := SPARKTLS.PQ_Required;
+         elsif Arg = "--pq=pure" then
+            PQ_Policy := SPARKTLS.PQ_Pure_Only;
          elsif Arg = "--revocation=off" then
             Rev_Policy := SPARKTLS.Ignore;
          elsif Arg = "--revocation=soft" then
@@ -287,7 +294,11 @@ begin
             end if;
          elsif CRL_Arg_Cnt > 0 and then CRL_Args (CRL_Arg_Cnt) = I then
             null;  --  consumed by --crl
-         elsif Arg (Arg'First) /= '-' then
+         elsif Arg'Length > 0 and then Arg (Arg'First) = '-' then
+            Put_Line (Standard_Error, "Error: unrecognized or incomplete option: " & Arg);
+            Ada.Command_Line.Set_Exit_Status (2);
+            return;
+         elsif Arg'Length > 0 then
             URL_Arg := I;
          end if;
       end;
@@ -297,11 +308,12 @@ begin
    Entropy_Random.Init (Mode => Algorithms);
 
    if URL_Arg = 0 then
-      Put_Line ("Usage: tls_fetch [-v] [-I] [-k] [--cafile <pem>] <https://...>");
+      Put_Line ("Usage: tls_fetch [-v] [-I] [-k] [--cafile <pem>] [--pq=preferred|required|pure] <https://...>");
       Put_Line ("  -v, --verbose   Show handshake details");
       Put_Line ("  -I, --head      Show response headers only");
       Put_Line ("  -k, --insecure  Skip certificate verification");
-      Put_Line ("  --cafile <pem>  Use specific CA certificate file");
+      Put_Line ("  --cafile <pem>  Use specific CA certificate file (alias: --ca)");
+      Put_Line ("  --pq=preferred|required|pure  Post-quantum policy (default preferred)");
       Put_Line ("  --non-fips      Also negotiate ChaCha20 and X25519");
       Put_Line ("  --revocation=off|soft|hard  Revocation policy (default soft)");
       Put_Line ("  --crl <der>     Attach a DER CRL for revocation checking (repeatable)");
@@ -426,6 +438,7 @@ begin
                           else SPARKTLS.Mode_WebPKI),
           Skip_Verify => Insecure,
           Algorithms  => Algorithms,
+          PQ_Policy   => PQ_Policy,
           others      => <>), Client_Pool.Handshakes);
 
       Handshake : loop
@@ -487,6 +500,38 @@ begin
                         Put ("0x" & Negotiated_Suite (S)'Image);
                   end case;
                   Put_Line (")");
+                  declare
+                     KEX : constant Maybe_ECDHE_Group := Get_Key_Exchange_Group (S);
+                     Sig : constant Maybe_Sig_Scheme := Get_Signature_Scheme (S);
+                     KEX_Str : constant String :=
+                       (case KEX is
+                          when Group_X25519          => "X25519",
+                          when Group_Secp256r1       => "secp256r1",
+                          when Group_Secp384r1       => "secp384r1",
+                          when Group_X25519MLKEM768  => "X25519MLKEM768",
+                          when Group_MLKEM768        => "MLKEM768",
+                          when Group_MLKEM1024       => "MLKEM1024",
+                          when Group_None            => "none");
+                     Sig_Str : constant String :=
+                       (case Sig is
+                          when Sig_MLDSA_44          => "ML-DSA-44",
+                          when Sig_MLDSA_65          => "ML-DSA-65",
+                          when Sig_MLDSA_87          => "ML-DSA-87",
+                          when Sig_Ed25519           => "Ed25519",
+                          when Sig_ECDSA_P256_SHA256 => "ECDSA-P256-SHA256",
+                          when Sig_ECDSA_P384_SHA384 => "ECDSA-P384-SHA384",
+                          when Sig_RSA_PSS_SHA256    => "RSA-PSS-SHA256",
+                          when Sig_RSA_PSS_SHA384    => "RSA-PSS-SHA384",
+                          when Sig_RSA_PSS_SHA512    => "RSA-PSS-SHA512",
+                          when others                => "none");
+                     Badge : constant String :=
+                       (if Is_Pure_Post_Quantum (S) then " [PURE POST-QUANTUM]"
+                        elsif Is_Post_Quantum (S) then " [POST-QUANTUM]"
+                        else "");
+                  begin
+                     Put_Line ("* Key Exchange: " & KEX_Str
+                               & ", Peer Auth: " & Sig_Str & Badge);
+                  end;
                end if;
                exit Handshake;
 

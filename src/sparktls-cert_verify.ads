@@ -11,6 +11,7 @@ with SPARKTLSCrypto.P384.ECDSA;
 package SPARKTLS.Cert_Verify
   with SPARK_Mode => On
 is
+   use type X509.Algorithm_ID;
    --  Verify a certificate's signature against its issuer's public key.
    function Verify_Cert_Signature
      (Cert_DER : Byte_Seq; Cert : X509.Certificate; Issuer : X509.Certificate)
@@ -29,6 +30,22 @@ is
       Sig      : X509.Byte_Seq;
       Signer   : X509.Certificate) return Boolean
    with Pre => Data'Last < N32'Last - 256
+               and Sig'First = 0
+               and Sig'Length > 0
+               and Sig'Length <= X509.Max_Sig_Bytes;
+
+   --  Verify Sig over X509.Byte_Seq Data without forcing callers (e.g., CRL
+   --  verification over multi-MB TBSCertList) to allocate a full stack copy.
+   --  Hashes RSA/ECDSA inputs incrementally in fixed-size stack chunks and
+   --  bounds direct stack-copy algorithms (ML-DSA, Ed25519) safely below
+   --  typical thread stack limits.
+   function Verify_Raw_Signature_X509
+     (Data     : X509.Byte_Seq;
+      Sig_Algo : X509.Algorithm_ID;
+      Sig      : X509.Byte_Seq;
+      Signer   : X509.Certificate) return Boolean
+   with Pre => Data'Length > 0
+               and Data'Last < X509.N32 (N32'Last - 256)
                and Sig'First = 0
                and Sig'Length > 0
                and Sig'Length <= X509.Max_Sig_Bytes;
@@ -61,11 +78,12 @@ is
    --  by definition, and self-signature verification is not required by
    --  RFC 5280 6.1).
    function Validate_Root
-     (Root     : X509.Certificate;
-      Root_DER : X509.Byte_Seq;
-      Now      : X509.Date_Time;
-      Mode     : Validation_Mode := Mode_WebPKI;
-      Min_RSA_Bits : Natural := 2048) return Validation_Result
+     (Root         : X509.Certificate;
+      Root_DER     : X509.Byte_Seq;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode := Mode_WebPKI;
+      Min_RSA_Bits : Natural := 2048;
+      PQ_Policy    : Post_Quantum_Policy := PQ_Preferred) return Validation_Result
    with
      Pre  =>
        Root_DER'First = 0
@@ -85,19 +103,25 @@ is
           --  RFC 5280 4.2.1.9: BC must be critical on CA certs
           and X509.Is_Basic_Constraints_Critical (Root)
           --  Full structural validity, OR every individual structural
-          --  check passes (legacy-root tolerance: Bad_Serial-only certs
-          --  like Starfield G2 violate RFC 5280 4.1.2.2 but ship in
-          --  every major trust store).
+          --  check passes except Bad_Serial (legacy-root tolerance:
+          --  Bad_Serial-only certs like Starfield G2 violate RFC 5280
+          --  4.1.2.2 but ship in every major trust store).
           and
             (X509.Is_Structurally_Valid (Root, Now)
              or else
                (X509.TBS (Root).Present
+                and not X509.Has_Bad_DER (Root)
+                and not X509.Has_Bad_PubKey (Root)
                 and not X509.Has_Duplicate_Extension (Root)
                 and not X509.Has_Bad_Extension_Criticality (Root)
                 and not X509.Has_Bad_Time_Format (Root)
                 and not X509.Has_Bad_SAN (Root)
                 and not X509.Has_Empty_Key_Usage_Value (Root)
-                and not X509.Has_Key_Cert_Sign_Without_CA (Root))));
+                and not X509.Has_Bad_MLDSA_Key_Usage (Root)
+                and not X509.Has_Key_Cert_Sign_Without_CA (Root)
+                and X509.Sig_Algorithm (Root) /= X509.Algo_Unknown
+                and X509.PK_Algorithm (Root) /= X509.Algo_Unknown
+                and X509.Sig_Algorithm (Root) = X509.Sig_Algorithm_2 (Root))));
 
    ----------------------------------------------------------------------------
    --  Chain validation building blocks
@@ -152,7 +176,8 @@ is
       --  accepts either TLS purpose, the pre-2026-09 behaviour.
       Purpose          : Validation_Purpose := Purpose_Any;
       --  Smallest RSA modulus accepted (Config.Min_RSA_Bits), every mode.
-      Min_RSA_Bits     : Natural := 2048)
+      Min_RSA_Bits     : Natural := 2048;
+      PQ_Policy        : Post_Quantum_Policy := PQ_Preferred)
       return Validation_Result
    with
      Pre  =>
@@ -406,6 +431,11 @@ is
        and then X509.N32 (Cert_DER'Length) <= X509.N32 (Max_Cert_DER),
      Post => (if OK then Id.Has_Identity and not Id.Has_Private_Key);
 
+   --  Scrub all private key material held by an Identity using volatile
+   --  zeroization and clear its active/private-key flags.
+   procedure Sanitize_Identity (Id : in out Identity)
+   with Post => not Id.Has_Identity and not Id.Has_Private_Key;
+
    --  Add an intermediate certificate to the identity's chain.
    procedure Add_Intermediate
      (Id : in out Identity; DER : X509.Byte_Seq; OK : out Boolean)
@@ -431,24 +461,29 @@ is
    --  Budget counter prevents DoS from pathological chains.
    --  Verdict of Validate_Chain_Anchored: the result plus, when Valid, the
    --  index in Roots of the trust anchor that closed the chain (so the
-   --  application hook can see which anchor vouched, e.g. for CA pinning).
+   --  application hook can see which anchor vouched, e.g. for CA pinning)
+   --  and the exact validated intermediate path Int_Path (0 .. Int_Path_Len - 1)
+   --  ordered from the leaf's direct issuer upward toward the trust anchor.
    type Chain_Verdict is record
       Result       : Validation_Result := Err_No_Trust_Anchor;
       Anchor_Index : Natural := 0;
+      Int_Path     : Validated_Int_Path := (others => 0);
+      Int_Path_Len : Natural range 0 .. Max_Validated_Chain_Ints := 0;
    end record;
 
    function Validate_Chain_Anchored
-     (Leaf_DER   : X509.Byte_Seq;
-      Leaf       : X509.Certificate;
-      Ints       : Cert_Pool;
-      Int_Count  : Natural;
-      Roots      : Root_Pool;
-      Root_Count : Natural;
-      Now        : X509.Date_Time;
-      Hostname   : String;
-      Purpose    : Validation_Purpose := Purpose_Server;
-      Mode       : Validation_Mode := Mode_WebPKI;
-      Min_RSA_Bits : Natural := 2048) return Chain_Verdict
+     (Leaf_DER     : X509.Byte_Seq;
+      Leaf         : X509.Certificate;
+      Ints         : Cert_Pool;
+      Int_Count    : Natural;
+      Roots        : Root_Pool;
+      Root_Count   : Natural;
+      Now          : X509.Date_Time;
+      Hostname     : String;
+      Purpose      : Validation_Purpose := Purpose_Server;
+      Mode         : Validation_Mode := Mode_WebPKI;
+      Min_RSA_Bits : Natural := 2048;
+      PQ_Policy    : Post_Quantum_Policy := PQ_Preferred) return Chain_Verdict
    with
      Pre  =>
        Leaf_DER'First = 0
@@ -460,23 +495,28 @@ is
        (if Validate_Chain_Anchored'Result.Result = Valid
         then
           Validate_Chain_Anchored'Result.Anchor_Index < Root_Count
-          and then Roots (Validate_Chain_Anchored'Result.Anchor_Index).Present);
+          and then Roots (Validate_Chain_Anchored'Result.Anchor_Index).Present
+          and then Validate_Chain_Anchored'Result.Int_Path_Len <= Max_Validated_Chain_Ints
+          and then (for all K in 0 .. Validate_Chain_Anchored'Result.Int_Path_Len - 1 =>
+                      Validate_Chain_Anchored'Result.Int_Path (K) < Int_Count
+                      and then Ints (Validate_Chain_Anchored'Result.Int_Path (K)).Present));
 
    function Validate_Chain
-     (Leaf_DER   : X509.Byte_Seq;
-      Leaf       : X509.Certificate;
-      Ints       : Cert_Pool;
-      Int_Count  : Natural;
-      Roots      : Root_Pool;
-      Root_Count : Natural;
-      Now        : X509.Date_Time;
-      Hostname   : String;
-      Purpose    : Validation_Purpose := Purpose_Server;
-      Mode       : Validation_Mode := Mode_WebPKI;
-      Min_RSA_Bits : Natural := 2048) return Validation_Result
+     (Leaf_DER     : X509.Byte_Seq;
+      Leaf         : X509.Certificate;
+      Ints         : Cert_Pool;
+      Int_Count    : Natural;
+      Roots        : Root_Pool;
+      Root_Count   : Natural;
+      Now          : X509.Date_Time;
+      Hostname     : String;
+      Purpose      : Validation_Purpose := Purpose_Server;
+      Mode         : Validation_Mode := Mode_WebPKI;
+      Min_RSA_Bits : Natural := 2048;
+      PQ_Policy    : Post_Quantum_Policy := PQ_Preferred) return Validation_Result
    is (Validate_Chain_Anchored
          (Leaf_DER, Leaf, Ints, Int_Count, Roots, Root_Count, Now, Hostname, Purpose, Mode,
-          Min_RSA_Bits)
+          Min_RSA_Bits, PQ_Policy)
          .Result)
    with
      Pre =>

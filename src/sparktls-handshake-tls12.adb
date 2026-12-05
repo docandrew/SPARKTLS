@@ -467,9 +467,9 @@ is
                SPARKTLSCrypto.P384.Point.P384_Mulgen_Blinded (PK_Enc, KE.P384_SK, Blind);
                Params (4 .. 4 + 96) := PK_Enc;
             end;
-         when Group_X25519MLKEM768 =>
-            --  TLS 1.3 only (draft-ietf-tls-ecdhe-mlkem); a TLS 1.2
-            --  handshake never selects it (Selected_Group_Allowed_TLS12).
+         when Group_X25519MLKEM768 | Group_MLKEM768 | Group_MLKEM1024 =>
+            --  TLS 1.3 only (draft-ietf-tls-ecdhe-mlkem / draft-ietf-tls-mlkem);
+            --  a TLS 1.2 handshake never selects these groups.
             null;
       end case;
 
@@ -757,9 +757,9 @@ is
                Sanitize (Blind);
                Result (5 .. 5 + 96) := PK_Enc;
             end;
-         when Group_X25519MLKEM768 =>
-            --  TLS 1.3 only (draft-ietf-tls-ecdhe-mlkem); a TLS 1.2
-            --  handshake never selects it (Selected_Group_Allowed_TLS12).
+         when Group_X25519MLKEM768 | Group_MLKEM768 | Group_MLKEM1024 =>
+            --  TLS 1.3 only (draft-ietf-tls-ecdhe-mlkem / draft-ietf-tls-mlkem);
+            --  a TLS 1.2 handshake never selects these groups.
             null;
       end case;
 
@@ -1612,7 +1612,7 @@ is
       --  answer at issue time (Found => False just means no ticket), so we
       --  no longer inspect key slots here.
       Emit_ST_Ext : constant Boolean :=
-        HC.T12.Ticket_Offered and then HC.Cfg.Get_Active_TEK /= null;
+        HC.T12.Ticket_Offered and then HC.T12.Ticket_Will_Issue;
       ST_Ext_Len  : constant N32 := (if Emit_ST_Ext then 4 else 0);
 
       --  RFC 6066 8 status_request (0x0005): empty echo when the client

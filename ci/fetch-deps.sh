@@ -27,15 +27,19 @@ PARENT="$(dirname "$ROOT")"
 # Pins as of 2026-09-15. Override with the environment variable to test
 # against a different revision (e.g. SPARKTLSCRYPTO_REF=master).
 SPARKX509_URL="https://github.com/docandrew/sparkx509.git"
-SPARKX509_REF="${SPARKX509_REF:-24013bc33c88f9028e806216c7a397a7e60f1e6b}"   # master 2026-11-20, PR #10 (emailProtection, timeStamping, precert signing EKU getters)
+SPARKX509_REF="${SPARKX509_REF:-0a2cfffeb5731553d295b4099168da66bc4af3d8}"   # master 2026-12-04 (RFC 9881 ML-DSA-44/65/87 cert, CRL, OCSP parsing)
 
 SPARKTLSCRYPTO_URL="https://github.com/docandrew/sparktlscrypto.git"
-SPARKTLSCRYPTO_REF="${SPARKTLSCRYPTO_REF:-56954c810a2d208c0a20784d964e388502dcf7e0}"   # master 2026-11-20, PR #16 (prepared fused AES-GCM decrypt, VAES-256 tier, AES-GCM self-test)
+SPARKTLSCRYPTO_REF="${SPARKTLSCRYPTO_REF:-c1b098a5a74980c3aa568367a89ff6d77167af9e}"   # master 2026-12-04 (Fiat-Crypto pure-SPARK P-384 + fixed-base table)
 
 
-# ML-KEM-768 for the X25519MLKEM768 key exchange (a library dependency).
+# ML-KEM-768/1024 for hybrid & pure PQ key exchange (a library dependency).
 SPARKMLKEM_URL="https://github.com/docandrew/sparkmlkem.git"
 SPARKMLKEM_REF="${SPARKMLKEM_REF:-d9a8f03f16ac24921fbb22d975d7ba891c39aac0}"   # master 2026-09-24, PR #2 (build with -fno-tree-vrp)
+
+# ML-DSA-44/65/87 (FIPS 204) for post-quantum TLS 1.3 signatures and certs.
+SPARKMLDSA_URL="https://github.com/docandrew/sparkmldsa.git"
+SPARKMLDSA_REF="${SPARKMLDSA_REF:-90b56b6ff5ab5b953e2fcf501417040e0fd67e25}"   # master 2026-12-03, initial pure-SPARK FIPS 204 ML-DSA-44/65/87
 
 #  SPARK PIV client + Linux usbfs CCID transport; the examples project
 #  (tls_yubikey_server, piv_signer) withs sparkpiv_linux.gpr. Library code
@@ -66,10 +70,11 @@ clone_at "$SPARKX509_URL"      "$SPARKX509_REF"      "sparkx509"
 clone_at "$SPARKTLSCRYPTO_URL" "$SPARKTLSCRYPTO_REF" "sparktlscrypto"
 clone_at "$SPARKENTROPY_URL"   "$SPARKENTROPY_REF"   "sparkentropy"
 clone_at "$SPARKMLKEM_URL"     "$SPARKMLKEM_REF"     "sparkmlkem"
+clone_at "$SPARKMLDSA_URL"     "$SPARKMLDSA_REF"     "sparkmldsa"
 clone_at "$SPARKPIV_URL"       "$SPARKPIV_REF"       "sparkpiv"
 
 # sparknacl comes from the Alire index (sparknacl ^4.0.0 -> 4.0.1), not from a
 # sibling clone: its git manifest pins gnatprove ^14.1.1, which no release of
 # gnatprove 16 can satisfy, while the index release only requires gnat >= 14.2.1.
 echo "== sibling crates ready under $PARENT"
-ls -d "$PARENT"/sparkx509 "$PARENT"/sparktlscrypto "$PARENT"/sparkentropy "$PARENT"/sparkmlkem 2>/dev/null
+ls -d "$PARENT"/sparkx509 "$PARENT"/sparktlscrypto "$PARENT"/sparkentropy "$PARENT"/sparkmlkem "$PARENT"/sparkmldsa 2>/dev/null

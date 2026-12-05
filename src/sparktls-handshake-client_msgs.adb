@@ -20,6 +20,7 @@ with RFLX.TLS_Handshake.CH_Extension_TLS;
 with RFLX.TLS_Handshake.Key_Share_SH;
 with MLKEM;
 with MLKEM.ML_KEM_768;
+with MLKEM.ML_KEM_1024;
 with SPARKTLS.RBG;
 with RFLX.TLS_Handshake.Key_Share_HRR;
 with RFLX.TLS_Handshake.Hello_Retry_Request;
@@ -221,7 +222,10 @@ is
    end Build_ALPN_Extension_Data;
 
    function Effective_Sig_Algo_Count (Cfg : Config) return Sig_Algo_Count
-   is (if Cfg.Verify_Sig_Algo_Count > 0 then Cfg.Verify_Sig_Algo_Count else 9);
+   is (if Cfg.Verify_Sig_Algo_Count > 0 then Cfg.Verify_Sig_Algo_Count
+       elsif Cfg.PQ_Policy /= PQ_Preferred then 3
+       elsif Cfg.Versions = TLS_1_2_Only then 9
+       else 12);
 
    ----------------------------------------------------------------------------
    --  Build procedures
@@ -626,30 +630,34 @@ is
    end Build_SNI_Raw;
 
    --  RFC 8422 5.1.1 supported_groups. Either the single group the server
-   --  selected in an HRR, or the full offered set. With_X25519 is False in
-   --  FIPS mode: standalone X25519 is not offered (the hybrid still is).
-   function SG_Count (Restrict, PQ, With_X25519 : Boolean) return N32
+   --  selected in an HRR, or the offered set per PQ_Policy / FIPS_Mode.
+   function SG_Count
+     (Restrict, PQ, With_X25519 : Boolean; Policy : Post_Quantum_Policy) return N32
    is (if Restrict then 1
-       else (if PQ then 1 else 0) + (if With_X25519 then 3 else 2));
+       elsif Policy = PQ_Pure_Only then 2
+       elsif Policy = PQ_Required then 3
+       else (if PQ then 3 else 0) + (if With_X25519 then 3 else 2));
 
    function Build_SG_Raw
      (Restrict    : Boolean;
       Group       : ECDHE_Group;
       PQ          : Boolean;
       PQ_First    : Boolean;
-      With_X25519 : Boolean) return Byte_Seq
+      With_X25519 : Boolean;
+      Policy      : Post_Quantum_Policy) return Byte_Seq
    with
      Post =>
        Build_SG_Raw'Result'First = 0
-       and then Build_SG_Raw'Result'Last = 1 + 2 * SG_Count (Restrict, PQ, With_X25519);
+       and then Build_SG_Raw'Result'Last = 1 + 2 * SG_Count (Restrict, PQ, With_X25519, Policy);
 
    function Build_SG_Raw
      (Restrict    : Boolean;
       Group       : ECDHE_Group;
       PQ          : Boolean;
       PQ_First    : Boolean;
-      With_X25519 : Boolean) return Byte_Seq is
-      Count : constant N32 := SG_Count (Restrict, PQ, With_X25519);
+      With_X25519 : Boolean;
+      Policy      : Post_Quantum_Policy) return Byte_Seq is
+      Count : constant N32 := SG_Count (Restrict, PQ, With_X25519, Policy);
       Wire  : constant Unsigned_16 := ECDHE_Group_Wire (Group);
       R     : Byte_Seq (0 .. 1 + 2 * Count) := (others => 0);
       P     : N32 := 2;
@@ -659,11 +667,27 @@ is
       if Restrict then
          R (2) := Byte (Wire / 256);
          R (3) := Byte (Wire mod 256);
+      elsif Policy = PQ_Pure_Only then
+         R (2) := Byte (Group_MLKEM1024_Wire / 256);
+         R (3) := Byte (Group_MLKEM1024_Wire mod 256);
+         R (4) := Byte (Group_MLKEM768_Wire / 256);
+         R (5) := Byte (Group_MLKEM768_Wire mod 256);
+      elsif Policy = PQ_Required then
+         R (2) := Byte (Group_X25519MLKEM768_Wire / 256);
+         R (3) := Byte (Group_X25519MLKEM768_Wire mod 256);
+         R (4) := Byte (Group_MLKEM1024_Wire / 256);
+         R (5) := Byte (Group_MLKEM1024_Wire mod 256);
+         R (6) := Byte (Group_MLKEM768_Wire / 256);
+         R (7) := Byte (Group_MLKEM768_Wire mod 256);
       else
          if PQ and then PQ_First then
             R (P)     := Byte (Group_X25519MLKEM768_Wire / 256);
             R (P + 1) := Byte (Group_X25519MLKEM768_Wire mod 256);
-            P := P + 2;
+            R (P + 2) := Byte (Group_MLKEM1024_Wire / 256);
+            R (P + 3) := Byte (Group_MLKEM1024_Wire mod 256);
+            R (P + 4) := Byte (Group_MLKEM768_Wire / 256);
+            R (P + 5) := Byte (Group_MLKEM768_Wire mod 256);
+            P := P + 6;
          end if;
          if With_X25519 then
             R (P)     := 16#00#;
@@ -677,15 +701,19 @@ is
          if PQ and then not PQ_First then
             R (P + 4) := Byte (Group_X25519MLKEM768_Wire / 256);
             R (P + 5) := Byte (Group_X25519MLKEM768_Wire mod 256);
+            R (P + 6) := Byte (Group_MLKEM1024_Wire / 256);
+            R (P + 7) := Byte (Group_MLKEM1024_Wire mod 256);
+            R (P + 8) := Byte (Group_MLKEM768_Wire / 256);
+            R (P + 9) := Byte (Group_MLKEM768_Wire mod 256);
          end if;
       end if;
       return R;
    end Build_SG_Raw;
 
-   --  signature_algorithms payload (RFC 8446 4.2.3 / RFC 5246 7.4.1.4.1):
-   --  the configured verify list when present, else the built-in
-   --  9-algorithm preference order. SA_Raw'Last must be
-   --  1 + 2 * Effective_Sig_Algo_Count (Cfg).
+   --  signature_algorithms payload (RFC 8446 4.2.3 / RFC 5246 7.4.1.4.1 /
+   --  draft-ietf-tls-mldsa): configured verify list when present, else
+   --  PQ-only (3 schemes) under PQ_Required/PQ_Pure_Only, classical-only (9)
+   --  under TLS_1_2_Only, or ML-DSA + classical (12) under PQ_Preferred.
    procedure Fill_SA_Raw (Cfg : in Config; SA_Raw : out Byte_Seq)
    with
      Pre =>
@@ -704,30 +732,49 @@ is
             SA_Raw (P + 1) := Byte (Sig_Scheme_Wire (Cfg.Verify_Sig_Algos (J)) mod 256);
             P := P + 2;
          end loop;
-      else
-         --  Preference order: the server picks the first entry it
-         --  can satisfy, so PSS/ECDSA/Ed25519 come before PKCS#1.
-         --
-         --  rsa_pkcs1_* are listed LAST but must be listed. TLS 1.2
-         --  (RFC 5246 7.4.1.4.1) allows them for ServerKeyExchange
-         --  and most RSA deployments still use them; omitting them
-         --  made every such server unreachable -- the server signs
-         --  with rsa_pkcs1 regardless and a conforming client then
-         --  rejects a signature type it never offered (observed
-         --  against badssl.com, 2026-08-16: OpenSSL fails the same
-         --  way when restricted to our old list). We can already
-         --  verify all three: see Cert_Verify.Verify_Signature,
-         --  covered by the Wycheproof rsa_pkcs1_sha256/384/512
-         --  vectors.
-         --
-         --  Listing them here is RFC 8446 4.2.3 conformant: in TLS
-         --  1.3 rsa_pkcs1_* apply to signatures in CERTIFICATES and
-         --  must not be accepted for CertificateVerify. That
-         --  restriction belongs to the TLS 1.3 CV path, not to what
-         --  we advertise.
+      elsif Cfg.PQ_Policy /= PQ_Preferred then
          SA_Raw :=
            (16#00#,
-            16#12#,          --  list_len=18 (9 algorithms)
+            16#06#,          --  list_len=6 (3 ML-DSA schemes)
+            16#09#,
+            16#05#,          --  mldsa65
+            16#09#,
+            16#06#,          --  mldsa87
+            16#09#,
+            16#04#);         --  mldsa44
+      elsif Cfg.Versions = TLS_1_2_Only then
+         --  draft-ietf-tls-mldsa 3: never offer ML-DSA in TLS 1.2-only.
+         SA_Raw :=
+           (16#00#,
+            16#12#,          --  list_len=18 (9 classical algorithms)
+            16#04#,
+            16#03#,          --  ecdsa_secp256r1_sha256
+            16#05#,
+            16#03#,          --  ecdsa_secp384r1_sha384
+            16#08#,
+            16#04#,          --  rsa_pss_rsae_sha256
+            16#08#,
+            16#05#,          --  rsa_pss_rsae_sha384
+            16#08#,
+            16#06#,          --  rsa_pss_rsae_sha512
+            16#08#,
+            16#07#,          --  ed25519
+            16#04#,
+            16#01#,          --  rsa_pkcs1_sha256  (TLS 1.2)
+            16#05#,
+            16#01#,          --  rsa_pkcs1_sha384  (TLS 1.2)
+            16#06#,
+            16#01#);         --  rsa_pkcs1_sha512  (TLS 1.2)
+      else
+         SA_Raw :=
+           (16#00#,
+            16#18#,          --  list_len=24 (3 ML-DSA + 9 classical)
+            16#09#,
+            16#05#,          --  mldsa65
+            16#09#,
+            16#06#,          --  mldsa87
+            16#09#,
+            16#04#,          --  mldsa44
             16#04#,
             16#03#,          --  ecdsa_secp256r1_sha256
             16#05#,
@@ -758,19 +805,21 @@ is
    --  The classical partner is X25519, or P-256 in FIPS mode
    --  (Dual_P256).
    procedure Fill_KS_Raw
-     (Retry_Single : in Boolean;
-      Retry_Group  : in Maybe_ECDHE_Group;
-      Retry_Entry  : in N32;
-      Init_Group   : in ECDHE_Group;
-      Init_Entry   : in N32;
-      Dual         : in Boolean;
-      Dual_P256    : in Boolean;
-      PQ_First     : in Boolean;
-      PK_Bytes     : in Byte_Seq;
-      P256_PK_Enc  : in Byte_Seq;
-      P384_PK_Enc  : in Byte_Seq;
-      Hybrid_Share : in Byte_Seq;
-      KS_Raw       : out Byte_Seq)
+     (Retry_Single    : in Boolean;
+      Retry_Group     : in Maybe_ECDHE_Group;
+      Retry_Entry     : in N32;
+      Init_Group      : in ECDHE_Group;
+      Init_Entry      : in N32;
+      Dual            : in Boolean;
+      Dual_P256       : in Boolean;
+      PQ_First        : in Boolean;
+      PK_Bytes        : in Byte_Seq;
+      P256_PK_Enc     : in Byte_Seq;
+      P384_PK_Enc     : in Byte_Seq;
+      Hybrid_Share    : in Byte_Seq;
+      MLKEM768_Share  : in Byte_Seq;
+      MLKEM1024_Share : in Byte_Seq;
+      KS_Raw          : out Byte_Seq)
    is
       Retry_Group_A : constant Byte := Byte (ECDHE_Group_Wire (Retry_Group) / 256);
       Retry_Group_B : constant Byte := Byte (ECDHE_Group_Wire (Retry_Group) mod 256);
@@ -780,6 +829,14 @@ is
       Hybrid_B      : constant Byte := Byte (Group_X25519MLKEM768_Wire mod 256);
       Hybrid_Len_A  : constant Byte := Byte (Hybrid_Client_Share_Len / 256);
       Hybrid_Len_B  : constant Byte := Byte (Hybrid_Client_Share_Len mod 256);
+      K768_A        : constant Byte := Byte (Group_MLKEM768_Wire / 256);
+      K768_B        : constant Byte := Byte (Group_MLKEM768_Wire mod 256);
+      K768_Len_A    : constant Byte := Byte (MLKEM768_Client_Share_Len / 256);
+      K768_Len_B    : constant Byte := Byte (MLKEM768_Client_Share_Len mod 256);
+      K1024_A       : constant Byte := Byte (Group_MLKEM1024_Wire / 256);
+      K1024_B       : constant Byte := Byte (Group_MLKEM1024_Wire mod 256);
+      K1024_Len_A   : constant Byte := Byte (MLKEM1024_Client_Share_Len / 256);
+      K1024_Len_B   : constant Byte := Byte (MLKEM1024_Client_Share_Len mod 256);
    begin
       KS_Raw := (others => 0);
       if Retry_Single then
@@ -812,6 +869,18 @@ is
                KS_Raw (4) := Hybrid_Len_A;
                KS_Raw (5) := Hybrid_Len_B;
                KS_Raw (6 .. 5 + Hybrid_Client_Share_Len) := Hybrid_Share;
+            when Group_MLKEM768 =>
+               KS_Raw (2) := K768_A;
+               KS_Raw (3) := K768_B;
+               KS_Raw (4) := K768_Len_A;
+               KS_Raw (5) := K768_Len_B;
+               KS_Raw (6 .. 5 + MLKEM768_Client_Share_Len) := MLKEM768_Share;
+            when Group_MLKEM1024 =>
+               KS_Raw (2) := K1024_A;
+               KS_Raw (3) := K1024_B;
+               KS_Raw (4) := K1024_Len_A;
+               KS_Raw (5) := K1024_Len_B;
+               KS_Raw (6 .. 5 + MLKEM1024_Client_Share_Len) := MLKEM1024_Share;
             when Group_None =>
                null;
          end case;
@@ -874,6 +943,18 @@ is
                KS_Raw (4) := Hybrid_Len_A;
                KS_Raw (5) := Hybrid_Len_B;
                KS_Raw (6 .. 5 + Hybrid_Client_Share_Len) := Hybrid_Share;
+            when Group_MLKEM768 =>
+               KS_Raw (2) := K768_A;
+               KS_Raw (3) := K768_B;
+               KS_Raw (4) := K768_Len_A;
+               KS_Raw (5) := K768_Len_B;
+               KS_Raw (6 .. 5 + MLKEM768_Client_Share_Len) := MLKEM768_Share;
+            when Group_MLKEM1024 =>
+               KS_Raw (2) := K1024_A;
+               KS_Raw (3) := K1024_B;
+               KS_Raw (4) := K1024_Len_A;
+               KS_Raw (5) := K1024_Len_B;
+               KS_Raw (6 .. 5 + MLKEM1024_Client_Share_Len) := MLKEM1024_Share;
          end case;
       end if;
    end Fill_KS_Raw;
@@ -888,17 +969,21 @@ is
    --  pair of its own. Hybrid_Share receives the client share
    --  (encapsulation key || X25519 public key); it is zero when not needed.
    procedure Generate_CH_Ephemerals
-     (Cfg           : in Config;
-      KE            : in out KE_State;
-      Client_Random : in out Bytes_32;
-      Session_ID    : in out Bytes_32;
-      Retry_Mode    : in Boolean;
-      Need_Hybrid   : in Boolean;
-      PK_Bytes      : out Byte_Seq;
-      P256_PK_Enc   : out Byte_Seq;
-      P384_PK_Enc   : out Byte_Seq;
-      Hybrid_Share  : out Byte_Seq;
-      OK            : out Boolean)
+     (Cfg             : in Config;
+      KE              : in out KE_State;
+      Client_Random   : in out Bytes_32;
+      Session_ID      : in out Bytes_32;
+      Retry_Mode      : in Boolean;
+      Need_Hybrid     : in Boolean;
+      Need_MLKEM768   : in Boolean;
+      Need_MLKEM1024  : in Boolean;
+      PK_Bytes        : out Byte_Seq;
+      P256_PK_Enc     : out Byte_Seq;
+      P384_PK_Enc     : out Byte_Seq;
+      Hybrid_Share    : out Byte_Seq;
+      MLKEM768_Share  : out Byte_Seq;
+      MLKEM1024_Share : out Byte_Seq;
+      OK              : out Boolean)
    with
      Pre =>
        PK_Bytes'First = 0
@@ -909,8 +994,13 @@ is
        and then P384_PK_Enc'Last = 96
        and then Hybrid_Share'First = 0
        and then Hybrid_Share'Last = Hybrid_Client_Share_Len - 1
+       and then MLKEM768_Share'First = 0
+       and then MLKEM768_Share'Last = MLKEM768_Client_Share_Len - 1
+       and then MLKEM1024_Share'First = 0
+       and then MLKEM1024_Share'Last = MLKEM1024_Client_Share_Len - 1
    is
       Rand_OK : Boolean;
+      use type MLKEM.Byte;
    begin
       --  Every draw goes through Draw: a generator that returns nothing
       --  fails the build (OK False) before
@@ -924,8 +1014,12 @@ is
       --  independent of the pure X25519 share's. Retry mode reuses both.
       --  The client share is ek || X25519 pk; ek is the middle of dk.
       Hybrid_Share := (others => 0);
+      MLKEM768_Share := (others => 0);
+      MLKEM1024_Share := (others => 0);
       if Need_Hybrid then
-         if not Retry_Mode then
+         if not Retry_Mode
+           or else (for all I in KE.Hybrid_DK'Range => KE.Hybrid_DK (I) = 0)
+         then
             declare
                D, Z : Bytes_32 := (others => 0);
                Key  : MLKEM.ML_KEM_768.MLKEM_Key;
@@ -991,6 +1085,114 @@ is
          SPARKTLSCrypto.X25519.Scalar_Mult_Base
            (Hybrid_Share (1184 .. 1215), KE.Hybrid_SK);
       end if;
+      --  Pure ML-KEM-768 (draft-ietf-tls-mlkem)
+      if Need_MLKEM768 then
+         if not Retry_Mode
+           or else (for all I in KE.MLKEM768_Key_DK'Range => KE.MLKEM768_Key_DK (I) = 0)
+         then
+            declare
+               use MLKEM.ML_KEM_768;
+               D, Z   : Bytes_32 := (others => 0);
+               Key    : MLKEM_Key;
+               M      : Bytes_32 := (others => 0);
+               K1, K2 : MLKEM.Bytes_32 := (others => 0);
+               C      : Ciphertext := (others => 0);
+               Agree  : Boolean := False;
+            begin
+               Draw (Byte_Seq (D), Rand_OK);
+               if Rand_OK then
+                  Draw (Byte_Seq (Z), Rand_OK);
+               end if;
+               if not Rand_OK then
+                  Sanitize (D);
+                  Sanitize (Z);
+                  return;
+               end if;
+               MLKEM_KeyGen (MLKEM.Bytes_32 (D), MLKEM.Bytes_32 (Z), Key);
+               --  FIPS 140-3 IG 10.3.A pairwise consistency test.
+               Draw (Byte_Seq (M), Rand_OK);
+               if Rand_OK
+                 and then EK_Valid_For_Encaps (Key.EK)
+                 and then DK_Valid_For_Decaps (Key.DK)
+               then
+                  MLKEM_Encaps (Key.EK, MLKEM.Bytes_32 (M), K1, C);
+                  MLKEM_Decaps (C, Key.DK, K2);
+                  Agree := MLKEM."=" (K1, K2);
+               end if;
+               Sanitize (M);
+               MLKEM.Sanitize (K1);
+               MLKEM.Sanitize (K2);
+               if not Agree then
+                  if Rand_OK then
+                     SPARKTLS.RBG.Conditional_Test_Failed;
+                  end if;
+                  MLKEM.Sanitize (Key.DK);
+                  Sanitize (D);
+                  Sanitize (Z);
+                  return;
+               end if;
+               KE.MLKEM768_Key_DK := Key.DK;
+               MLKEM.Sanitize (Key.DK);
+               Sanitize (D);
+               Sanitize (Z);
+            end;
+         end if;
+         MLKEM768_Share (0 .. 1183) := Byte_Seq (KE.MLKEM768_Key_DK (1152 .. 2335));
+      end if;
+      --  Pure ML-KEM-1024 (draft-ietf-tls-mlkem)
+      if Need_MLKEM1024 then
+         if not Retry_Mode
+           or else (for all I in KE.MLKEM1024_Key_DK'Range => KE.MLKEM1024_Key_DK (I) = 0)
+         then
+            declare
+               use MLKEM.ML_KEM_1024;
+               D, Z   : Bytes_32 := (others => 0);
+               Key    : MLKEM_Key;
+               M      : Bytes_32 := (others => 0);
+               K1, K2 : MLKEM.Bytes_32 := (others => 0);
+               C      : Ciphertext := (others => 0);
+               Agree  : Boolean := False;
+            begin
+               Draw (Byte_Seq (D), Rand_OK);
+               if Rand_OK then
+                  Draw (Byte_Seq (Z), Rand_OK);
+               end if;
+               if not Rand_OK then
+                  Sanitize (D);
+                  Sanitize (Z);
+                  return;
+               end if;
+               MLKEM_KeyGen (MLKEM.Bytes_32 (D), MLKEM.Bytes_32 (Z), Key);
+               --  FIPS 140-3 IG 10.3.A pairwise consistency test.
+               Draw (Byte_Seq (M), Rand_OK);
+               if Rand_OK
+                 and then EK_Valid_For_Encaps (Key.EK)
+                 and then DK_Valid_For_Decaps (Key.DK)
+               then
+                  MLKEM_Encaps (Key.EK, MLKEM.Bytes_32 (M), K1, C);
+                  MLKEM_Decaps (C, Key.DK, K2);
+                  Agree := MLKEM."=" (K1, K2);
+               end if;
+               Sanitize (M);
+               MLKEM.Sanitize (K1);
+               MLKEM.Sanitize (K2);
+               if not Agree then
+                  if Rand_OK then
+                     SPARKTLS.RBG.Conditional_Test_Failed;
+                  end if;
+                  MLKEM.Sanitize (Key.DK);
+                  Sanitize (D);
+                  Sanitize (Z);
+                  return;
+               end if;
+               KE.MLKEM1024_Key_DK := Key.DK;
+               MLKEM.Sanitize (Key.DK);
+               Sanitize (D);
+               Sanitize (Z);
+            end;
+         end if;
+         MLKEM1024_Share (0 .. 1567) := Byte_Seq (KE.MLKEM1024_Key_DK (1536 .. 3103));
+      end if;
       --  Generate ephemeral X25519 keypair (Fiat X25519).
       --  In retry mode (CH2 for HRR), reuse the CH1 SK so the server
       --  still recognises the share if the selected_group matches.
@@ -1011,10 +1213,12 @@ is
       --  Generate ephemeral P-256 keypair (reused in retry mode).
       declare
          P256_Pt  : SPARKTLSCrypto.P256.Point.P256_Jacobian;
+         Check_Pt : SPARKTLSCrypto.P256.Point.P256_Jacobian;
+         Valid    : U32;
          Tmp_P256 : Bytes_32;
       begin
          if not Retry_Mode then
-            Draw (Byte_Seq (Tmp_P256), Rand_OK);
+            Draw_P256_Scalar (Tmp_P256, Rand_OK);
             if not Rand_OK then
                return;
             end if;
@@ -1033,6 +1237,11 @@ is
          end;
          SPARKTLSCrypto.P256.Point.P256_To_Affine (P256_Pt);
          SPARKTLSCrypto.P256.Point.P256_Encode (P256_PK_Enc, P256_Pt);
+         SPARKTLSCrypto.P256.Point.P256_Decode (Check_Pt, P256_PK_Enc, Valid);
+         if Valid = 0 then
+            Rand_OK := False;
+            return;
+         end if;
       end;
 
       --  Generate ephemeral P-384 keypair (reused in retry mode).
@@ -1040,7 +1249,7 @@ is
          Tmp_P384 : Bytes_48;
       begin
          if not Retry_Mode then
-            Draw (Byte_Seq (Tmp_P384), Rand_OK);
+            Draw_P384_Scalar (Tmp_P384, Rand_OK);
             if not Rand_OK then
                return;
             end if;
@@ -1057,6 +1266,12 @@ is
             SPARKTLSCrypto.P384.Point.P384_Mulgen_Blinded (P384_PK_Enc, KE.P384_SK, Blind);
             Sanitize (Blind);
          end;
+         if SPARKTLSCrypto.P384.Point.P384_Public_Key_Valid_Mask
+              (P384_PK_Enc (1 .. 48), P384_PK_Enc (49 .. 96)) = 0
+         then
+            Rand_OK := False;
+            return;
+         end if;
       end;
 
       --  Generate client random (retain CH1's random across HRR).
@@ -1108,7 +1323,9 @@ is
       Group_Secp256r1      => 69,
       Group_Secp384r1      => 101,
       Group_X25519         => 36,
-      Group_X25519MLKEM768 => 4 + Hybrid_Client_Share_Len
+      Group_X25519MLKEM768 => 4 + Hybrid_Client_Share_Len,
+      Group_MLKEM768       => 4 + MLKEM768_Client_Share_Len,
+      Group_MLKEM1024      => 4 + MLKEM1024_Client_Share_Len
    ];
 
    procedure Build_Client_Hello
@@ -1135,30 +1352,49 @@ is
       --  FIPS mode offers no standalone X25519 and no ChaCha20 suites; its
       --  classical default share is P-256 instead of X25519.
       FIPS                    : constant Boolean := HC.Cfg.Algorithms = SPARKTLS.FIPS;
+      Strict_PQ               : constant Boolean := HC.Cfg.PQ_Policy /= PQ_Preferred;
+      Effective_Versions      : constant Version_Policy :=
+        (if Strict_PQ then TLS_1_3_Only else HC.Cfg.Versions);
       Classical_Group         : constant ECDHE_Group :=
         (if FIPS then Group_Secp256r1 else Group_X25519);
+      Default_Group           : constant ECDHE_Group :=
+        (case HC.Cfg.PQ_Policy is
+           when PQ_Pure_Only => Group_MLKEM1024,
+           when PQ_Required  => Group_X25519MLKEM768,
+           when PQ_Preferred => Classical_Group);
       Initial_Key_Share_Group : constant ECDHE_Group :=
-        (if HC.Cfg.Client_Key_Share_Group = Group_None then Classical_Group
+        (if HC.Cfg.Client_Key_Share_Group = Group_None then Default_Group
          else HC.Cfg.Client_Key_Share_Group);
 
       Initial_KS_Entry        : constant N32 := Shares_Len (Initial_Key_Share_Group);
       Restrict_Groups         : constant Boolean := HC.Cfg.Client_Key_Share_Group /= Group_None;
       --  Post-quantum on and no restriction: supported_groups leads with
-      --  X25519MLKEM768 and CH1 carries its share next to X25519's.
+      --  PQ groups; under PQ_Preferred CH1 carries X25519MLKEM768 + classical.
       Offer_PQ                : constant Boolean :=
-        HC.Cfg.Offer_Post_Quantum
+        (Strict_PQ or else HC.Cfg.Offer_Post_Quantum)
         and then not Restrict_Groups
-        and then HC.Cfg.Versions /= TLS_1_2_Only;
-      Dual_KS                 : constant Boolean := Offer_PQ and then not Retry_KS_Single;
-      --  Hybrid material is needed for the dual CH1, a hybrid-only
-      --  restriction, or a retry the server steered to the hybrid.
+        and then Effective_Versions /= TLS_1_2_Only;
+      Dual_KS                 : constant Boolean :=
+        HC.Cfg.PQ_Policy = PQ_Preferred and then Offer_PQ and then not Retry_KS_Single;
+      --  Which PQ key-share material to generate for CH1 or CH2:
       Need_Hybrid             : constant Boolean :=
         Dual_KS
-        or else Initial_Key_Share_Group = Group_X25519MLKEM768
+        or else (not Retry_KS_Single and then Initial_Key_Share_Group = Group_X25519MLKEM768)
         or else (Retry_KS_Single and then HC.HRR_Selected_Group = Group_X25519MLKEM768);
-      SG_Group_Count          : constant N32 := SG_Count (Restrict_Groups, Offer_PQ, not FIPS);
-      --  cipher_suites: 9 suites (18 bytes), or 6 without ChaCha20.
-      Suites_Len              : constant N32 := (if FIPS then 12 else 18);
+      Need_MLKEM768           : constant Boolean :=
+        (not Retry_KS_Single and then not Dual_KS and then Initial_Key_Share_Group = Group_MLKEM768)
+        or else (Retry_KS_Single and then HC.HRR_Selected_Group = Group_MLKEM768);
+      Need_MLKEM1024          : constant Boolean :=
+        (not Retry_KS_Single and then not Dual_KS and then Initial_Key_Share_Group = Group_MLKEM1024)
+        or else (Retry_KS_Single and then HC.HRR_Selected_Group = Group_MLKEM1024);
+      SG_Group_Count          : constant N32 :=
+        SG_Count (Restrict_Groups, Offer_PQ, not FIPS, HC.Cfg.PQ_Policy);
+      --  cipher_suites: under Strict_PQ, TLS 1.3 suites only (4 bytes FIPS,
+      --  6 bytes Non_FIPS, AES-256-GCM first); otherwise 9 suites (18 bytes)
+      --  or 6 without ChaCha20 (12 bytes).
+      Suites_Len              : constant N32 :=
+        (if Strict_PQ then (if FIPS then 4 else 6)
+         else (if FIPS then 12 else 18));
       --  Fixed ClientHello body bytes: version(2) + random(32) + sid_len(1)
       --  + suites_len(2) + suites + comp_len(1) + comp(1) + ext_len(2).
       Fixed_Len               : constant N32 := 41 + Suites_Len;
@@ -1199,7 +1435,7 @@ is
       --  servers honoring our offer can negotiate a version we
       --  refuse later.
       SV_Data_Len  : constant N32 :=
-        (case HC.Cfg.Versions is
+        (case Effective_Versions is
            when Allow_Both => 5,   --  list_len + 2 versions
            when TLS_1_3_Only | TLS_1_2_Only => 3);  --  list_len + 1 version
       --  ec_point_formats data (RFC 8422 5.1.2): list_len(1) +
@@ -1227,7 +1463,8 @@ is
       --  ("I support tickets but have none yet"); on resumption, the
       --  previously-issued ticket bytes go in the data field.
       Offer_TLS12_Ticket : constant Boolean :=
-        HC.Cfg.TLS12_Offer_Session_Ticket and then HC.Cfg.Versions in TLS_1_2_Only | Allow_Both;
+        HC.Cfg.TLS12_Offer_Session_Ticket
+        and then Effective_Versions in TLS_1_2_Only | Allow_Both;
       --  The bound comes from Build_Client_Hello's Pre (see the spec:
       --  "if TLS12_Resume_Ticket.Valid then Ticket_Len <=
       --  Max_TLS12_Ticket_Len"). Carrying it in the type keeps it available
@@ -1257,7 +1494,7 @@ is
       --  server must not echo it (BoGo EMS-Forbidden-TLS13 checks that we
       --  reject an echo when 1.3 was negotiated). Sending it from a
       --  1.3-only client would be pure noise.
-      Offer_EMS   : constant Boolean := HC.Cfg.Versions /= TLS_1_3_Only;
+      Offer_EMS   : constant Boolean := Effective_Versions /= TLS_1_3_Only;
       EMS_Ext_Len : constant N32 := (if Offer_EMS then 4 else 0);
 
       --  status_request (0x0005, RFC 6066 8): CertificateStatusRequest
@@ -1288,7 +1525,7 @@ is
       --  TLS 1.3-specific; sending the random 32 bytes from a TLS
       --  1.2-only client leaks "speaks TLS 1.3"). BoGo
       --  TLS12NoSessionID-TLS13.
-      Session_ID_Len : constant N32 := (if HC.Cfg.Versions = TLS_1_2_Only then 0 else 32);
+      Session_ID_Len : constant N32 := (if Effective_Versions = TLS_1_2_Only then 0 else 32);
 
       --  RFC 7685: F5 firewall workaround. If the CH would otherwise
       --  land in the 256..511 "danger zone", append a padding
@@ -1316,10 +1553,12 @@ is
       Buf         : RBT.Bytes_Ptr := null;
       Holder      : aliased SPARKTLS.RFLX_Borrow.Bounds_Holder;
       Ctx         : Context;
-      PK_Bytes    : Byte_Seq (0 .. 31);   --  X25519 public key
-      P256_PK_Enc : Byte_Seq (0 .. 64);   --  P-256 public key (uncompressed)
-      P384_PK_Enc : Byte_Seq (0 .. 96);   --  P-384 public key (uncompressed)
-      Hybrid_Share : Byte_Seq (0 .. Hybrid_Client_Share_Len - 1);   --  X25519MLKEM768 client share
+      PK_Bytes        : Byte_Seq (0 .. 31);   --  X25519 public key
+      P256_PK_Enc     : Byte_Seq (0 .. 64);   --  P-256 public key (uncompressed)
+      P384_PK_Enc     : Byte_Seq (0 .. 96);   --  P-384 public key (uncompressed)
+      Hybrid_Share    : Byte_Seq (0 .. Hybrid_Client_Share_Len - 1);
+      MLKEM768_Share  : Byte_Seq (0 .. MLKEM768_Client_Share_Len - 1);
+      MLKEM1024_Share : Byte_Seq (0 .. MLKEM1024_Client_Share_Len - 1);
    begin
       Result := (others => 0);
       Len := 0;
@@ -1331,7 +1570,9 @@ is
       begin
          Generate_CH_Ephemerals
            (HC.Cfg, HC.KE, HC.Client_Random, HC.Legacy_Session_ID,
-            Retry_Mode, Need_Hybrid, PK_Bytes, P256_PK_Enc, P384_PK_Enc, Hybrid_Share, Eph_OK);
+            Retry_Mode, Need_Hybrid, Need_MLKEM768, Need_MLKEM1024,
+            PK_Bytes, P256_PK_Enc, P384_PK_Enc,
+            Hybrid_Share, MLKEM768_Share, MLKEM1024_Share, Eph_OK);
          if not Eph_OK then
             --  The generator returned nothing; Len stays 0 and the caller
             --  reads Entropy_Failure here instead of a generic failure.
@@ -1344,7 +1585,7 @@ is
       --  here before, so a TLS 1.2 server that echoed our session_id (RFC
       --  5077 3.4 resumption signal) was not seen as echoing at all
       --  (BoGo Basic-Client-RenewTicket-*).
-      HC.Legacy_Session_ID_Len := (if HC.Cfg.Versions = TLS_1_2_Only then 0 else 32);
+      HC.Legacy_Session_ID_Len := (if Effective_Versions = TLS_1_2_Only then 0 else 32);
 
       --  PK_Bytes already set by X25519.Scalar_Mult_Base above
 
@@ -1397,7 +1638,7 @@ is
       pragma Assert (RFLX.TLS_Handshake.Client_Hello_Ext.Field_First (Ctx, RFLX.TLS_Handshake.Client_Hello_Ext.F_Random) = Ctx.First + 16);
       Set_Random (Ctx, To_RFLX (HC.Client_Random));
       pragma Assert (RFLX.TLS_Handshake.Client_Hello_Ext.Field_First (Ctx, RFLX.TLS_Handshake.Client_Hello_Ext.F_Legacy_Session_ID_Length) = Ctx.First + 272);
-      if HC.Cfg.Versions = TLS_1_2_Only then
+      if Effective_Versions = TLS_1_2_Only then
          Set_Legacy_Session_ID_Length (Ctx, 0);
          Set_Legacy_Session_ID_Empty (Ctx);
       else
@@ -1406,8 +1647,6 @@ is
       end if;
       pragma Assert (RFLX.TLS_Handshake.Client_Hello_Ext.Field_First (Ctx, RFLX.TLS_Handshake.Client_Hello_Ext.F_Cipher_Suites_Length) = Ctx.First + 280 + 8 * RBT.Bit_Length (Session_ID_Len));
       --  TLS version routes past cookie fields to cipher_suites_length
-      --  9 suites: 3 TLS 1.3 + 3 TLS 1.2 ECDHE-RSA + 3 TLS 1.2
-      --  ECDHE-ECDSA = 18 bytes; FIPS drops the three ChaCha20 suites.
       Set_Cipher_Suites_Length (Ctx, RFLX.TLS_Handshake.Cipher_Suites_Length (Suites_Len));
       pragma Assert (RFLX.TLS_Handshake.Client_Hello_Ext.Field_First (Ctx, RFLX.TLS_Handshake.Client_Hello_Ext.F_Cipher_Suites_TLS) = Ctx.First + 296 + 8 * RBT.Bit_Length (Session_ID_Len));
 
@@ -1416,20 +1655,30 @@ is
          Suites_Ctx : RFLX.TLS_Handshake.Cipher_Suites_TLS.Context;
       begin
          Switch_To_Cipher_Suites_TLS (Ctx, Suites_Ctx);
-         Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_AES_128_GCM_SHA256);
-         if not FIPS then
-            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_CHACHA20_POLY1305_SHA256);
-         end if;
-         Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_AES_256_GCM_SHA384);
-         Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
-         Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384);
-         if not FIPS then
-            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256);
-         end if;
-         Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
-         Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384);
-         if not FIPS then
-            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256);
+         if Strict_PQ then
+            --  Prefer AES-256-GCM-SHA384 first for 128-bit post-quantum
+            --  Grover symmetric security margin (CNSA 2.0 alignment).
+            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_AES_256_GCM_SHA384);
+            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_AES_128_GCM_SHA256);
+            if not FIPS then
+               Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_CHACHA20_POLY1305_SHA256);
+            end if;
+         else
+            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_AES_128_GCM_SHA256);
+            if not FIPS then
+               Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_CHACHA20_POLY1305_SHA256);
+            end if;
+            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_AES_256_GCM_SHA384);
+            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384);
+            if not FIPS then
+               Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256);
+            end if;
+            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+            Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384);
+            if not FIPS then
+               Append_Cipher_Suite (Suites_Ctx, RFLX.Tls_Parameters.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256);
+            end if;
          end if;
          Update_Cipher_Suites_TLS (Ctx, Suites_Ctx);
       end;
@@ -1526,7 +1775,7 @@ is
             SG_Raw : constant Byte_Seq :=
               Build_SG_Raw
                 (Restrict_Groups, Initial_Key_Share_Group, Offer_PQ, HC.Cfg.Post_Quantum_First,
-                 With_X25519 => not FIPS);
+                 With_X25519 => not FIPS, Policy => HC.Cfg.PQ_Policy);
          begin
             Append_CH_Extension (Exts_Ctx, RFLX.Tls_Extensiontype_Values.Supported_Groups, SG_Raw);
             Remaining_Ext_Bits :=
@@ -1574,6 +1823,8 @@ is
                P256_PK_Enc,
                P384_PK_Enc,
                Hybrid_Share,
+               MLKEM768_Share,
+               MLKEM1024_Share,
                KS_Raw);
             Append_CH_Extension (Exts_Ctx, RFLX.Tls_Extensiontype_Values.Key_Share, KS_Raw);
             Remaining_Ext_Bits :=
@@ -1626,7 +1877,7 @@ is
          --  Extension 6: supported_versions (0x002B).
          declare
             SV_Raw : constant Byte_Seq (0 .. SV_Data_Len - 1) :=
-              (case HC.Cfg.Versions is
+              (case Effective_Versions is
                  when Allow_Both => Byte_Seq'(16#04#, 16#03#, 16#04#, 16#03#, 16#03#),
                  when TLS_1_3_Only => Byte_Seq'(16#02#, 16#03#, 16#04#),
                  when TLS_1_2_Only => Byte_Seq'(16#02#, 16#03#, 16#03#));
@@ -1874,7 +2125,7 @@ is
 
    --  One scratch buffer per parse for the refinement copies. The largest
    --  body read here is a cookie: 2 + the 1024 bytes HC.HRR_Cookie keeps.
-   Body_Scratch_Len : constant := 1536;   --  X25519MLKEM768 key_share: 4 + 1120
+   Body_Scratch_Len : constant := 2048;   --  MLKEM1024 key_share: 4 + 1568 = 1572
 
    --  Type-level fact the generator checks at parse time but does not attach
    --  to the always_valid record: the raw arm is a 16-bit wire value. Only the
@@ -2048,6 +2299,34 @@ is
             OK := False;
             return;
          end if;
+      elsif (KE.Negotiated and then KE.Curve = Group_MLKEM768) then
+         declare
+            SS : MLKEM.Bytes_32;
+         begin
+            KE.Shared := (others => 0);
+            if not MLKEM.ML_KEM_768.DK_Valid_For_Decaps (KE.MLKEM768_Key_DK) then
+               Err := Internal_Error;
+               OK := False;
+               return;
+            end if;
+            MLKEM.ML_KEM_768.MLKEM_Decaps (KE.MLKEM768_Peer_CT, KE.MLKEM768_Key_DK, SS);
+            KE.Shared (0 .. 31) := Bytes_32 (SS);
+            MLKEM.Sanitize (SS);
+         end;
+      elsif (KE.Negotiated and then KE.Curve = Group_MLKEM1024) then
+         declare
+            SS : MLKEM.Bytes_32;
+         begin
+            KE.Shared := (others => 0);
+            if not MLKEM.ML_KEM_1024.DK_Valid_For_Decaps (KE.MLKEM1024_Key_DK) then
+               Err := Internal_Error;
+               OK := False;
+               return;
+            end if;
+            MLKEM.ML_KEM_1024.MLKEM_Decaps (KE.MLKEM1024_Peer_CT, KE.MLKEM1024_Key_DK, SS);
+            KE.Shared (0 .. 31) := Bytes_32 (SS);
+            MLKEM.Sanitize (SS);
+         end;
       else
          --  X25519 ECDHE
          KE.Shared := (others => 0);
@@ -2161,8 +2440,9 @@ is
                      HC.HRR_Selected_Group := G;
                   else
                      --  A group we never offered: illegal_parameter, decided
-                     --  here rather than at the CH2 rebuild.
+                     --  immediately even if HRR also carries a cookie.
                      HC.Ext_Parse_Err := Illegal_Parameter;
+                     Fail := Illegal_Parameter;
                   end if;
                end;
             else
@@ -2372,13 +2652,22 @@ is
       --  which never offers standalone X25519), and with post-quantum on an
       --  X25519MLKEM768 share beside it, so those are no change.
       if HC.HRR_Selected_Group /= Group_None
-        and then (HC.Cfg.Client_Key_Share_Group /= Group_None
-                  or else HC.HRR_Selected_Group = Group_X25519
-                  or else (HC.Cfg.Algorithms = FIPS
-                           and then HC.HRR_Selected_Group = Group_Secp256r1)
-                  or else (HC.HRR_Selected_Group = Group_X25519MLKEM768
-                           and then HC.Cfg.Offer_Post_Quantum
-                           and then HC.Cfg.Versions /= TLS_1_2_Only))
+        and then (not Group_Allowed_For_PQ (HC.Cfg.PQ_Policy, HC.HRR_Selected_Group)
+                  or else not Group_Allowed (HC.Cfg.Algorithms, HC.HRR_Selected_Group)
+                  or else (Is_PQ_Group (HC.HRR_Selected_Group)
+                           and then not HC.Cfg.Offer_Post_Quantum)
+                  or else HC.Cfg.Client_Key_Share_Group /= Group_None
+                  or else (HC.Cfg.PQ_Policy = PQ_Pure_Only
+                           and then HC.HRR_Selected_Group = Group_MLKEM1024)
+                  or else (HC.Cfg.PQ_Policy = PQ_Required
+                           and then HC.HRR_Selected_Group = Group_X25519MLKEM768)
+                  or else (HC.Cfg.PQ_Policy = PQ_Preferred
+                           and then (HC.HRR_Selected_Group = Group_X25519
+                                     or else (HC.Cfg.Algorithms = FIPS
+                                              and then HC.HRR_Selected_Group = Group_Secp256r1)
+                                     or else (HC.HRR_Selected_Group = Group_X25519MLKEM768
+                                              and then HC.Cfg.Offer_Post_Quantum
+                                              and then HC.Cfg.Versions /= TLS_1_2_Only))))
       then
          Err := Illegal_Parameter;
          return;
@@ -2523,12 +2812,19 @@ is
       --  X25519MLKEM768 and the classical default, X25519 (P-256 in FIPS
       --  mode). The server may pick any of those.
       function Acceptable (G : ECDHE_Group) return Boolean
-      is (if HC.Got_HRR and then HC.HRR_Selected_Group /= Group_None
-          then G = HC.HRR_Selected_Group
-          elsif HC.Cfg.Client_Key_Share_Group /= Group_None
-          then G = HC.Cfg.Client_Key_Share_Group
-          else G = (if HC.Cfg.Algorithms = FIPS then Group_Secp256r1 else Group_X25519)
-               or else (G = Group_X25519MLKEM768 and then HC.Cfg.Offer_Post_Quantum));
+      is (Group_Allowed_For_PQ (HC.Cfg.PQ_Policy, G)
+          and then Group_Allowed (HC.Cfg.Algorithms, G)
+          and then
+            (if HC.Got_HRR and then HC.HRR_Selected_Group /= Group_None
+             then G = HC.HRR_Selected_Group
+             elsif HC.Cfg.Client_Key_Share_Group /= Group_None
+             then G = HC.Cfg.Client_Key_Share_Group
+             elsif HC.Cfg.PQ_Policy = PQ_Pure_Only
+             then G = Group_MLKEM1024
+             elsif HC.Cfg.PQ_Policy = PQ_Required
+             then G = Group_X25519MLKEM768
+             else G = (if HC.Cfg.Algorithms = FIPS then Group_Secp256r1 else Group_X25519)
+                  or else (G = Group_X25519MLKEM768 and then HC.Cfg.Offer_Post_Quantum)));
    begin
       RFLX.TLS_Handshake.Key_Share_SH.Initialize (KS, Scratch);
       RFLX.TLS_Handshake.Contains.Copy_Data (E, KS);
@@ -2597,6 +2893,34 @@ is
                      HC.KE.Hybrid_Peer_PK (N32 (I)) := Byte (KB (RBT.Index (1088 + I + 1)));
                   end loop;
                   HC.KE.Curve := Group_X25519MLKEM768;
+                  HC.KE.Negotiated := True;
+               end;
+            elsif not Grp.Known and then Group_Wire (Grp) = Group_MLKEM768_Wire
+              and then KX_Len = MLKEM768_Server_Share_Len
+              and then Acceptable (Group_MLKEM768)
+            then
+               declare
+                  KB : RBT.Bytes (1 .. RBT.Index (MLKEM768_Server_Share_Len));
+               begin
+                  RFLX.TLS_Handshake.Key_Share_SH.Get_Key_Exchange (KS, KB);
+                  for I in 0 .. Natural (MLKEM768_Server_Share_Len) - 1 loop
+                     HC.KE.MLKEM768_Peer_CT (MLKEM.I32 (I)) := MLKEM.Byte (KB (RBT.Index (I + 1)));
+                  end loop;
+                  HC.KE.Curve := Group_MLKEM768;
+                  HC.KE.Negotiated := True;
+               end;
+            elsif not Grp.Known and then Group_Wire (Grp) = Group_MLKEM1024_Wire
+              and then KX_Len = MLKEM1024_Server_Share_Len
+              and then Acceptable (Group_MLKEM1024)
+            then
+               declare
+                  KB : RBT.Bytes (1 .. RBT.Index (MLKEM1024_Server_Share_Len));
+               begin
+                  RFLX.TLS_Handshake.Key_Share_SH.Get_Key_Exchange (KS, KB);
+                  for I in 0 .. Natural (MLKEM1024_Server_Share_Len) - 1 loop
+                     HC.KE.MLKEM1024_Peer_CT (MLKEM.I32 (I)) := MLKEM.Byte (KB (RBT.Index (I + 1)));
+                  end loop;
+                  HC.KE.Curve := Group_MLKEM1024;
                   HC.KE.Negotiated := True;
                end;
             else
@@ -2983,8 +3307,10 @@ is
          end;
       end if;
 
-      --  RFC 8446 4.2.1: our own version policy (BoGo MinimumVersion-*).
-      if (Version = TLS_1_2 and then HC.Cfg.Versions = TLS_1_3_Only)
+      --  RFC 8446 4.2.1: our own version policy (BoGo MinimumVersion-*), plus
+      --  strict PQ policies forbid TLS 1.2 unconditionally.
+      if (Version = TLS_1_2
+          and then (HC.Cfg.Versions = TLS_1_3_Only or else HC.Cfg.PQ_Policy /= PQ_Preferred))
         or else (Version = TLS_1_3 and then HC.Cfg.Versions = TLS_1_2_Only)
       then
          Err := Protocol_Version;

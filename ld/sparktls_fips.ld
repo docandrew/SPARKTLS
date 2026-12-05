@@ -8,7 +8,7 @@
    the final link.
 
    The module is every crate this library links: sparktls, sparktlscrypto,
-   sparkx509, sparkmlkem, SPARKNaCl, libkeccak and sparkentropy (whose
+   sparkx509, sparkmlkem, sparkmldsa, SPARKNaCl, libkeccak and sparkentropy (whose
    objects are linked loose, not from an archive). The GNAT runtime and
    libc are outside it. Constant data holding addresses lands in
    .data.rel.ro, not .rodata; it is rewritten by the loader and so cannot
@@ -23,6 +23,7 @@ SECTIONS
     *libsparktlscrypto.a:*(.text .text.*)
     *libsparkx509.a:*(.text .text.*)
     *libsparkmlkem.a:*(.text .text.*)
+    *libsparkmldsa.a:*(.text .text.*)
     *libSparknacl.a:*(.text .text.*)
     *libkeccak.a:*(.text .text.*)
     *sparkentropy*.o(.text .text.*)
@@ -40,6 +41,7 @@ SECTIONS
     *libsparktlscrypto.a:*(.rodata .rodata.*)
     *libsparkx509.a:*(.rodata .rodata.*)
     *libsparkmlkem.a:*(.rodata .rodata.*)
+    *libsparkmldsa.a:*(.rodata .rodata.*)
     *libSparknacl.a:*(.rodata .rodata.*)
     *libkeccak.a:*(.rodata .rodata.*)
     *sparkentropy*.o(.rodata .rodata.*)

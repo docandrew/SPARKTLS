@@ -111,7 +111,9 @@ is
       Group_Secp256r1      => P256_Point_Len,
       Group_Secp384r1      => P384_Point_Len,
       Group_X25519         => X25519_Point_Len,
-      Group_X25519MLKEM768 => 0   --  TLS 1.3 only; never negotiated here
+      Group_X25519MLKEM768 => 0,  --  TLS 1.3 only; never negotiated here
+      Group_MLKEM768       => 0,  --  TLS 1.3 only; never negotiated here
+      Group_MLKEM1024      => 0   --  TLS 1.3 only; never negotiated here
    ];
 
    --  RFC 8422 5.4: ServerKeyExchange params size (before signature).

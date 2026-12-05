@@ -137,7 +137,7 @@ procedure Test_External_Sign is
 
    TH    : constant Byte_Seq (0 .. 31) := (others => 16#42#);   --  a transcript hash
    Arena : aliased Arena_Bytes := (others => 0);
-   CV    : Byte_Seq (0 .. 523);
+   CV    : Byte_Seq (0 .. Max_CV_Msg_Len - 1);
    CV_Len : N32;
 begin
    Det_Random_Lib.Reset;   --  start SPARKTLS.RBG from the deterministic test source
@@ -204,7 +204,7 @@ begin
    --  3. Local signing with the private identity gives the SAME bytes
    --     (RFC 6979 nonce, so ECDSA is deterministic): one code path.
    declare
-      CV2 : Byte_Seq (0 .. 523);
+      CV2 : Byte_Seq (0 .. Max_CV_Msg_Len - 1);
       L2  : N32;
    begin
       Handshake.TLS13.Build_Certificate_Verify
@@ -282,7 +282,7 @@ begin
       declare
          RSA_Pub : aliased Identity;
          P_OK    : Boolean;
-         CVr     : Byte_Seq (0 .. Handshake.TLS12.Max_Certificate_Verify_12 - 1);
+         CVr     : Byte_Seq (0 .. Max_CV_Msg_Len - 1);
          Lr      : N32;
       begin
          Credentials.Load_Identity (RSA_Id, Ada.Command_Line.Argument (3), Ada.Command_Line.Argument (4), RSA_OK);

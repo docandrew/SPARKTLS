@@ -15,6 +15,15 @@ is
       end loop;
    end Acquire;
 
+   procedure Scrub_Arena (B : out Arena_Bytes)
+   with No_Inline
+   is
+   begin
+      for I in B'Range loop
+         B (I) := 0;
+      end loop;
+   end Scrub_Arena;
+
    procedure Release (Pool : in out Handshake_Pool; Slot : Slot_Index) is
    begin
       SPARKTLS_Reassembly.Reset (Pool.Slots (Slot).Reasm);
@@ -27,13 +36,17 @@ is
          Pool.Slots (Slot).Peer_Ints (I).DER_Len := 0;
       end loop;
       Pool.Slots (Slot).Peer_Int_Count := 0;
+      Pool.Slots (Slot).Peer_Chain_Valid := False;
+      Pool.Slots (Slot).Peer_Anchor_Index := 0;
+      Pool.Slots (Slot).Peer_Int_Path := (others => 0);
+      Pool.Slots (Slot).Peer_Int_Path_Len := 0;
       Pool.Slots (Slot).Stapled_OCSP := (others => 0);
       Pool.Slots (Slot).Stapled_OCSP_Len := 0;
       Pool.Slots (Slot).Stapled_Too_Big := False;
       --  The RecordFlux arena held the handshake messages of this
       --  connection (key shares, certificates, ...). The slot is reused
-      --  by the next connection: clear it, as the header promises.
-      Pool.Slots (Slot).Arena_Storage := (others => 0);
+      --  by the next connection: scrub it with volatile zeroization.
+      Scrub_Arena (Pool.Slots (Slot).Arena_Storage);
       Pool.In_Use (Slot) := False;
    end Release;
 

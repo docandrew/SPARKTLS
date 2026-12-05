@@ -211,8 +211,11 @@ package body Cmd_CSR is
          end if;
 
          SPARKTLS.PEM.Decode (CSR_Text, CSR_PEM);
-         if not CSR_PEM.OK then
-            Put_Line (Standard_Error, "Failed to decode CSR PEM");
+         if not CSR_PEM.OK
+           or else (CSR_PEM.Label_Raw (1 .. CSR_PEM.Label_Len) /= "CERTIFICATE REQUEST"
+                    and then CSR_PEM.Label_Raw (1 .. CSR_PEM.Label_Len) /= "NEW CERTIFICATE REQUEST")
+         then
+            Put_Line (Standard_Error, "Failed to decode CSR PEM (expected CERTIFICATE REQUEST)");
             Set_Exit_Status (1);
             return;
          end if;
@@ -220,7 +223,7 @@ package body Cmd_CSR is
          --  Parse CSR to extract subject and SPKI
          declare
             Subject  : Cert_Builder.DN;
-            SPKI     : X509.Byte_Seq (0 .. 255) := (others => 0);
+            SPKI     : X509.Byte_Seq (0 .. Key_Util.Max_SPKI_DER - 1) := (others => 0);
             SPKI_Len : X509.N32;
             Parse_OK : Boolean;
          begin

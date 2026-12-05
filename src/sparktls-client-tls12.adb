@@ -603,6 +603,11 @@ is
          Cert_Is_RSA       : constant Boolean := PK = X509.Algo_RSA;
          Cert_Is_Ed25519   : constant Boolean := PK in X509.Algo_Ed25519 | X509.Algo_EC_Ed25519;
       begin
+         if X509.Is_Post_Quantum_Algorithm (PK) then
+            --  ML-DSA is TLS 1.3 only (draft-ietf-tls-mldsa): illegal_parameter.
+            Send_Alert_And_Error (S, Illegal_Parameter, Result);
+            return;
+         end if;
          if Suite_Needs_ECDSA and then not (Cert_Is_ECDSA or Cert_Is_Ed25519) then
             Send_Alert_And_Error (S, Bad_Certificate, Result);
             return;
@@ -676,10 +681,15 @@ is
             --  Application veto (Config.Verify_Peer): consulted only after
             --  the core accepted the chain, never when Skip_Verify is set.
             if Verdict.Result /= Valid then
+               D.Peer_Chain_Valid := False;
                Reset (D.Reasm);
                Send_Alert_And_Error (S, Bad_Certificate, Result);
                return;
             end if;
+            D.Peer_Chain_Valid := True;
+            D.Peer_Anchor_Index := Verdict.Anchor_Index;
+            D.Peer_Int_Path := Verdict.Int_Path;
+            D.Peer_Int_Path_Len := Verdict.Int_Path_Len;
             if (S.HC.Cfg.Verify_Peer /= null
               and then not S.HC.Cfg.Verify_Peer
                              (Cert_X,
@@ -842,10 +852,11 @@ is
             if S.HC.Cfg.Local.Has_Identity and then CT_Len > 0 then
                declare
                   Required_CT : constant Byte :=
-                    (case S.HC.Cfg.Local.Sign_Algo is
-                       when Sign_RSA_PSS                                     => 1,   --  rsa_sign
-                       when Sign_ECDSA_P256 | Sign_ECDSA_P384 | Sign_Ed25519 => 64,  --  ecdsa_sign
-                       when Sign_None                                        => 0);
+                     (case S.HC.Cfg.Local.Sign_Algo is
+                        when Sign_RSA_PSS                                     => 1,   --  rsa_sign
+                        when Sign_ECDSA_P256 | Sign_ECDSA_P384 | Sign_Ed25519 => 64,  --  ecdsa_sign
+                        when Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87
+                           | Sign_None                                        => 0);
                begin
                   CT_OK :=
                     Required_CT /= 0
@@ -861,6 +872,7 @@ is
             --  Decline with an empty Certificate instead (7.4.6).
             Picked :=
               (if S.HC.Cfg.Local.Sign_Algo = Sign_Ed25519
+                 or else Is_PQ_Signing_Algo (S.HC.Cfg.Local.Sign_Algo)
                then Scheme_None
                else
                  Handshake.Pick_Sig_Algo_With_Prefs
@@ -886,9 +898,9 @@ is
                   when Sign_ECDSA_P384 =>
                      S.HC.Negotiated_Sig_Algo := Sig_ECDSA_P384_SHA384;
 
-                  when Sign_Ed25519    =>
-                     --  PureEdDSA cannot sign the streamed TLS 1.2 transcript;
-                     --  decline (empty Certificate) rather than fail.
+                  when Sign_Ed25519 | Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87 =>
+                     --  PureEdDSA cannot sign the streamed TLS 1.2 transcript,
+                     --  and ML-DSA is TLS 1.3 only; decline (empty Certificate).
                      null;
 
                   when Sign_None       =>
@@ -896,9 +908,10 @@ is
                end case;
             end if;
 
-            --  Ed25519 declines (above) rather than failing.
+            --  Ed25519 and ML-DSA decline (above) rather than failing.
             if S.HC.Cfg.Local.Has_Identity
               and then S.HC.Cfg.Local.Sign_Algo /= Sign_Ed25519
+              and then not Is_PQ_Signing_Algo (S.HC.Cfg.Local.Sign_Algo)
               and then not S.HC.T12.Client_Cert_Allowed
             then
                Fail (Illegal_Parameter);
@@ -1056,7 +1069,7 @@ is
             end if;
 
          when Group_Secp256r1 =>
-            Draw (Byte_Seq (HC.KE.P256_SK), Rand_OK);
+            SPARKTLS.Handshake.Draw_P256_Scalar (HC.KE.P256_SK, Rand_OK);
             if not Rand_OK then
                Err := Entropy_Failure;
                return;
@@ -1095,7 +1108,7 @@ is
             end;
 
          when Group_Secp384r1 =>
-            Draw (Byte_Seq (HC.KE.P384_SK), Rand_OK);
+            SPARKTLS.Handshake.Draw_P384_Scalar (HC.KE.P384_SK, Rand_OK);
             if not Rand_OK then
                Err := Entropy_Failure;
                return;
@@ -1804,23 +1817,38 @@ is
             for I in N32 range 0 .. PCDL - 1 loop
                Cert_X (X509.N32 (I)) := D.Peer_Leaf.DER (X509.N32 (I));
             end loop;
-            SPARKTLS.Revocation.Evaluate
-              (Policy          => S.HC.Cfg.Revocation,
-               Staple_Asked    => S.HC.Cfg.Request_OCSP_Staple,
-               Allow_SHA1      => S.HC.Cfg.Allow_SHA1_CertID,
-               Skew_Seconds    => S.HC.Cfg.Revocation_Skew_Seconds,
-               CRLs            => S.HC.Cfg.CRLs,
-               Now             => S.HC.Cfg.Get_Time.all,
-               Leaf_DER        => Cert_X,
-               Leaf            => D.Peer_Leaf.Cert,
-               Ints            => D.Peer_Ints,
-               Int_Count       => D.Peer_Int_Count,
-               Roots           => S.HC.Cfg.Trust.Roots,
-               Root_Count      => S.HC.Cfg.Trust.Root_Count,
-               Stapled         => D.Stapled_OCSP,
-               Stapled_Len     => D.Stapled_OCSP_Len,
-               Stapled_Too_Big => D.Stapled_Too_Big,
-               Verdict         => Rev);
+            declare
+               Chain_Ready : constant Boolean :=
+                 D.Peer_Chain_Valid
+                 and then D.Peer_Anchor_Index < S.HC.Cfg.Trust.Root_Count
+                 and then S.HC.Cfg.Trust.Roots (D.Peer_Anchor_Index).Present
+                 and then (for all K in 0 .. D.Peer_Int_Path_Len - 1 =>
+                             D.Peer_Int_Path (K) < D.Peer_Int_Count
+                             and then D.Peer_Ints (D.Peer_Int_Path (K)).Present);
+            begin
+               SPARKTLS.Revocation.Evaluate
+                 (Policy              => S.HC.Cfg.Revocation,
+                  Staple_Asked        => S.HC.Cfg.Request_OCSP_Staple,
+                  Allow_SHA1          => S.HC.Cfg.Allow_SHA1_CertID,
+                  Skew_Seconds        => S.HC.Cfg.Revocation_Skew_Seconds,
+                  CRLs                => S.HC.Cfg.CRLs,
+                  Now                 => S.HC.Cfg.Get_Time.all,
+                  Leaf_DER            => Cert_X,
+                  Leaf                => D.Peer_Leaf.Cert,
+                  Ints                => D.Peer_Ints,
+                  Int_Count           => D.Peer_Int_Count,
+                  Roots               => S.HC.Cfg.Trust.Roots,
+                  Root_Count          => S.HC.Cfg.Trust.Root_Count,
+                  Stapled             => D.Stapled_OCSP,
+                  Stapled_Len         => D.Stapled_OCSP_Len,
+                  Stapled_Too_Big     => D.Stapled_Too_Big,
+                  PQ_Policy           => S.HC.Cfg.PQ_Policy,
+                  Use_Validated_Chain => Chain_Ready,
+                  Validated_Anchor    => (if Chain_Ready then D.Peer_Anchor_Index else 0),
+                  Validated_Ints      => D.Peer_Int_Path,
+                  Validated_Int_Len   => (if Chain_Ready then D.Peer_Int_Path_Len else 0),
+                  Verdict             => Rev);
+            end;
             case Rev is
                when SPARKTLS.Revocation.Proceed =>
                   null;
@@ -2434,7 +2462,11 @@ is
               Rec.Fragment_Len = 1 and then S.Input.Storage (Ix (CCS_Pos)) = 16#01#;
          begin
             S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-            if not CCS_Byte_OK then
+            --  RFC 5246 7.1: ChangeCipherSpec MUST NOT arrive in the middle
+            --  of a fragmented handshake message (BoGo
+            --  FragmentAcrossChangeCipherSpec-Client-Resume).
+            if not CCS_Byte_OK or else Used (D.Reasm) /= 0 then
+               Reset (D.Reasm);
                Send_Alert_And_Error (S, Unexpected_Message, Result);
                return;
             end if;
@@ -2462,8 +2494,12 @@ is
       end if;
 
       if Rec.Content /= Records.Content_Handshake then
+         --  RFC 5246 6.2.1 / 7.1: unexpected ChangeCipherSpec (non-resuming),
+         --  Application_Data, or unknown record types during ServerFlight MUST
+         --  fail closed with unexpected_message rather than being ignored.
          S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-         Result := OK;
+         Reset (D.Reasm);
+         Send_Alert_And_Error (S, Unexpected_Message, Result);
          return;
       end if;
 
@@ -2805,41 +2841,29 @@ is
          return;
       end if;
 
+      --  Decode the 4-byte handshake header directly rather than calling
+      --  Parse_Handshake_Header, which requires the full body to fit inside
+      --  this single record and would reject legitimate multi-record messages
+      --  (e.g., >16 KB certificate chains) before Start_Fresh_Spanning_Reassembly.
       declare
-         Frag : Byte_Seq renames Byte_Seq (S.Input.Storage (Ix (FS) .. Ix (FS + Frag_Len - 1)));
+         Raw_Type : constant Byte := S.Input.Storage (Ix (FS));
+         B1       : constant N32 := N32 (S.Input.Storage (Ix (FS + 1)));
+         B2       : constant N32 := N32 (S.Input.Storage (Ix (FS + 2)));
+         B3       : constant N32 := N32 (S.Input.Storage (Ix (FS + 3)));
       begin
-         Handshake.Parse_Handshake_Header (Frag, Msg_Type, Msg_Len, Parse_OK);
+         Msg_Type := HS_Msg_From_Wire (Raw_Type);
+         Msg_Len := B1 * 65536 + B2 * 256 + B3;
+         Parse_OK := Msg_Type /= HT_Unknown;
       end;
       if not Parse_OK then
          S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-         declare
-            Raw_Type : constant Byte := (if Frag_Len >= 1 then S.Input.Storage (Ix (FS)) else 0);
-            Is_Known : constant Boolean :=
-              Raw_Type
-              in 16#01#
-               | 16#02#
-               | 16#04#
-               | 16#08#
-               | 16#0B#
-               | 16#0C#
-               | 16#0D#
-               | 16#0E#
-               | 16#0F#
-               | 16#10#
-               | 16#14#;
-            Err      : constant Error_Code :=
-              (if Is_Known then Decode_Error else Unexpected_Message);
-            Desc     : constant Byte := (if Is_Known then 50 else 10);
-         begin
-            if S.HC.CKE_Received_12 then
-               Send_Encrypted_Finished_Error_12 (S, D, Desc, Err, Result);
-            else
-               Send_Alert_And_Error (S, Err, Result);
-            end if;
-         end;
+         if S.HC.CKE_Received_12 then
+            Send_Encrypted_Finished_Error_12 (S, D, 10, Unexpected_Message, Result);
+         else
+            Send_Alert_And_Error (S, Unexpected_Message, Result);
+         end if;
          return;
       end if;
-      pragma Assert (Msg_Len <= Frag_Len - 4);
 
       if Msg_Len + 4 > Frag_Len then
          if Msg_Len + 4 > Max_HS_Msg then
@@ -3173,14 +3197,14 @@ is
                Send_Alert_And_Error (S, Unexpected_Message, Result);
                return;
             end if;
-            if CCS_Byte_OK then
+            if not CCS_Byte_OK or else Used (D.Reasm) /= 0 then
+               --  RFC 5246 7.1: ChangeCipherSpec payload MUST be 0x01 and
+               --  MUST NOT interleave a fragmented handshake message.
+               Reset (D.Reasm);
+               Send_Alert_And_Error (S, Unexpected_Message, Result);
+            else
                S.HC.CCS_Received := True;
                Result := OK;
-            else
-               --  RFC 5246 7.1: ChangeCipherSpec payload MUST be the
-               --  single byte 0x01. BoGo BadChangeCipherSpec-* sends
-               --  other bytes / lengths -> unexpected_message.
-               Send_Alert_And_Error (S, Unexpected_Message, Result);
             end if;
          end;
       elsif Rec.Content = Records.Content_Handshake then

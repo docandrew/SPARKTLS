@@ -47,6 +47,7 @@ procedure TLS_Bench_Server is
    Id      : aliased SPARKTLS.Identity;
    Id_OK   : Boolean;
    Port    : Interfaces.C.unsigned_short := 8443;
+   Mode    : SPARKTLS.FIPS_Mode := SPARKTLS.FIPS;
 
    Raw_Buf : aliased Byte_Seq (0 .. 16383) := (others => 0);
    Snd_Buf : Byte_Seq (0 .. 16383);
@@ -110,14 +111,29 @@ procedure TLS_Bench_Server is
          case Res is
             when SPARKTLS.Has_Output =>
                declare
-                  N  : N32;
-                  Wr : long;
+                  N    : N32;
+                  Sent : Natural;
+                  Wr   : long;
+                  Rem_N : Natural;
                begin
-                  SPARKTLS.Drain_Ciphertext (Conn.S, Snd_Buf, N);
-                  if N > 0 then
+                  loop
+                     SPARKTLS.Drain_Ciphertext (Conn.S, Snd_Buf, N);
+                     exit when N = 0;
                      To_C_Buf (Snd_Buf, C_Buf'Address, N);
-                     Wr := C_Write (Conn.FD, C_Buf'Address, size_t (N));
-                  end if;
+                     Sent := 0;
+                     while Sent < Natural (N) loop
+                        Rem_N := Natural (N) - Sent;
+                        Wr := C_Write (Conn.FD, C_Buf (Sent + 1)'Address, size_t (Rem_N));
+                        if Wr > 0 then
+                           Sent := Sent + Natural (Wr);
+                        elsif Wr < 0 and then Errno_Location.all = 11 then
+                           delay 0.0001;
+                        else
+                           Close_Conn (Idx);
+                           return;
+                        end if;
+                     end loop;
+                  end loop;
                end;
 
             when SPARKTLS.Need_Input =>
@@ -153,22 +169,36 @@ procedure TLS_Bench_Server is
    Addr : aliased Sockaddr_In;
 
 begin
-   Entropy_Random.Init;
-
    if Ada.Command_Line.Argument_Count < 2 then
-      Put_Line ("Usage: tls_bench_server <cert> <key> [port]");
+      Put_Line ("Usage: tls_bench_server <cert> <key> [port] [--non-fips]");
+      Ada.Command_Line.Set_Exit_Status (2);
       return;
    end if;
 
-   if Ada.Command_Line.Argument_Count >= 3 then
-      Port := Interfaces.C.unsigned_short'Value (Ada.Command_Line.Argument (3));
-   end if;
+   for I in 3 .. Ada.Command_Line.Argument_Count loop
+      declare
+         Arg : constant String := Ada.Command_Line.Argument (I);
+      begin
+         if Arg = "--non-fips" then
+            Mode := SPARKTLS.Non_FIPS;
+         elsif Arg'Length > 0 and then Arg (Arg'First) /= '-' then
+            Port := Interfaces.C.unsigned_short'Value (Arg);
+         else
+            Put_Line ("Unknown option: " & Arg);
+            Ada.Command_Line.Set_Exit_Status (2);
+            return;
+         end if;
+      end;
+   end loop;
+
+   Entropy_Random.Init (Mode => Mode);
 
    SPARKTLS.Credentials.Load_Identity
      (Id, Ada.Command_Line.Argument (1),
       Ada.Command_Line.Argument (2), Id_OK);
    if not Id_OK then
       Put_Line ("Failed to load certificate/key");
+      Ada.Command_Line.Set_Exit_Status (1);
       return;
    end if;
 
@@ -244,6 +274,7 @@ begin
                         Conns (Conn_Index (Slot)).S :=
                           SPARKTLS.Server.Configure
                             ((Local   => Id'Unchecked_Access,
+                              Algorithms => Mode,
                               Get_Active_TEK =>
                                 SPARKTLS.Ticket_Keys.Get_Active_TEK'Access,
                               Get_TEK_By_Id  =>

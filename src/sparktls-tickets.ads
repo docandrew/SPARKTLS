@@ -76,11 +76,16 @@ is
       EMS         : Boolean := False;            --  extended master secret (1.2)
       --  SNI binding (RFC 6066 3 / RFC 8446 4.6.1) and the
       --  ticket_age_add needed for the RFC 8446 4.2.11 age check.
-      Across_Names : Boolean := False;           --  may resume under another SNI
-      Age_Add      : Unsigned_32 := 0;           --  NST ticket_age_add (1.3)
-      SNI_Hash     : Bytes_32 := (others => 0);  --  SHA-256(server_name), 0 if none
-      SID_Len     : N32 := 0;                    --  0 .. 32 (1.2 only)
-      SID         : Bytes_32 := (others => 0);
+      Across_Names    : Boolean := False;           --  may resume under another SNI
+      Age_Add         : Unsigned_32 := 0;           --  NST ticket_age_add (1.3)
+      SNI_Hash        : Bytes_32 := (others => 0);  --  SHA-256(server_name), 0 if none
+      --  PQ authentication provenance sealed under AEAD so PSK resumption
+      --  cannot bypass PQ_Required / PQ_Pure_Only or lose auth metadata.
+      Peer_Sig_Scheme : Maybe_Sig_Scheme := Scheme_None;
+      PQ_Auth         : PQ_Auth_Level := PQ_Auth_None;
+      Client_PQ_Auth  : PQ_Auth_Level := PQ_Auth_None;
+      SID_Len         : N32 := 0;                    --  0 .. 32 (1.2 only)
+      SID             : Bytes_32 := (others => 0);
    end record;
 
    --  SHA-256 of the SNI a ticket is issued under; all zeros when the

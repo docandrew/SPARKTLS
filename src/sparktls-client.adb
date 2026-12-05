@@ -29,11 +29,20 @@ is
    --  ticket offer in Handshake.Client_Msgs).
 
    procedure Check_Resume_Ticket_Usable
-     (T : Session_Ticket; Clock : Get_Time_Fn; Server_Name : Hostname_Buf; Usable : out Boolean)
+     (T           : Session_Ticket;
+      Clock       : Get_Time_Fn;
+      Server_Name : Hostname_Buf;
+      PQ_Policy   : Post_Quantum_Policy;
+      Usable      : out Boolean)
    with Always_Terminates => False
    is
    begin
       if not T.Valid or else T.PSK_Len = 0 or else T.Ticket_Len = 0 or else T.Lifetime = 0 then
+         Usable := False;
+         return;
+      end if;
+
+      if not Ticket_Satisfies_PQ_Policy (PQ_Policy, T) then
          Usable := False;
          return;
       end if;
@@ -83,8 +92,20 @@ is
        --  server's Configure check; predicates do not execute in shipped builds).
        Identity_Valid (Cfg.Local.all)
        --  A key-share restriction to a group the mode forbids (X25519 in
-       --  FIPS mode) could never complete a handshake.
+       --  FIPS mode, or non-PQ under PQ_Required/PQ_Pure_Only) could never
+       --  complete a handshake.
        and then Group_Allowed (Cfg.Algorithms, Cfg.Client_Key_Share_Group)
+       and then Group_Allowed_For_PQ (Cfg.PQ_Policy, Cfg.Client_Key_Share_Group)
+       and then (Cfg.PQ_Policy = PQ_Preferred
+                 or else (Cfg.Versions /= TLS_1_2_Only
+                          and then Cfg.Offer_Post_Quantum
+                          and then (not Cfg.Local.Has_Identity
+                                    or else (if Cfg.PQ_Policy = PQ_Pure_Only
+                                             then Identity_Chain_Is_Pure_PQ (Cfg.Local.all)
+                                             else Is_PQ_Signing_Algo (Cfg.Local.Sign_Algo)))
+                          and then (Cfg.Verify_Sig_Algo_Count = 0
+                                    or else (for all J in 0 .. Cfg.Verify_Sig_Algo_Count - 1 =>
+                                               Is_PQ_Sig_Scheme (Cfg.Verify_Sig_Algos (J))))))
        and then (Cfg.Skip_Verify or else Cfg.Get_Time /= null)
        and then (not Cfg.Resume_Ticket.Valid or else Cfg.Get_Time /= null)
        and then
@@ -223,16 +244,22 @@ is
            (TS                          => L,
             Cfg                         => S.HC.Cfg,
             Peer_SNI                    => S.HC.Peer_SNI,
+            Local_PQ_Auth               => S.HC.Local_PQ_Auth,
+            Peer_PQ_Auth                => S.HC.Peer_PQ_Auth,
             Client_Random               => S.HC.Client_Random,
             Server_Random               => S.HC.Server_Random,
             Client_Has_X25519           => S.HC.Client_Has_X25519,
             Client_Has_X25519MLKEM768   => S.HC.Client_Has_X25519MLKEM768,
+            Client_Has_MLKEM768         => S.HC.Client_Has_MLKEM768,
+            Client_Has_MLKEM1024        => S.HC.Client_Has_MLKEM1024,
             Client_Has_P256             => S.HC.Client_Has_P256,
             Client_Has_P384             => S.HC.Client_Has_P384,
             Client_Saw_Key_Share        => S.HC.Client_Saw_Key_Share,
             Client_Saw_Supported_Groups => S.HC.Client_Saw_Supported_Groups,
             Client_Supports_X25519      => S.HC.Client_Supports_X25519,
             Client_Supports_X25519MLKEM768 => S.HC.Client_Supports_X25519MLKEM768,
+            Client_Supports_MLKEM768    => S.HC.Client_Supports_MLKEM768,
+            Client_Supports_MLKEM1024   => S.HC.Client_Supports_MLKEM1024,
             Client_Supports_P256        => S.HC.Client_Supports_P256,
             Client_Supports_P384        => S.HC.Client_Supports_P384,
             Client_Wants_Staple        => S.HC.Client_Wants_Staple,
@@ -308,7 +335,8 @@ is
       Resume_Usable : Boolean := False;
       Module_Mode   : FIPS_Mode;
    begin
-      Check_Resume_Ticket_Usable (Cfg.Resume_Ticket, Cfg.Get_Time, Cfg.Server_Name, Resume_Usable);
+      Check_Resume_Ticket_Usable
+        (Cfg.Resume_Ticket, Cfg.Get_Time, Cfg.Server_Name, Cfg.PQ_Policy, Resume_Usable);
       SPARKTLS.RBG.Get_Mode (Module_Mode);
 
       return S : Client_Session :=
@@ -1221,8 +1249,21 @@ is
             if S.State = Connected or S.State = Error_State then
                S.Peer_Cert_Valid := Pool.Slots (Sl).Peer_Leaf.Present;
                S.Use_EMS := S.HC.Use_EMS;
-               --  Persist resumption flags out of HC before free.
+               S.Negotiated_Group := (if S.HC.KE.Negotiated then S.HC.KE.Curve else Group_None);
+               --  Persist resumption flags and PQ authentication provenance
+               --  out of HC before free. On PSK resumption, restore the
+               --  original peer signature scheme and PQ auth level from the
+               --  ticket so Is_Post_Quantum / Is_Pure_Post_Quantum stay
+               --  accurate across resumptions.
                S.Resumed_From_PSK := S.HC.Using_PSK;
+               if S.HC.Using_PSK then
+                  S.Negotiated_Sig_Scheme := S.HC.Cfg.Resume_Ticket.Peer_Sig_Scheme;
+                  S.Peer_PQ_Auth := S.HC.Cfg.Resume_Ticket.PQ_Auth;
+                  S.Local_PQ_Auth := S.HC.Cfg.Resume_Ticket.Client_PQ_Auth;
+               else
+                  S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
+                  S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
+               end if;
                --  Zero the key material on error (the Connected path
                --  keeps it); a failed connection has nothing to resume,
                --  so the ticket secrets go too.

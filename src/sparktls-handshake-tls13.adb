@@ -34,6 +34,11 @@ with RFLX.TLS_Handshake.Server_Hello;
 with RFLX.TLS_Handshake.Server_Hello_Ext;
 with MLKEM;
 with MLKEM.ML_KEM_768;
+with MLKEM.ML_KEM_1024;
+with MLDSA;
+with MLDSA.ML_DSA_44;
+with MLDSA.ML_DSA_65;
+with MLDSA.ML_DSA_87;
 with RFLX.TLS_Handshake.SH_Extensions_TLS;
 with RFLX.TLS_Handshake.SH_Extension_TLS;
 with RFLX.TLS_Handshake.Hello_Retry_Request;
@@ -88,8 +93,8 @@ is
    --  key_len(2)) followed by the encoded public key bytes.
    ----------------------------------------------------------------------------
 
-   --  Largest entry: X25519MLKEM768, group(2) + len(2) + 1120.
-   subtype KS_Raw_Buffer is Byte_Seq (0 .. 3 + Hybrid_Server_Share_Len);
+   --  Largest entry: MLKEM1024, group(2) + len(2) + 1568.
+   subtype KS_Raw_Buffer is Byte_Seq (0 .. 3 + Max_Server_Key_Share_Len);
    --  Wire representation of a single TLS 1.3 KeyShareEntry.
 
    --  X25519 key share generation (RFC 8446 4.2.8.2).
@@ -191,7 +196,7 @@ is
       KS_Raw_Len := 0;
       OK := False;
 
-      Draw (Byte_Seq (Tmp_SK), Rand_OK);
+      Draw_P256_Scalar (Tmp_SK, Rand_OK);
       if Rand_OK then
          Draw (Blind_G, Rand_OK);
       end if;
@@ -205,14 +210,21 @@ is
       end if;
       HC.KE.P256_SK := Tmp_SK;
       Sanitize (Tmp_SK);
-      --  Our public key
+      --  Our public key (+ on-curve self-check against table/compute faults)
       P256_Mulgen_Blinded (PK_Jac, HC.KE.P256_SK, Blind_G);
       Sanitize (Blind_G);
       P256_To_Affine (PK_Jac);
       P256_Encode (PK_Enc, PK_Jac);
+      P256_Decode (Peer_Pt, PK_Enc, Valid);
+      if Valid = 0 then
+         Sanitize (Blind_P);
+         HC.Ext_Parse_Err := Internal_Error;
+         return;
+      end if;
       --  Shared secret: x-coord of [our_sk] * peer_pk
       P256_Decode (Peer_Pt, HC.KE.P256_PK, Valid);
       if Valid = 0 then
+         Sanitize (Blind_P);
          HC.Ext_Parse_Err := Illegal_Parameter;
          return;  --  invalid peer pubkey
 
@@ -224,11 +236,10 @@ is
          Enc : Byte_Seq (0 .. 64);
       begin
          P256_Encode (Enc, Peer_Pt);
-         --  RFC 8422 5.11 / RFC 8446 7.4.2: [sk]*peer = O (encoded as an
-         --  all-zero x) is no shared secret -- the peer share was
-         --  degenerate. P-384 (P384_ECDHE's OK) and X25519
-         --  (Shared_Secret_Is_Acceptable) already reject this; same alert.
-         if (for all I in N32 range 1 .. 32 => Enc (I) = 0) then
+         --  RFC 8422 5.11 / RFC 8446 7.4.2: [sk]*peer = O (encoded as
+         --  all-zero x and y; note (0, +/-sqrt(b)) is a valid point on P-256,
+         --  whereas (0, 0) is not on the curve).
+         if (for all I in N32 range 1 .. 64 => Enc (I) = 0) then
             HC.KE.Shared := (others => 0);
             HC.Ext_Parse_Err := Illegal_Parameter;
             return;
@@ -278,7 +289,7 @@ is
       KS_Raw_Len := 0;
       OK := False;
 
-      Draw (Byte_Seq (Tmp_SK), Rand_OK);
+      Draw_P384_Scalar (Tmp_SK, Rand_OK);
       if Rand_OK then
          Draw (Blind_G, Rand_OK);
       end if;
@@ -294,6 +305,13 @@ is
       Sanitize (Tmp_SK);
       SPARKTLSCrypto.P384.Point.P384_Mulgen_Blinded (PK_Enc, HC.KE.P384_SK, Blind_G);
       Sanitize (Blind_G);
+      if SPARKTLSCrypto.P384.Point.P384_Public_Key_Valid_Mask
+           (PK_Enc (1 .. 48), PK_Enc (49 .. 96)) = 0
+      then
+         Sanitize (Blind_P);
+         HC.Ext_Parse_Err := Internal_Error;
+         return;
+      end if;
       SPARKTLSCrypto.P384.Point.P384_ECDHE_Blinded
         (Secret => SS, OK => SS_OK, SK => HC.KE.P384_SK, Peer_PK => HC.KE.P384_PK,
          Blind => Blind_P);
@@ -399,6 +417,112 @@ is
       OK := True;
    end Generate_KS_Hybrid;
 
+   --  Pure ML-KEM-768 key share generation (draft-ietf-tls-mlkem):
+   --  server share = ciphertext (1088), shared secret = 32 bytes.
+   procedure Generate_KS_MLKEM768
+     (HC         : in out Handshake_Context;
+      KS_Raw     : out KS_Raw_Buffer;
+      KS_Raw_Len : out N32;
+      OK         : out Boolean)
+   with
+     Post =>
+       (if OK then KS_Raw_Len = 4 + MLKEM768_Server_Share_Len else KS_Raw_Len = 0)
+       and then (if Local_Config_Valid (HC.Cfg.Local'Old) then Local_Config_Valid (HC.Cfg.Local))
+       and then (if HC.Cfg.Local'Old /= null then HC.Cfg.Local /= null)
+       and then (if HC.Cfg.Local'Old /= null and then Local_Config_Valid (HC.Cfg.Local'Old)
+                 then Local_Config_Valid (HC.Cfg.Local))
+       and then (if HC.Cfg.Local'Old /= null and then HC.Cfg.Local'Old.Has_Identity
+                 then HC.Cfg.Local /= null and then HC.Cfg.Local.Has_Identity)
+       and then HC.Legacy_Session_ID_Len = HC.Legacy_Session_ID_Len'Old
+       and then HC.Server_Random = HC.Server_Random'Old
+   is
+      M       : Bytes_32;
+      Rand_OK : Boolean;
+      SS      : MLKEM.Bytes_32;
+      CT      : MLKEM.ML_KEM_768.Ciphertext;
+   begin
+      KS_Raw := (others => 0);
+      KS_Raw_Len := 0;
+      OK := False;
+      if not MLKEM.ML_KEM_768.EK_Valid_For_Encaps (HC.KE.MLKEM768_Peer_EK) then
+         HC.Ext_Parse_Err := Illegal_Parameter;
+         return;
+      end if;
+      Draw (Byte_Seq (M), Rand_OK);
+      if not Rand_OK then
+         Sanitize (M);
+         HC.Ext_Parse_Err := Entropy_Failure;
+         return;
+      end if;
+      MLKEM.ML_KEM_768.MLKEM_Encaps (HC.KE.MLKEM768_Peer_EK, MLKEM.Bytes_32 (M), SS, CT);
+      Sanitize (M);
+      HC.KE.Shared := (others => 0);
+      HC.KE.Shared (0 .. 31) := Bytes_32 (SS);
+      MLKEM.Sanitize (SS);
+      KS_Raw (0) := Byte (Group_MLKEM768_Wire / 256);
+      KS_Raw (1) := Byte (Group_MLKEM768_Wire mod 256);
+      KS_Raw (2) := Byte (MLKEM768_Server_Share_Len / 256);
+      KS_Raw (3) := Byte (MLKEM768_Server_Share_Len mod 256);
+      for I in N32 range 0 .. MLKEM768_Server_Share_Len - 1 loop
+         KS_Raw (4 + I) := Byte (CT (MLKEM.I32 (I)));
+      end loop;
+      KS_Raw_Len := 4 + MLKEM768_Server_Share_Len;
+      OK := True;
+   end Generate_KS_MLKEM768;
+
+   --  Pure ML-KEM-1024 key share generation (draft-ietf-tls-mlkem):
+   --  server share = ciphertext (1568), shared secret = 32 bytes.
+   procedure Generate_KS_MLKEM1024
+     (HC         : in out Handshake_Context;
+      KS_Raw     : out KS_Raw_Buffer;
+      KS_Raw_Len : out N32;
+      OK         : out Boolean)
+   with
+     Post =>
+       (if OK then KS_Raw_Len = 4 + MLKEM1024_Server_Share_Len else KS_Raw_Len = 0)
+       and then (if Local_Config_Valid (HC.Cfg.Local'Old) then Local_Config_Valid (HC.Cfg.Local))
+       and then (if HC.Cfg.Local'Old /= null then HC.Cfg.Local /= null)
+       and then (if HC.Cfg.Local'Old /= null and then Local_Config_Valid (HC.Cfg.Local'Old)
+                 then Local_Config_Valid (HC.Cfg.Local))
+       and then (if HC.Cfg.Local'Old /= null and then HC.Cfg.Local'Old.Has_Identity
+                 then HC.Cfg.Local /= null and then HC.Cfg.Local.Has_Identity)
+       and then HC.Legacy_Session_ID_Len = HC.Legacy_Session_ID_Len'Old
+       and then HC.Server_Random = HC.Server_Random'Old
+   is
+      M       : Bytes_32;
+      Rand_OK : Boolean;
+      SS      : MLKEM.Bytes_32;
+      CT      : MLKEM.ML_KEM_1024.Ciphertext;
+   begin
+      KS_Raw := (others => 0);
+      KS_Raw_Len := 0;
+      OK := False;
+      if not MLKEM.ML_KEM_1024.EK_Valid_For_Encaps (HC.KE.MLKEM1024_Peer_EK) then
+         HC.Ext_Parse_Err := Illegal_Parameter;
+         return;
+      end if;
+      Draw (Byte_Seq (M), Rand_OK);
+      if not Rand_OK then
+         Sanitize (M);
+         HC.Ext_Parse_Err := Entropy_Failure;
+         return;
+      end if;
+      MLKEM.ML_KEM_1024.MLKEM_Encaps (HC.KE.MLKEM1024_Peer_EK, MLKEM.Bytes_32 (M), SS, CT);
+      Sanitize (M);
+      HC.KE.Shared := (others => 0);
+      HC.KE.Shared (0 .. 31) := Bytes_32 (SS);
+      MLKEM.Sanitize (SS);
+      KS_Raw (0) := Byte (Group_MLKEM1024_Wire / 256);
+      KS_Raw (1) := Byte (Group_MLKEM1024_Wire mod 256);
+      KS_Raw (2) := Byte (MLKEM1024_Server_Share_Len / 256);
+      KS_Raw (3) := Byte (MLKEM1024_Server_Share_Len mod 256);
+      for I in N32 range 0 .. MLKEM1024_Server_Share_Len - 1 loop
+         KS_Raw (4 + I) := Byte (CT (MLKEM.I32 (I)));
+      end loop;
+      KS_Raw_Len := 4 + MLKEM1024_Server_Share_Len;
+      OK := True;
+   end Generate_KS_MLKEM1024;
+
    procedure Select_Server_Key_Share
      (HC         : in out Handshake_Context;
       KS_Raw     : out KS_Raw_Buffer;
@@ -409,7 +533,12 @@ is
        Session_ID_Echo_RFC_8446_4_1_3 (HC)
        and then Random_Length_RFC_5246_7_4_1_2 (HC.Server_Random),
      Post =>
-       (if OK then KS_Raw_Len in 36 | 69 | 101 | 4 + Hybrid_Server_Share_Len else KS_Raw_Len = 0)
+       (if OK
+        then KS_Raw_Len in 36 | 69 | 101
+                         | 4 + Hybrid_Server_Share_Len
+                         | 4 + MLKEM768_Server_Share_Len
+                         | 4 + MLKEM1024_Server_Share_Len
+        else KS_Raw_Len = 0)
        and then (if Local_Config_Valid (HC.Cfg.Local'Old) then Local_Config_Valid (HC.Cfg.Local))
        and then (if HC.Cfg.Local'Old /= null then HC.Cfg.Local /= null)
        and then (if HC.Cfg.Local'Old /= null and then HC.Cfg.Local'Old.Has_Identity
@@ -422,18 +551,21 @@ is
       KS_Raw     : out KS_Raw_Buffer;
       KS_Raw_Len : out N32;
       OK         : out Boolean) is
+      Allow_Classical : constant Boolean := HC.Cfg.PQ_Policy = PQ_Preferred;
+      Allow_Hybrid    : constant Boolean :=
+        HC.Cfg.PQ_Policy /= PQ_Pure_Only and then HC.Cfg.Offer_Post_Quantum;
+      Allow_Pure_PQ   : constant Boolean :=
+        HC.Cfg.PQ_Policy /= PQ_Preferred or else HC.Cfg.Offer_Post_Quantum;
    begin
       KS_Raw := (others => 0);
 
-      --  Select key exchange group (prefer X25519MLKEM768 when post-
-      --  quantum is on, then x25519 > P-256 > P-384).
-      --  RFC 8446 4.2.8: the selected_group MUST come from a group
-      --  the client offered. Each branch below conditions on the
-      --  matching Client_Has_* flag so the per-branch pragma Assert
-      --  proves the cross-reference.
+      --  Select key exchange group respecting PQ_Policy:
+      --    PQ_Pure_Only: MLKEM1024 > MLKEM768 only
+      --    PQ_Required:  X25519MLKEM768 > MLKEM1024 > MLKEM768 only
+      --    PQ_Preferred: X25519MLKEM768 > MLKEM1024 > MLKEM768 > x25519 > P-256 > P-384
       HC.KE.Shared := (others => 0);
       if HC.HRR_Sent and then HC.HRR_Selected_Group = Group_X25519MLKEM768 then
-         if not HC.Client_Has_X25519MLKEM768 then
+         if not HC.Client_Has_X25519MLKEM768 or else not Allow_Hybrid then
             KS_Raw_Len := 0;
             OK := False;
             return;
@@ -446,8 +578,36 @@ is
             KS_Raw_Len := 0;
             return;
          end if;
+      elsif HC.HRR_Sent and then HC.HRR_Selected_Group = Group_MLKEM1024 then
+         if not HC.Client_Has_MLKEM1024 or else not Allow_Pure_PQ then
+            KS_Raw_Len := 0;
+            OK := False;
+            return;
+         end if;
+         HC.KE.Curve := Group_MLKEM1024;
+         HC.KE.Negotiated := True;
+         pragma Assert (Selected_Group_Was_Offered_RFC_8446_4_2_8 (HC));
+         Generate_KS_MLKEM1024 (HC, KS_Raw, KS_Raw_Len, OK);
+         if not OK then
+            KS_Raw_Len := 0;
+            return;
+         end if;
+      elsif HC.HRR_Sent and then HC.HRR_Selected_Group = Group_MLKEM768 then
+         if not HC.Client_Has_MLKEM768 or else not Allow_Pure_PQ then
+            KS_Raw_Len := 0;
+            OK := False;
+            return;
+         end if;
+         HC.KE.Curve := Group_MLKEM768;
+         HC.KE.Negotiated := True;
+         pragma Assert (Selected_Group_Was_Offered_RFC_8446_4_2_8 (HC));
+         Generate_KS_MLKEM768 (HC, KS_Raw, KS_Raw_Len, OK);
+         if not OK then
+            KS_Raw_Len := 0;
+            return;
+         end if;
       elsif HC.HRR_Sent and then HC.HRR_Selected_Group = Group_X25519 then
-         if not HC.Client_Has_X25519 then
+         if not HC.Client_Has_X25519 or else not Allow_Classical then
             KS_Raw_Len := 0;
             OK := False;
             return;
@@ -461,7 +621,7 @@ is
             return;
          end if;
       elsif HC.HRR_Sent and then HC.HRR_Selected_Group = Group_Secp256r1 then
-         if not HC.Client_Has_P256 then
+         if not HC.Client_Has_P256 or else not Allow_Classical then
             KS_Raw_Len := 0;
             OK := False;
             return;
@@ -475,7 +635,7 @@ is
             return;
          end if;
       elsif HC.HRR_Sent and then HC.HRR_Selected_Group = Group_Secp384r1 then
-         if not HC.Client_Has_P384 then
+         if not HC.Client_Has_P384 or else not Allow_Classical then
             KS_Raw_Len := 0;
             OK := False;
             return;
@@ -491,7 +651,7 @@ is
       elsif HC.HRR_Sent then
          KS_Raw_Len := 0;
          OK := False;
-      elsif HC.Cfg.Offer_Post_Quantum and then HC.Client_Has_X25519MLKEM768 then
+      elsif Allow_Hybrid and then HC.Client_Has_X25519MLKEM768 then
          HC.KE.Curve := Group_X25519MLKEM768;
          HC.KE.Negotiated := True;
          pragma Assert (Selected_Group_Was_Offered_RFC_8446_4_2_8 (HC));
@@ -500,7 +660,28 @@ is
             KS_Raw_Len := 0;
             return;
          end if;
-      elsif HC.Client_Has_X25519 and then Group_Allowed (HC.Cfg.Algorithms, Group_X25519) then
+      elsif Allow_Pure_PQ and then HC.Client_Has_MLKEM1024 then
+         HC.KE.Curve := Group_MLKEM1024;
+         HC.KE.Negotiated := True;
+         pragma Assert (Selected_Group_Was_Offered_RFC_8446_4_2_8 (HC));
+         Generate_KS_MLKEM1024 (HC, KS_Raw, KS_Raw_Len, OK);
+         if not OK then
+            KS_Raw_Len := 0;
+            return;
+         end if;
+      elsif Allow_Pure_PQ and then HC.Client_Has_MLKEM768 then
+         HC.KE.Curve := Group_MLKEM768;
+         HC.KE.Negotiated := True;
+         pragma Assert (Selected_Group_Was_Offered_RFC_8446_4_2_8 (HC));
+         Generate_KS_MLKEM768 (HC, KS_Raw, KS_Raw_Len, OK);
+         if not OK then
+            KS_Raw_Len := 0;
+            return;
+         end if;
+      elsif Allow_Classical
+        and then HC.Client_Has_X25519
+        and then Group_Allowed (HC.Cfg.Algorithms, Group_X25519)
+      then
          HC.KE.Curve := Group_X25519;
          HC.KE.Negotiated := True;
          pragma Assert (Selected_Group_Was_Offered_RFC_8446_4_2_8 (HC));
@@ -510,7 +691,7 @@ is
             HC.Ext_Parse_Err := Illegal_Parameter;
             return;
          end if;
-      elsif HC.Client_Has_P256 then
+      elsif Allow_Classical and then HC.Client_Has_P256 then
          HC.KE.Curve := Group_Secp256r1;
          HC.KE.Negotiated := True;
          pragma Assert (Selected_Group_Was_Offered_RFC_8446_4_2_8 (HC));
@@ -519,7 +700,7 @@ is
             KS_Raw_Len := 0;
             return;
          end if;
-      elsif HC.Client_Has_P384 then
+      elsif Allow_Classical and then HC.Client_Has_P384 then
          HC.KE.Curve := Group_Secp384r1;
          HC.KE.Negotiated := True;
          pragma Assert (Selected_Group_Was_Offered_RFC_8446_4_2_8 (HC));
@@ -650,9 +831,8 @@ is
       --  is the parse type. Same wire layout.
       use RFLX.TLS_Handshake.Server_Hello_Ext;
 
-      --  Generous buffer, as the ClientHello and HelloRetryRequest builders:
-      --  the body is at most 40 + 32 + 1140 = 1212 bytes (X25519MLKEM768).
-      SH_Buf_Len : constant := 1536;
+      --  Generous buffer: body is at most 40 + 32 + 1588 = 1660 bytes (MLKEM1024).
+      SH_Buf_Len : constant := 2048;
       Sid_Len    : constant N32 := N32 (HC.Legacy_Session_ID_Len);
       Sid        : constant Byte_Seq := Byte_Seq (HC.Legacy_Session_ID);
       KS_Raw     : KS_Raw_Buffer;
@@ -694,7 +874,11 @@ is
             return;
          end if;
       end;
-      if KS_Raw_Len not in 36 | 69 | 101 | 4 + Hybrid_Server_Share_Len then
+      if KS_Raw_Len not in 36 | 69 | 101
+                         | 4 + Hybrid_Server_Share_Len
+                         | 4 + MLKEM768_Server_Share_Len
+                         | 4 + MLKEM1024_Server_Share_Len
+      then
          return;
       end if;
 
@@ -914,11 +1098,19 @@ is
    end Build_Encrypted_Extensions;
 
    procedure Build_Certificate_Request
-     (Arena_Storage : in out Arena_Bytes; Result : out Byte_Seq; Len : out N32) is
+     (Arena_Storage         : in out Arena_Bytes;
+      Result                : out Byte_Seq;
+      Len                   : out N32;
+      PQ_Policy             : in Post_Quantum_Policy := PQ_Preferred;
+      Verify_Sig_Algos      : in Sig_Algo_List := (others => Scheme_None);
+      Verify_Sig_Algo_Count : in Natural := 0) is
       use RFLX.TLS_Handshake.Certificate_Request;
       use RFLX.Tls_Extensiontype_Values;
       use type RBT.Bytes;
 
+      W_MLDSA_65            : constant Unsigned_16 := 16#0905#;
+      W_MLDSA_87            : constant Unsigned_16 := 16#0906#;
+      W_MLDSA_44            : constant Unsigned_16 := 16#0904#;
       Sig_Ed25519           : constant Unsigned_16 := 16#0807#;
       Sig_ECDSA_P256_SHA256 : constant Unsigned_16 := 16#0403#;
       Sig_ECDSA_P384_SHA384 : constant Unsigned_16 := 16#0503#;
@@ -930,83 +1122,123 @@ is
       is ((1 => RBT.Byte (V / 256), 2 => RBT.Byte (V mod 256)));
 
       --  TLS 1.3 CertificateRequest.signature_algorithms extension data:
-      --  vector length followed by modern schemes accepted for client
-      --  CertificateVerify. RSA in TLS 1.3 means RSA-PSS, not PKCS#1 v1.5.
-      Sig_Algo_List : constant RBT.Bytes :=
-        U16_Bytes (Sig_Ed25519)
+      --  Honor Verify_Sig_Algos when configured (filtered by PQ_Policy);
+      --  otherwise emit the default PQ-only or PQ-preferred TLS 1.3 list.
+      PQ_Only_List : constant RBT.Bytes :=
+        U16_Bytes (W_MLDSA_65)
+        & U16_Bytes (W_MLDSA_87)
+        & U16_Bytes (W_MLDSA_44);
+      Full_List    : constant RBT.Bytes :=
+        PQ_Only_List
+        & U16_Bytes (Sig_Ed25519)
         & U16_Bytes (Sig_ECDSA_P256_SHA256)
         & U16_Bytes (Sig_ECDSA_P384_SHA384)
         & U16_Bytes (Sig_RSA_PSS_SHA256)
         & U16_Bytes (Sig_RSA_PSS_SHA384)
         & U16_Bytes (Sig_RSA_PSS_SHA512);
-      Sig_Algo_Data : constant RBT.Bytes :=
-        (1 => 0, 2 => RBT.Byte (Sig_Algo_List'Length)) & Sig_Algo_List;
-
-      --  Extension: type(2) + data_len(2) + data(14) = 18
-      Ext_Len  : constant N32 := 4 + N32 (Sig_Algo_Data'Length);
-      --  Body: context_len(1) + ext_list_len(2) + extension.
-      Body_Len : constant N32 := 1 + 2 + Ext_Len;
-      Msg_Len  : constant N32 := 4 + Body_Len;
-      Ctx      : Context;
+      Custom_Buf : RBT.Bytes (1 .. RBT.Index (2 * Max_Sig_Algos)) := (others => 0);
+      Custom_Len : N32 := 0;
    begin
       Result := (others => 0);
       Len := 0;
 
-      if Msg_Len > N32 (Result'Length) then
-         return;
+      if Verify_Sig_Algo_Count > 0 then
+         for J in 0 .. Verify_Sig_Algo_Count - 1 loop
+            pragma Loop_Invariant (Custom_Len <= N32 (J) * 2);
+            declare
+               Sch : constant Maybe_Sig_Scheme := Verify_Sig_Algos (J);
+            begin
+               if Sch /= Scheme_None
+                 and then Sig_Scheme_Allowed_For_PQ (PQ_Policy, Sch)
+                 and then Custom_Len + 2 <= N32 (Custom_Buf'Length)
+               then
+                  declare
+                     W : constant Unsigned_16 := Unsigned_16 (Sig_Scheme_Wire (Sch));
+                  begin
+                     Custom_Buf (RBT.Index (Custom_Len + 1)) := RBT.Byte (W / 256);
+                     Custom_Buf (RBT.Index (Custom_Len + 2)) := RBT.Byte (W mod 256);
+                     Custom_Len := Custom_Len + 2;
+                  end;
+               end if;
+            end;
+         end loop;
+         if Custom_Len = 0 then
+            return;
+         end if;
       end if;
 
       declare
-         Holder : aliased SPARKTLS.RFLX_Borrow.Bounds_Holder;
-         Buf    : RBT.Bytes_Ptr;
+         Sig_Algo_Data : constant RBT.Bytes :=
+           (if Verify_Sig_Algo_Count > 0 then
+              (1 => 0, 2 => RBT.Byte (Custom_Len)) & Custom_Buf (1 .. RBT.Index (Custom_Len))
+            elsif PQ_Policy = PQ_Preferred then
+              (1 => 0, 2 => RBT.Byte (Full_List'Length)) & Full_List
+            else
+              (1 => 0, 2 => RBT.Byte (PQ_Only_List'Length)) & PQ_Only_List);
+
+         --  Extension: type(2) + data_len(2) + data
+         Ext_Len  : constant N32 := 4 + N32 (Sig_Algo_Data'Length);
+         --  Body: context_len(1) + ext_list_len(2) + extension.
+         Body_Len : constant N32 := 1 + 2 + Ext_Len;
+         Msg_Len  : constant N32 := 4 + Body_Len;
+         Ctx      : Context;
       begin
-         SPARKTLS.RFLX_Borrow.Borrow
-           (Arena_Storage, Arena_Storage'First, Arena_Storage'Last, Holder, Buf);
-         Initialize (Ctx, Buf);
-
-         --  Empty certificate_request_context
-         Set_Certificate_Request_Context_Length (Ctx, 0);
-         Set_Certificate_Request_Context_Empty (Ctx);
-
-         --  Extensions
-         Set_Extensions_Length
-           (Ctx, RFLX.TLS_Handshake.Certificate_Request_Extensions_Length (Ext_Len));
+         if Msg_Len > N32 (Result'Length) then
+            return;
+         end if;
 
          declare
-            Ext_Seq_Ctx : RFLX.TLS_Handshake.CR_Extensions.Context;
+            Holder : aliased SPARKTLS.RFLX_Borrow.Bounds_Holder;
+            Buf    : RBT.Bytes_Ptr;
          begin
-            Switch_To_Extensions (Ctx, Ext_Seq_Ctx);
+            SPARKTLS.RFLX_Borrow.Borrow
+              (Arena_Storage, Arena_Storage'First, Arena_Storage'Last, Holder, Buf);
+            Initialize (Ctx, Buf);
 
-            --  Build signature_algorithms extension
-            --  The single signature_algorithms extension, built in place inside
-            --  the sequence (Switch/Set/Update) as Build_Encrypted_Extensions does:
-            --  no separate element buffer, no copy.
+            --  Empty certificate_request_context
+            Set_Certificate_Request_Context_Length (Ctx, 0);
+            Set_Certificate_Request_Context_Empty (Ctx);
+
+            --  Extensions
+            Set_Extensions_Length
+              (Ctx, RFLX.TLS_Handshake.Certificate_Request_Extensions_Length (Ext_Len));
+
             declare
-               E_Ctx : RFLX.TLS_Handshake.CR_Extension.Context;
+               Ext_Seq_Ctx : RFLX.TLS_Handshake.CR_Extensions.Context;
             begin
-               RFLX.TLS_Handshake.CR_Extensions.Switch (Ext_Seq_Ctx, E_Ctx);
-               RFLX.TLS_Handshake.CR_Extension.Set_Tag (E_Ctx, Signature_Algorithms);
-               RFLX.TLS_Handshake.CR_Extension.Set_Data_Length
-                 (E_Ctx, RFLX.TLS_Handshake.Data_Length (Sig_Algo_Data'Length));
-               RFLX.TLS_Handshake.CR_Extension.Set_Data (E_Ctx, Sig_Algo_Data);
-               RFLX.TLS_Handshake.CR_Extensions.Update (Ext_Seq_Ctx, E_Ctx);
+               Switch_To_Extensions (Ctx, Ext_Seq_Ctx);
+
+               --  Build signature_algorithms extension
+               --  The single signature_algorithms extension, built in place inside
+               --  the sequence (Switch/Set/Update) as Build_Encrypted_Extensions does:
+               --  no separate element buffer, no copy.
+               declare
+                  E_Ctx : RFLX.TLS_Handshake.CR_Extension.Context;
+               begin
+                  RFLX.TLS_Handshake.CR_Extensions.Switch (Ext_Seq_Ctx, E_Ctx);
+                  RFLX.TLS_Handshake.CR_Extension.Set_Tag (E_Ctx, Signature_Algorithms);
+                  RFLX.TLS_Handshake.CR_Extension.Set_Data_Length
+                    (E_Ctx, RFLX.TLS_Handshake.Data_Length (Sig_Algo_Data'Length));
+                  RFLX.TLS_Handshake.CR_Extension.Set_Data (E_Ctx, Sig_Algo_Data);
+                  RFLX.TLS_Handshake.CR_Extensions.Update (Ext_Seq_Ctx, E_Ctx);
+               end;
+
+               Update_Extensions (Ctx, Ext_Seq_Ctx);
             end;
 
-            Update_Extensions (Ctx, Ext_Seq_Ctx);
+            Take_Buffer (Ctx, Buf);
+
+            --  Prepend handshake header
+            Result (0) := HS_Msg_Wire (HT_Certificate_Request);
+            Result (1) := Byte (Body_Len / 65536);
+            Result (2) := Byte ((Body_Len / 256) mod 256);
+            Result (3) := Byte (Body_Len mod 256);
+            Result (4 .. 4 + Body_Len - 1) := To_NaCl (Buf.all (1 .. RBT.Index (Body_Len)));
+            SPARKTLS.RFLX_Borrow.Discard (Buf);
          end;
 
-         Take_Buffer (Ctx, Buf);
-
-         --  Prepend handshake header
-         Result (0) := HS_Msg_Wire (HT_Certificate_Request);
-         Result (1) := Byte (Body_Len / 65536);
-         Result (2) := Byte ((Body_Len / 256) mod 256);
-         Result (3) := Byte (Body_Len mod 256);
-         Result (4 .. 4 + Body_Len - 1) := To_NaCl (Buf.all (1 .. RBT.Index (Body_Len)));
-         SPARKTLS.RFLX_Borrow.Discard (Buf);
+         Len := Msg_Len;
       end;
-
-      Len := Msg_Len;
    end Build_Certificate_Request;
 
    procedure Build_Certificate_Chain
@@ -1153,9 +1385,13 @@ is
             C13_Entries.Update (Entries, E);
          end Put_Leaf_Entry;
       begin
-         --  The body must also fit the arena the message is built in: a chain
-         --  larger than that is refused here (Len = 0), never written past it.
-         if Msg_Len > N32 (Result'Length) or else Body_Len > RFLX_Arena_Size then
+         --  The complete handshake message (4-byte header + body) must fit
+         --  Result, Max_HS_Msg, and the RFLX arena: refuse cleanly (Len = 0)
+         --  rather than overflowing the receiver's reassembly limit.
+         if Msg_Len > N32 (Result'Length)
+           or else Msg_Len > Max_HS_Msg
+           or else Body_Len > RFLX_Arena_Size
+         then
             return;
          end if;
 
@@ -1322,7 +1558,7 @@ is
       Content     : Byte_Seq (0 .. Max_CV_Content - 1);
       Content_Len : N32;
 
-      Sig     : Byte_Seq (0 .. 511) := (others => 0);
+      Sig     : Byte_Seq (0 .. Max_CV_Sig_Bytes - 1) := (others => 0);
       Sig_Len : N32 := 0;
       Sig_OK  : Boolean;
       Rand_OK : Boolean;
@@ -1541,18 +1777,178 @@ is
                Sanitize (Byte_Seq (Blind));
             end;
 
+         when Sig_MLDSA_44 =>
+            if Id.MLDSA_SK_Len /= 2560 then
+               Sig_OK := False;
+            else
+               declare
+                  Msg_Last : constant MLDSA.I32 := MLDSA.I32 (Content_Len) - 1;
+                  SK_M     : MLDSA.ML_DSA_44.Secret_Key := (others => 0);
+                  Msg_M    : MLDSA.Byte_Seq (0 .. Msg_Last) := (others => 0);
+                  Rnd_B    : Bytes_32 := (others => 0);
+                  Rnd_M    : MLDSA.Bytes_32 := (others => 0);
+                  Out_S    : MLDSA.ML_DSA_44.Signature;
+               begin
+                  Draw (Byte_Seq (Rnd_B), Rand_OK);
+                  if Rand_OK then
+                     for I in SK_M'Range loop
+                        SK_M (I) := MLDSA.Byte (Id.MLDSA_SK (N32 (I)));
+                     end loop;
+                     for I in Msg_M'Range loop
+                        Msg_M (I) := MLDSA.Byte (Content (N32 (I)));
+                     end loop;
+                     for I in Rnd_M'Range loop
+                        Rnd_M (I) := MLDSA.Byte (Rnd_B (N32 (I)));
+                     end loop;
+                     MLDSA.ML_DSA_44.Sign
+                       (SK  => SK_M,
+                        Msg => Msg_M,
+                        Ctx => MLDSA.ML_DSA_44.Empty_Context,
+                        Rnd => Rnd_M,
+                        Sig => Out_S,
+                        OK  => Sig_OK);
+                     if Sig_OK then
+                        Sig_Len := 2420;
+                        for I in Out_S'Range loop
+                           Sig (N32 (I)) := Byte (Out_S (I));
+                        end loop;
+                     end if;
+                  else
+                     Sig_OK := False;
+                  end if;
+                  MLDSA.Sanitize (SK_M);
+                  MLDSA.Sanitize (Rnd_M);
+                  Sanitize (Byte_Seq (Rnd_B));
+               end;
+            end if;
+
+         when Sig_MLDSA_65 =>
+            if Id.MLDSA_SK_Len /= 4032 then
+               Sig_OK := False;
+            else
+               declare
+                  Msg_Last : constant MLDSA.I32 := MLDSA.I32 (Content_Len) - 1;
+                  SK_M     : MLDSA.ML_DSA_65.Secret_Key := (others => 0);
+                  Msg_M    : MLDSA.Byte_Seq (0 .. Msg_Last) := (others => 0);
+                  Rnd_B    : Bytes_32 := (others => 0);
+                  Rnd_M    : MLDSA.Bytes_32 := (others => 0);
+                  Out_S    : MLDSA.ML_DSA_65.Signature;
+               begin
+                  Draw (Byte_Seq (Rnd_B), Rand_OK);
+                  if Rand_OK then
+                     for I in SK_M'Range loop
+                        SK_M (I) := MLDSA.Byte (Id.MLDSA_SK (N32 (I)));
+                     end loop;
+                     for I in Msg_M'Range loop
+                        Msg_M (I) := MLDSA.Byte (Content (N32 (I)));
+                     end loop;
+                     for I in Rnd_M'Range loop
+                        Rnd_M (I) := MLDSA.Byte (Rnd_B (N32 (I)));
+                     end loop;
+                     MLDSA.ML_DSA_65.Sign
+                       (SK  => SK_M,
+                        Msg => Msg_M,
+                        Ctx => MLDSA.ML_DSA_65.Empty_Context,
+                        Rnd => Rnd_M,
+                        Sig => Out_S,
+                        OK  => Sig_OK);
+                     if Sig_OK then
+                        Sig_Len := 3309;
+                        for I in Out_S'Range loop
+                           Sig (N32 (I)) := Byte (Out_S (I));
+                        end loop;
+                     end if;
+                  else
+                     Sig_OK := False;
+                  end if;
+                  MLDSA.Sanitize (SK_M);
+                  MLDSA.Sanitize (Rnd_M);
+                  Sanitize (Byte_Seq (Rnd_B));
+               end;
+            end if;
+
+         when Sig_MLDSA_87 =>
+            if Id.MLDSA_SK_Len /= 4896 then
+               Sig_OK := False;
+            else
+               declare
+                  Msg_Last : constant MLDSA.I32 := MLDSA.I32 (Content_Len) - 1;
+                  SK_M     : MLDSA.ML_DSA_87.Secret_Key := (others => 0);
+                  Msg_M    : MLDSA.Byte_Seq (0 .. Msg_Last) := (others => 0);
+                  Rnd_B    : Bytes_32 := (others => 0);
+                  Rnd_M    : MLDSA.Bytes_32 := (others => 0);
+                  Out_S    : MLDSA.ML_DSA_87.Signature;
+               begin
+                  Draw (Byte_Seq (Rnd_B), Rand_OK);
+                  if Rand_OK then
+                     for I in SK_M'Range loop
+                        SK_M (I) := MLDSA.Byte (Id.MLDSA_SK (N32 (I)));
+                     end loop;
+                     for I in Msg_M'Range loop
+                        Msg_M (I) := MLDSA.Byte (Content (N32 (I)));
+                     end loop;
+                     for I in Rnd_M'Range loop
+                        Rnd_M (I) := MLDSA.Byte (Rnd_B (N32 (I)));
+                     end loop;
+                     MLDSA.ML_DSA_87.Sign
+                       (SK  => SK_M,
+                        Msg => Msg_M,
+                        Ctx => MLDSA.ML_DSA_87.Empty_Context,
+                        Rnd => Rnd_M,
+                        Sig => Out_S,
+                        OK  => Sig_OK);
+                     if Sig_OK then
+                        Sig_Len := 4627;
+                        for I in Out_S'Range loop
+                           Sig (N32 (I)) := Byte (Out_S (I));
+                        end loop;
+                     end if;
+                  else
+                     Sig_OK := False;
+                  end if;
+                  MLDSA.Sanitize (SK_M);
+                  MLDSA.Sanitize (Rnd_M);
+                  Sanitize (Byte_Seq (Rnd_B));
+               end;
+            end if;
+
          when others =>
             return;
       end case;
       end if;
 
       --  All sign-OK paths produce non-zero Sig_Len (Ed25519: 64,
-      --  ECDSA: ECDSA_To_DER yields >= 8, RSA: Mod_Len). Reject the
-      --  pathological path so the RFLX builder sees a non-empty
-      --  signature.
-      if not Sig_OK or else Sig_Len = 0 then
+      --  ECDSA: ECDSA_To_DER yields >= 8, RSA: Mod_Len, ML-DSA: 2420/3309/4627).
+      if not Sig_OK or else Sig_Len = 0 or else Sig_Len > Max_CV_Sig_Bytes then
          return;
       end if;
+
+      --  ML-DSA schemes (0x0904..0x0906) are outside RFLX's classical
+      --  TLS_SignatureScheme_Enum; serialize the 8-byte header + signature
+      --  directly (identical RFC 8446 4.4.3 wire layout).
+      if Is_PQ_Sig_Scheme (Sig_Algo_Wire) then
+         declare
+            Body_Len : constant N32 := 4 + Sig_Len;
+            Msg_Len  : constant N32 := 4 + Body_Len;
+            Wire     : constant Unsigned_16 := Sig_Scheme_Wire (Sig_Algo_Wire);
+         begin
+            if Msg_Len > N32 (Result'Length) then
+               return;
+            end if;
+            Result (0) := HS_Msg_Wire (HT_Certificate_Verify);
+            Result (1) := 16#00#;
+            Result (2) := Byte (Body_Len / 256);
+            Result (3) := Byte (Body_Len mod 256);
+            Result (4) := Byte (Wire / 256);
+            Result (5) := Byte (Wire mod 256);
+            Result (6) := Byte (Sig_Len / 256);
+            Result (7) := Byte (Sig_Len mod 256);
+            Result (8 .. 8 + Sig_Len - 1) := Sig (0 .. Sig_Len - 1);
+            Len := Msg_Len;
+            return;
+         end;
+      end if;
+
       Algo_Enum := To_Wire_Enum_13 (Sig_Algo_Wire);
 
       declare
@@ -1917,6 +2313,14 @@ is
                                        end;
                                     end if;
                                  end;
+                                 Cert_Idx := Cert_Idx + 1;
+                              else
+                                 --  Empty or oversize entry: never skip
+                                 --  incrementing Cert_Idx (otherwise Entry 1
+                                 --  would be promoted to Peer_Leaf).
+                                 if Cert_Idx = 0 then
+                                    Ext_Malformed := True;
+                                 end if;
                                  Cert_Idx := Cert_Idx + 1;
                               end if;
 

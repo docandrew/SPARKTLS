@@ -10,6 +10,7 @@ with SPARKTLSCrypto.HKDF384;
 with SPARKTLS.Key_Update;
 
 with SPARKTLS.RBG;
+with MLKEM;
 package body SPARKTLS
   with SPARK_Mode => On
 is
@@ -130,11 +131,13 @@ is
    function Group_From_Wire (W : Unsigned_16) return Maybe_ECDHE_Group is
    begin
       case W is
-         when Group_Secp256r1_Wire => return Group_Secp256r1;
-         when Group_Secp384r1_Wire => return Group_Secp384r1;
-         when Group_X25519_Wire    => return Group_X25519;
+         when Group_Secp256r1_Wire      => return Group_Secp256r1;
+         when Group_Secp384r1_Wire      => return Group_Secp384r1;
+         when Group_X25519_Wire         => return Group_X25519;
          when Group_X25519MLKEM768_Wire => return Group_X25519MLKEM768;
-         when others               => return Group_None;
+         when Group_MLKEM768_Wire       => return Group_MLKEM768;
+         when Group_MLKEM1024_Wire      => return Group_MLKEM1024;
+         when others                    => return Group_None;
       end case;
    end;
 
@@ -154,6 +157,9 @@ is
          when 16#0805# => return Sig_RSA_PSS_SHA384;
          when 16#0806# => return Sig_RSA_PSS_SHA512;
          when 16#0807# => return Sig_Ed25519;
+         when 16#0904# => return Sig_MLDSA_44;
+         when 16#0905# => return Sig_MLDSA_65;
+         when 16#0906# => return Sig_MLDSA_87;
          when others   => return Scheme_None;
       end case;
    end Scheme_From_Wire;
@@ -367,13 +373,12 @@ is
 
    procedure Drop (S : in out Session; Pool : in out Handshake_Pool) is
    begin
+      --  Always scrub S.HC regardless of whether a pool slot is currently
+      --  attached (e.g. a configured/errored session with resume tickets).
+      Scrub_Handshake_Context (S.HC);
       --  A slot outside Pool belongs to another pool, which is not ours to
       --  free; the session is scrubbed and closed all the same.
       if S.Slot /= No_Slot and then S.Slot <= Pool.Size then
-         --  Same order as the completion path in Server.Advance /
-         --  Client.Advance: zero the handshake context (ephemeral keys,
-         --  transcript, PSK material) before the slot is wiped and freed.
-         Scrub_Handshake_Context (S.HC);
          SPARKTLS.HS_Pool.Release (Pool, S.Slot);
       end if;
       S.Slot := No_Slot;
@@ -539,6 +544,21 @@ is
       Bytes_Written := Pos;
    end Write_Plaintext;
 
+   --  Dead-store-elimination-safe byte zeroing with a formal Postcondition so
+   --  GNATprove verifies zeroization contracts while RM H.3.2(9)
+   --  Inspection_Point + No_Inline prevent GCC from eliding the writes.
+   procedure Scrub_Bytes (R : out Byte_Seq)
+   with
+     Global => null,
+     No_Inline,
+     Post   => (for all I in R'Range => R (I) = 0);
+
+   procedure Scrub_Bytes (R : out Byte_Seq) is
+   begin
+      R := (others => 0);
+      pragma Inspection_Point (R);
+   end Scrub_Bytes;
+
    --  Zeroing bodies behind Sanitize_Keys, Scrub_Ticket_Secrets and
    --  Scrub_Handshake_Context, shared with Enter_Error_State. Their frame
    --  Posts carry the fields Enter_Error_State promises to leave alone.
@@ -567,31 +587,31 @@ is
    begin
       SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
       --  Traffic keys (both directions), counters included
-      S.Client_App.Key := (others => 0);
-      S.Client_App.IV := (others => 0);
+      Scrub_Bytes (S.Client_App.Key);
+      Scrub_Bytes (S.Client_App.IV);
       S.Client_App.Counter := 0;
-      S.Server_App.Key := (others => 0);
-      S.Server_App.IV := (others => 0);
+      Scrub_Bytes (S.Server_App.Key);
+      Scrub_Bytes (S.Server_App.IV);
       S.Server_App.Counter := 0;
 
       --  The traffic secrets the keys above are re-derived from on
       --  KeyUpdate: strictly more valuable than the keys themselves.
-      S.Client_App_Secret := (others => 0);
-      S.Server_App_Secret := (others => 0);
+      Scrub_Bytes (S.Client_App_Secret);
+      Scrub_Bytes (S.Server_App_Secret);
 
       --  Resumption master secret
-      S.Res_Master := (others => 0);
+      Scrub_Bytes (S.Res_Master);
       S.Res_Master_Len := 0;
 
       --  Exporter material
-      S.Exporter_Secret := (others => 0);
+      Scrub_Bytes (S.Exporter_Secret);
       S.Exporter_Secret_Len := 0;
-      S.Exporter_Client_Random := (others => 0);
-      S.Exporter_Server_Random := (others => 0);
+      Scrub_Bytes (S.Exporter_Client_Random);
+      Scrub_Bytes (S.Exporter_Server_Random);
 
       --  TLS 1.2 implicit IVs
-      S.Client_IV_12 := (others => 0);
-      S.Server_IV_12 := (others => 0);
+      Scrub_Bytes (S.Client_IV_12);
+      Scrub_Bytes (S.Server_IV_12);
    end Zero_Keys;
 
    procedure Zero_Ticket_Secrets (S : in out Session)
@@ -612,59 +632,74 @@ is
 
    procedure Zero_Ticket_Secrets (S : in out Session) is
    begin
-      S.Ticket.PSK := (others => 0);
-      S.Ticket.Ticket := (others => 0);
+      Sanitize (S.Ticket.PSK);
+      Sanitize (S.Ticket.Ticket);
+      S.Ticket.Ticket_Len := 0;
+      S.Ticket.PSK_Len := 0;
       S.Ticket.Valid := False;
-      S.TLS12_New_Ticket.Master_Secret := (others => 0);
+      Sanitize (S.TLS12_New_Ticket.Master_Secret);
+      Sanitize (S.TLS12_New_Ticket.Ticket);
+      S.TLS12_New_Ticket.Ticket_Len := 0;
       S.TLS12_New_Ticket.Valid := False;
    end Zero_Ticket_Secrets;
 
    procedure Zero_Handshake_Context (HC : in out Handshake_Context) is
    begin
       --  Key exchange: private scalars and the shared secret
-      HC.KE.Shared := (others => 0);
-      HC.KE.Local_SK := (others => 0);
-      HC.KE.P256_SK := (others => 0);
-      HC.KE.P384_SK := (others => 0);
-      --  X25519MLKEM768: the X25519 private half and the ML-KEM
-      --  decapsulation key (the ciphertext and peer keys are public)
-      HC.KE.Hybrid_SK := (others => 0);
-      HC.KE.Hybrid_DK := (others => 0);
+      Sanitize (HC.KE.Shared);
+      Sanitize (HC.KE.Local_SK);
+      Sanitize (HC.KE.P256_SK);
+      Sanitize (HC.KE.P384_SK);
+      --  X25519MLKEM768 and pure ML-KEM-768/1024: the X25519 private half
+      --  and all ML-KEM decapsulation keys (ciphertexts and EKs are public)
+      Sanitize (HC.KE.Hybrid_SK);
+      MLKEM.Sanitize (HC.KE.Hybrid_DK);
+      MLKEM.Sanitize (HC.KE.MLKEM768_Key_DK);
+      MLKEM.Sanitize (HC.KE.MLKEM1024_Key_DK);
       --  Key schedule
-      HC.Client_HS_Secret := (others => 0);
-      HC.Server_HS_Secret := (others => 0);
-      HC.Handshake_Secret := (others => 0);
-      HC.Master_Secret := (others => 0);
+      Sanitize (HC.Client_HS_Secret);
+      Sanitize (HC.Server_HS_Secret);
+      Sanitize (HC.Handshake_Secret);
+      Sanitize (HC.Master_Secret);
       --  Handshake traffic keys and IVs (the pre-2026-09 scrub missed
       --  these: the one category of live key material it skipped)
-      HC.Client_HS.Key := (others => 0);
-      HC.Client_HS.IV := (others => 0);
+      Sanitize (HC.Client_HS.Key);
+      Sanitize (HC.Client_HS.IV);
       HC.Client_HS.Counter := 0;
-      HC.Server_HS.Key := (others => 0);
-      HC.Server_HS.IV := (others => 0);
+      Sanitize (HC.Server_HS.Key);
+      Sanitize (HC.Server_HS.IV);
       HC.Server_HS.Counter := 0;
       --  TLS 1.2
-      HC.Master_Secret_12 := (others => 0);
-      HC.Client_Write_IV_12 := (others => 0);
-      HC.Server_Write_IV_12 := (others => 0);
-      HC.T12.Resumed_Master_Secret := (others => 0);
-      HC.T12.Peer_Ticket := (others => 0);
+      Sanitize (HC.Master_Secret_12);
+      Sanitize (HC.Client_Write_IV_12);
+      Sanitize (HC.Server_Write_IV_12);
+      Sanitize (HC.T12.Resumed_Master_Secret);
+      Sanitize (HC.T12.Peer_Ticket);
       HC.T12.Peer_Ticket_Len := 0;
       HC.T12.Client_Authed := False;
-      HC.EMS_Session_Hash := (others => 0);
-      --  PSK / binder
-      HC.PSK.Value := (others => 0);
-      HC.PSK.Binder := (others => 0);
-      HC.PSK.Binder_Hash_256 := (others => 0);
-      HC.PSK.Binder_Hash_384 := (others => 0);
-      HC.PSK.Offer_ID := (others => 0);
+      Sanitize (HC.EMS_Session_Hash);
+      --  PSK / binder and configured resumption ticket copies
+      Sanitize (HC.PSK.Value);
+      Sanitize (HC.PSK.Binder);
+      Sanitize (HC.PSK.Binder_Hash_256);
+      Sanitize (HC.PSK.Binder_Hash_384);
+      Sanitize (HC.PSK.Offer_ID);
       HC.PSK.Offer_ID_Len := 0;
       HC.PSK.Offer_Age := 0;
       HC.PSK.Age_Fresh := False;
+      Sanitize (HC.Cfg.Resume_Ticket.PSK);
+      Sanitize (HC.Cfg.Resume_Ticket.Ticket);
+      HC.Cfg.Resume_Ticket.PSK_Len := 0;
+      HC.Cfg.Resume_Ticket.Ticket_Len := 0;
+      HC.Cfg.Resume_Ticket.Valid := False;
+      Sanitize (HC.Cfg.TLS12_Resume_Ticket.Master_Secret);
+      Sanitize (HC.Cfg.TLS12_Resume_Ticket.Ticket);
+      HC.Cfg.TLS12_Resume_Ticket.Ticket_Len := 0;
+      HC.Cfg.TLS12_Resume_Ticket.Valid := False;
       --  Transcript (plaintext handshake) and randoms
       SPARKTLS_Transcript.Wipe (HC.TS);
-      HC.Client_Random := (others => 0);
-      HC.Server_Random := (others => 0);
+      Sanitize (HC.Client_Random);
+      Sanitize (HC.Server_Random);
    end Zero_Handshake_Context;
 
    procedure Sanitize_Keys (S : in out Session) is

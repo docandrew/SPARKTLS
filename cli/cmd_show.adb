@@ -38,7 +38,9 @@ package body Cmd_Show is
       Put_Field ("Version", Natural'Image (X509.Version (Cert)));
       Put_Field ("Serial", Span_Hex (X509.Serial (Cert)));
       Put_Field ("Signature Algo",
-                 Algo_Name (X509.Sig_Algorithm (Cert)));
+                 Algo_Name (X509.Sig_Algorithm (Cert))
+                 & (if X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (Cert))
+                    then " [Post-Quantum]" else ""));
 
       --  Issuer
       New_Line;
@@ -241,10 +243,14 @@ package body Cmd_Show is
       New_Line;
       Put_Line ("  Signature:");
       Put_Field ("  Algorithm",
-                 Algo_Name (X509.Sig_Algorithm (Cert)));
+                 Algo_Name (X509.Sig_Algorithm (Cert))
+                 & (if X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (Cert))
+                    then " [Post-Quantum]" else ""));
       if X509.Sig_Length (Cert) > 0
          and then X509.Sig_Length (Cert) <= X509.Max_Sig_Bytes
       then
+         Put_Field ("  Length",
+                    X509.N32'Image (X509.Sig_Length (Cert)) & " bytes");
          Put_Field ("  Value",
                     To_Hex_Trunc (X509.Sig_Data (Cert)));
       end if;
@@ -337,7 +343,9 @@ package body Cmd_Show is
                 PK_Description (X509.PK_Algorithm (Cert),
                                 X509.PK_Length (Cert)));
       Put_Line ("Sig:      " &
-                Algo_Name (X509.Sig_Algorithm (Cert)));
+                Algo_Name (X509.Sig_Algorithm (Cert))
+                & (if X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (Cert))
+                   then " [Post-Quantum]" else ""));
    end Show_Brief;
 
    ----------------------------------------------------------------

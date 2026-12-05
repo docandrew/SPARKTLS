@@ -553,14 +553,17 @@ procedure Bogo_Shim is
 
       procedure Maybe_Set_Preferred_Group (V : Unsigned_16) is
       begin
-         if V in 16#001D# | 16#0017# | 16#0018# | 16#11EC# then
+         if V in 16#001D# | 16#0017# | 16#0018# | 16#11EC# | 16#0201# | 16#0202# then
             --  Preference between the hybrid and X25519 follows the order
             --  of the -curves flags: a classical group before the hybrid
             --  puts X25519 first (BoGo MLKEMKeyShareIncludedSecond/Third).
-            if V /= 16#11EC# and then Cfg.Curve_Count >= 0 and then not Cfg.Seen_Hybrid then
+            if V not in 16#11EC# | 16#0201# | 16#0202#
+              and then Cfg.Curve_Count >= 0
+              and then not Cfg.Seen_Hybrid
+            then
                Cfg.PQ_First := False;
             end if;
-            if V = 16#11EC# then
+            if V in 16#11EC# | 16#0201# | 16#0202# then
                Cfg.Seen_Hybrid := True;
             end if;
             Cfg.Curve_Count := Cfg.Curve_Count + 1;
@@ -645,6 +648,7 @@ procedure Bogo_Shim is
          --  matching the pre-enum wire set.
          if Scheme in Sig_Ed25519 | Sig_ECDSA_P256_SHA256 | Sig_ECDSA_P384_SHA384
                     | Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512
+                    | Sig_MLDSA_44 | Sig_MLDSA_65 | Sig_MLDSA_87
            and then Cfg.Verify_Sig_Count < Max_Sig_Algos
          then
             Cfg.Verify_Sig_Algos (Cfg.Verify_Sig_Count) := Scheme;
@@ -869,7 +873,7 @@ procedure Bogo_Shim is
                declare
                   V : constant Unsigned_16 := Dec_To_U16 (Next_Arg);
                begin
-                  if V in 16#001D# | 16#0017# | 16#0018# | 16#11EC# then
+                  if V in 16#001D# | 16#0017# | 16#0018# | 16#11EC# | 16#0201# | 16#0202# then
                      Cfg.Preferred_Group := V;
                   end if;
                end;

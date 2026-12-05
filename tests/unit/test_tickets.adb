@@ -124,11 +124,11 @@ begin
       --  32 = Key_ID (4) + Nonce (12) + Tag (16); the rest is plaintext.
       --  Written in terms of SID_Len so it keeps meaning if the fixture
       --  changes -- the old literal "32 + 59 + 16" only matched because
-      --  (97 = fixed plaintext: secret 48 + secret_len 1 + suite 2 +
-      --  created_at 8 + flags 1 + age_add 4 + sni_hash 32 + sid_len 1)
-      --  this fixture happens to use SID_Len = 16.
+      --  (100 = fixed plaintext: secret 48 + secret_len 1 + suite 2 +
+      --  created_at 8 + flags 1 + age_add 4 + sni_hash 32 + sig_scheme 2 +
+      --  pq_info 1 + sid_len 1)
       Check ("Encrypt: Len = overhead + plaintext",
-             Len = 32 + (97 + P_In.SID_Len));
+             Len = 32 + (100 + P_In.SID_Len));
       T.Decrypt_Ticket (Ticket (0 .. Len - 1), TEK_A,
                         1_700_000_100, 3600, T.Kind_TLS12, P_Out, OK);
       Check ("Decrypt: succeeded", OK);
@@ -142,6 +142,17 @@ begin
       Check ("Round-trip: SID bytes match",
              P_Out.SID (0 .. P_In.SID_Len - 1)
                = P_In.SID (0 .. P_In.SID_Len - 1));
+      P_In.Kind := T.Kind_TLS13;
+      P_In.Peer_Sig_Scheme := Sig_MLDSA_65;
+      P_In.PQ_Auth := PQ_Auth_Pure;
+      P_In.Client_PQ_Auth := PQ_Auth_Hybrid;
+      T.Encrypt_Ticket (P_In, Key_ID_A, TEK_A, Nonce, Ticket, Len);
+      T.Decrypt_Ticket (Ticket (0 .. Len - 1), TEK_A,
+                        1_700_000_100, 3600, T.Kind_TLS13, P_Out, OK);
+      Check ("Round-trip: TLS 1.3 PQ provenance sealed & restored",
+             OK and then P_Out.Peer_Sig_Scheme = Sig_MLDSA_65
+             and then P_Out.PQ_Auth = PQ_Auth_Pure
+             and then P_Out.Client_PQ_Auth = PQ_Auth_Hybrid);
    end;
 
    declare

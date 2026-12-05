@@ -15,16 +15,21 @@ package body Cmd_Devcert is
 
    procedure Print_Usage is
    begin
-      Put_Line ("Usage: sparktls_cli devcert <name> to <key-file> <cert-file> [options]");
+      Put_Line ("Usage:");
+      Put_Line ("  sparktls_cli devcert <name> to <key-file> <cert-file> [options]");
+      Put_Line ("  sparktls_cli devcert-classical <name> to <key-file> <cert-file> [options]");
       New_Line;
       Put_Line ("Options:");
-      Put_Line ("  algo <ed25519|p256|p384>    Key algorithm (default: p256)");
+      Put_Line ("  algo <mldsa44|mldsa65|mldsa87|post-quantum|pq|ed25519|p256|p384>");
+      Put_Line ("                              Key algorithm (devcert default: mldsa65,");
+      Put_Line ("                              devcert-classical default: p256)");
       Put_Line ("  valid-for <days>            Validity (default: 365)");
       Put_Line ("  with-san <n1,n2,...>         Extra SANs (auto-adds name + localhost)");
       New_Line;
       Put_Line ("Examples:");
       Put_Line ("  sparktls_cli devcert localhost to server.key server.crt");
-      Put_Line ("  sparktls_cli devcert myapp.local to app.key app.crt algo ed25519");
+      Put_Line ("  sparktls_cli devcert-classical localhost to server.key server.crt");
+      Put_Line ("  sparktls_cli devcert myapp.local to app.key app.crt algo mldsa87");
    end Print_Usage;
 
    function Is_IP (S : String) return Boolean is
@@ -67,7 +72,7 @@ package body Cmd_Devcert is
       end;
    end Add_SAN;
 
-   procedure Run is
+   procedure Run (Default_PQ : Boolean := True) is
       use Ada.Command_Line;
 
       --  Parse: devcert <name> to <key-file> <cert-file> [options]
@@ -78,7 +83,8 @@ package body Cmd_Devcert is
       Key_Len  : Natural := 0;
       Cert_Path : String (1 .. 256) := (others => ASCII.NUL);
       Cert_Len : Natural := 0;
-      Algo     : Key_Util.Key_Algorithm := Key_Util.Algo_P256;
+      Algo     : Key_Util.Key_Algorithm :=
+        (if Default_PQ then Key_Util.Algo_MLDSA65 else Key_Util.Algo_P256);
       Days     : Natural := 365;
       SANs     : Cert_Builder.SAN_Array := (others => <>);
       SAN_Count : Natural := 0;
@@ -129,8 +135,16 @@ package body Cmd_Devcert is
                      Algo := Key_Util.Algo_P256;
                   elsif A = "p384" then
                      Algo := Key_Util.Algo_P384;
+                  elsif A = "mldsa44" then
+                     Algo := Key_Util.Algo_MLDSA44;
+                  elsif A = "mldsa65" or else A = "post-quantum" or else A = "pq" then
+                     Algo := Key_Util.Algo_MLDSA65;
+                  elsif A = "mldsa87" then
+                     Algo := Key_Util.Algo_MLDSA87;
                   else
                      Put_Line (Standard_Error, "Unknown algorithm: " & A);
+                     Put_Line (Standard_Error,
+                               "Supported: mldsa44, mldsa65, mldsa87, post-quantum (pq), ed25519, p256, p384");
                      Set_Exit_Status (1);
                      return;
                   end if;
@@ -177,9 +191,9 @@ package body Cmd_Devcert is
 
       --  Generate key
       declare
-         Priv_DER : X509.Byte_Seq (0 .. 511) := (others => 0);
+         Priv_DER : X509.Byte_Seq (0 .. Key_Util.Max_Priv_DER - 1) := (others => 0);
          Priv_Len : X509.N32;
-         SPKI_DER : X509.Byte_Seq (0 .. 511) := (others => 0);
+         SPKI_DER : X509.Byte_Seq (0 .. Key_Util.Max_SPKI_DER - 1) := (others => 0);
          SPKI_Len : X509.N32;
          Gen_OK, Write_OK : Boolean;
       begin
@@ -191,24 +205,26 @@ package body Cmd_Devcert is
             return;
          end if;
 
-         PEM_Util.Write_PEM_File
-           (Key_Path (1 .. Key_Len),
-            Priv_DER (0 .. Priv_Len - 1),
-            "PRIVATE KEY", Write_OK);
-         if not Write_OK then
-            Put_Line (Standard_Error, "Failed to write " &
-                      Key_Path (1 .. Key_Len));
-            Set_Exit_Status (1);
-            return;
-         end if;
-
-         --  Load the key back to get signing material
+         --  Load signing material from in-memory DER (no write-then-reopen TOCTOU)
          declare
             Key : Key_Util.Private_Key;
          begin
-            Key_Util.Load_Private_Key (Key_Path (1 .. Key_Len), Key);
+            Key_Util.Load_Private_Key_DER (Priv_DER (0 .. Priv_Len - 1), Key);
+            PEM_Util.Write_PEM_File
+              (Key_Path (1 .. Key_Len),
+               Priv_DER (0 .. Priv_Len - 1),
+               "PRIVATE KEY", Write_OK);
+            Key_Util.Sanitize_Bytes (Priv_DER);
+            if not Write_OK then
+               Key_Util.Sanitize (Key);
+               Put_Line (Standard_Error, "Failed to write " &
+                         Key_Path (1 .. Key_Len));
+               Set_Exit_Status (1);
+               return;
+            end if;
             if not Key.Valid then
-               Put_Line (Standard_Error, "Failed to reload key");
+               Key_Util.Sanitize (Key);
+               Put_Line (Standard_Error, "Failed to load generated key");
                Set_Exit_Status (1);
                return;
             end if;
@@ -236,6 +252,8 @@ package body Cmd_Devcert is
 
                Cert_Builder.Build_Certificate
                  (Params, C_DER, C_Len, Build_OK);
+               Key_Util.Sanitize (Key);
+               Key_Util.Sanitize (Params.Key);
 
                if not Build_OK then
                   Put_Line (Standard_Error, "Certificate construction failed");
@@ -256,15 +274,13 @@ package body Cmd_Devcert is
                end if;
 
                declare
-                  Algo_Name : constant String :=
-                    (case Algo is
-                       when Key_Util.Algo_Ed25519 => "Ed25519",
-                       when Key_Util.Algo_P256    => "P-256",
-                       when Key_Util.Algo_P384    => "P-384");
+                  Algo_Name : constant String := Key_Util.Algorithm_Display_Name (Algo);
                begin
                   Put_Line ("Wrote " & Key_Path (1 .. Key_Len) &
                             " + " & Cert_Path (1 .. Cert_Len) &
-                            " (" & Algo_Name & ", " & Name (1 .. Name_Len) & ")");
+                            " (" & Algo_Name &
+                            (if Key_Util.Is_MLDSA (Algo) then " [Post-Quantum]" else "") &
+                            ", " & Name (1 .. Name_Len) & ")");
                end;
             end;
          end;
