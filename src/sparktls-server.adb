@@ -310,6 +310,10 @@ is
          if S.State in Connected | Error_State | Closed then
             S.Peer_Cert_Valid := Pool.Slots (Slot).Peer_Leaf.Present;
             S.Use_EMS := S.HC.Use_EMS;
+            S.Negotiated_Group := (if S.HC.KE.Negotiated then S.HC.KE.Curve else Group_None);
+            S.Negotiated_Sig_Scheme := S.HC.Negotiated_Sig_Algo;
+            S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
+            S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
             --  A handshake that failed leaves no connection behind:
             --  zero its key material and ticket secrets as well.
             if S.State = Error_State then
@@ -357,13 +361,26 @@ is
       Curve_OK    : Boolean := True;
    begin
       Suite := Suite_None;
+      if HC.Cfg.PQ_Policy = PQ_Required and then not Is_PQ_Signing_Algo (Id.Sign_Algo) then
+         Fits := False;
+         return;
+      end if;
+      if HC.Cfg.PQ_Policy = PQ_Pure_Only and then not Identity_Chain_Is_Pure_PQ (Id) then
+         Fits := False;
+         return;
+      end if;
       for J in 0 .. HC.Peer_Sig_Algo_Count - 1 loop
          pragma Loop_Invariant (J < HC.Peer_Sig_Algo_Count);
          if HC.Peer_Sig_Algos (J) /= Scheme_None
+           and then Sig_Scheme_Allowed_For_PQ (HC.Cfg.PQ_Policy, HC.Peer_Sig_Algos (J))
            and then SPARKTLS.Handshake.Sig_Algo_Compatible_With_Cert
                       (HC.Peer_Sig_Algos (J), Id.Sign_Algo, Allow_PKCS1_v1_5 => Is_12)
-           and then (Id.Sign_Pref_Count = 0
-                     or else Sig_Scheme_In_List (HC.Peer_Sig_Algos (J), Id.Sign_Prefs, Id.Sign_Pref_Count))
+           and then (if Id.Sign_Pref_Count > 0 then
+                       Sig_Scheme_In_List (HC.Peer_Sig_Algos (J), Id.Sign_Prefs, Id.Sign_Pref_Count)
+                     elsif HC.Cfg.Sign_Sig_Algo_Count > 0 then
+                       Sig_Scheme_In_List
+                         (HC.Peer_Sig_Algos (J), HC.Cfg.Sign_Sig_Algos, HC.Cfg.Sign_Sig_Algo_Count)
+                     else True)
          then
             Sig_OK := True;
          end if;
@@ -382,7 +399,7 @@ is
                Suite := HC.Best_12_ECDSA;
             when Sign_RSA_PSS =>
                Suite := HC.Best_12_RSA;
-            when Sign_None =>
+            when Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87 | Sign_None =>
                null;
          end case;
          Family_OK := Suite /= Suite_None;
@@ -470,22 +487,19 @@ is
 
       if not S.HC.Cfg.Local.Has_Identity
         or else not Identity_Valid (S.HC.Cfg.Local.all)
+        or else (S.HC.Cfg.PQ_Policy = PQ_Required
+                 and then not Is_PQ_Signing_Algo (S.HC.Cfg.Local.Sign_Algo))
+        or else (S.HC.Cfg.PQ_Policy = PQ_Pure_Only
+                 and then not Identity_Chain_Is_Pure_PQ (S.HC.Cfg.Local.all))
       then
          Send_Alert_And_Error (S, Handshake_Failure, Result);
          return;
       end if;
 
       declare
-         --  The Ready_Config VIEW, taken AFTER SNI identity selection --
-         --  a view copied any earlier would serve the pre-selection
-         --  identity. The predicate check discharges from the runtime
-         --  guard directly above (the callback result is app-controlled
-         --  input, validated at runtime per project doctrine); the
-         --  identity bounds ride Cfg.Local's own Valid_Identity_Access
-         --  predicate, which is what retired the assert battery that
-         --  used to sit here.
          Cfg     : constant Ready_Config := S.HC.Cfg;
-         Policy  : constant Version_Policy := Cfg.Versions;
+         Policy  : constant Version_Policy :=
+           (if Cfg.PQ_Policy /= PQ_Preferred then TLS_1_3_Only else Cfg.Versions);
          Want_13 : constant Boolean := Candidate_Version = TLS_1_3 and Policy /= TLS_1_2_Only;
          --  RFC 8446 4.2.1: a TLS_1_2_Only server steers a 1.3
          --  offer down to 1.2 only if the client's supported_versions also
@@ -495,6 +509,11 @@ is
            (Candidate_Version = TLS_1_2
             or (Candidate_Version = TLS_1_3 and Policy = TLS_1_2_Only and S.HC.SV_Has_TLS_1_2))
            and Policy /= TLS_1_3_Only;
+         Allow_Classical : constant Boolean := Cfg.PQ_Policy = PQ_Preferred;
+         Allow_Hybrid    : constant Boolean :=
+           Cfg.PQ_Policy /= PQ_Pure_Only and then Cfg.Offer_Post_Quantum;
+         Allow_Pure_PQ   : constant Boolean :=
+           Cfg.PQ_Policy /= PQ_Preferred or else Cfg.Offer_Post_Quantum;
       begin
          if Want_13 then
             if S.Negotiated_Suite
@@ -512,15 +531,22 @@ is
                     | Suite_AES_256_GCM_SHA384
                     | Suite_CHACHA20_POLY1305_SHA256
               or else
-                not ((S.HC.Client_Has_X25519
-                      and then Group_Allowed (S.HC.Cfg.Algorithms, Group_X25519))
-                     or S.HC.Client_Has_P256
-                     or S.HC.Client_Has_P384
-                     or S.HC.Client_Has_X25519MLKEM768
-                     or S.HC.Client_Supports_X25519
-                     or S.HC.Client_Supports_P256
-                     or S.HC.Client_Supports_P384
-                     or S.HC.Client_Supports_X25519MLKEM768)
+                not ((Allow_Classical
+                      and then ((S.HC.Client_Has_X25519
+                                 and then Group_Allowed (S.HC.Cfg.Algorithms, Group_X25519))
+                                or S.HC.Client_Has_P256
+                                or S.HC.Client_Has_P384
+                                or S.HC.Client_Supports_X25519
+                                or S.HC.Client_Supports_P256
+                                or S.HC.Client_Supports_P384))
+                     or (Allow_Hybrid
+                         and then (S.HC.Client_Has_X25519MLKEM768
+                                   or S.HC.Client_Supports_X25519MLKEM768))
+                     or (Allow_Pure_PQ
+                         and then (S.HC.Client_Has_MLKEM768
+                                   or S.HC.Client_Has_MLKEM1024
+                                   or S.HC.Client_Supports_MLKEM768
+                                   or S.HC.Client_Supports_MLKEM1024)))
             then
                if Want_12 and Eff_12 /= Suite_None then
                   S.Version := TLS_1_2;
@@ -919,16 +945,22 @@ is
                                 (TS                          => L,
                                  Cfg                         => S.HC.Cfg,
                                  Peer_SNI                    => S.HC.Peer_SNI,
+                                 Local_PQ_Auth               => S.HC.Local_PQ_Auth,
+                                 Peer_PQ_Auth                => S.HC.Peer_PQ_Auth,
                                  Client_Random               => S.HC.Client_Random,
                                  Server_Random               => S.HC.Server_Random,
                                  Client_Has_X25519           => S.HC.Client_Has_X25519,
                                  Client_Has_X25519MLKEM768   => S.HC.Client_Has_X25519MLKEM768,
+                                 Client_Has_MLKEM768         => S.HC.Client_Has_MLKEM768,
+                                 Client_Has_MLKEM1024        => S.HC.Client_Has_MLKEM1024,
                                  Client_Has_P256             => S.HC.Client_Has_P256,
                                  Client_Has_P384             => S.HC.Client_Has_P384,
                                  Client_Saw_Key_Share        => S.HC.Client_Saw_Key_Share,
                                  Client_Saw_Supported_Groups => S.HC.Client_Saw_Supported_Groups,
                                  Client_Supports_X25519      => S.HC.Client_Supports_X25519,
                                  Client_Supports_X25519MLKEM768 => S.HC.Client_Supports_X25519MLKEM768,
+                                 Client_Supports_MLKEM768    => S.HC.Client_Supports_MLKEM768,
+                                 Client_Supports_MLKEM1024   => S.HC.Client_Supports_MLKEM1024,
                                  Client_Supports_P256        => S.HC.Client_Supports_P256,
                                  Client_Supports_P384        => S.HC.Client_Supports_P384,
                                  Client_Wants_Staple        => S.HC.Client_Wants_Staple,
@@ -1103,16 +1135,22 @@ is
                           (TS                          => L,
                            Cfg                         => S.HC.Cfg,
                            Peer_SNI                    => S.HC.Peer_SNI,
+                           Local_PQ_Auth               => S.HC.Local_PQ_Auth,
+                           Peer_PQ_Auth                => S.HC.Peer_PQ_Auth,
                            Client_Random               => S.HC.Client_Random,
                            Server_Random               => S.HC.Server_Random,
                            Client_Has_X25519           => S.HC.Client_Has_X25519,
                            Client_Has_X25519MLKEM768   => S.HC.Client_Has_X25519MLKEM768,
+                           Client_Has_MLKEM768         => S.HC.Client_Has_MLKEM768,
+                           Client_Has_MLKEM1024        => S.HC.Client_Has_MLKEM1024,
                            Client_Has_P256             => S.HC.Client_Has_P256,
                            Client_Has_P384             => S.HC.Client_Has_P384,
                            Client_Saw_Key_Share        => S.HC.Client_Saw_Key_Share,
                            Client_Saw_Supported_Groups => S.HC.Client_Saw_Supported_Groups,
                            Client_Supports_X25519      => S.HC.Client_Supports_X25519,
                            Client_Supports_X25519MLKEM768 => S.HC.Client_Supports_X25519MLKEM768,
+                           Client_Supports_MLKEM768    => S.HC.Client_Supports_MLKEM768,
+                           Client_Supports_MLKEM1024   => S.HC.Client_Supports_MLKEM1024,
                            Client_Supports_P256        => S.HC.Client_Supports_P256,
                            Client_Supports_P384        => S.HC.Client_Supports_P384,
                            Client_Wants_Staple        => S.HC.Client_Wants_Staple,

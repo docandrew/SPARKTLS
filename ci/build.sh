@@ -16,6 +16,12 @@ echo "== building examples =="
   alr -n --no-tty build
 )
 
+echo "== building cli =="
+(
+  cd cli
+  alr -n --no-tty build
+)
+
 echo "== building unit test binaries =="
 (
   cd tests/unit

@@ -950,7 +950,13 @@ is
          begin
             if Picked_Id = null then
                S.HC.Cfg.Local := No_Identity'Access;
-            elsif Picked_Id.Has_Identity and then Identity_Valid (Picked_Id.all) then
+            elsif Picked_Id.Has_Identity
+              and then Identity_Valid (Picked_Id.all)
+              and then (S.HC.Cfg.PQ_Policy = PQ_Preferred
+                        or else (if S.HC.Cfg.PQ_Policy = PQ_Pure_Only
+                                 then Identity_Chain_Is_Pure_PQ (Picked_Id.all)
+                                 else Is_PQ_Signing_Algo (Picked_Id.Sign_Algo)))
+            then
                S.HC.Cfg.Local := Valid_Identity_Access (Picked_Id);
             else
                Send_HS_Encrypted_Alert (S, D, Internal_Error, Result);
@@ -974,6 +980,28 @@ is
          return;
       end if;
 
+      if Picked /= Scheme_None
+        and then not Sig_Scheme_Allowed_For_PQ (S.HC.Cfg.PQ_Policy, Picked)
+      then
+         Picked := Scheme_None;
+      end if;
+
+      if S.HC.Cfg.Local.Has_Identity and then Picked /= Scheme_None then
+         if Identity_Chain_Is_Pure_PQ (S.HC.Cfg.Local.all)
+           and then Is_PQ_Sig_Scheme (Picked)
+         then
+            S.HC.Local_PQ_Auth := PQ_Auth_Pure;
+         elsif Is_PQ_Signing_Algo (S.HC.Cfg.Local.Sign_Algo)
+           and then Is_PQ_Sig_Scheme (Picked)
+         then
+            S.HC.Local_PQ_Auth := PQ_Auth_Hybrid;
+         else
+            S.HC.Local_PQ_Auth := PQ_Auth_None;
+         end if;
+      else
+         S.HC.Local_PQ_Auth := PQ_Auth_None;
+      end if;
+
       S.HC.Negotiated_Sig_Algo := Picked;
    end Handle_CertReq_13;
 
@@ -982,17 +1010,25 @@ is
    --  code and the error state. Kept out of Handle_Cert_13 so that
    --  handler's frame postcondition stays within budget.
    procedure Check_Revocation_13
-     (S      : in out Session;
-      D      : in SPARKTLS.HS_Pool.HS_Data;
-      Cert_X : in X509.Byte_Seq;
-      Result : out Action)
+     (S       : in out Session;
+      D       : in SPARKTLS.HS_Pool.HS_Data;
+      Cert_X  : in X509.Byte_Seq;
+      Verdict : in Chain_Verdict;
+      Result  : out Action)
    with
      Pre  =>
        Cert_X'First = 0
        and then Cert_X'Last < X509.N32 (Max_Cert_DER)
        and then X509.Spans_Valid (D.Peer_Leaf.Cert, Cert_X'Last)
        and then S.HC.Cfg.Trust /= null
-       and then S.HC.Cfg.Get_Time /= null,
+       and then S.HC.Cfg.Get_Time /= null
+       and then Verdict.Result = Valid
+       and then Verdict.Anchor_Index < S.HC.Cfg.Trust.Root_Count
+       and then S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).Present
+       and then Verdict.Int_Path_Len <= Max_Validated_Chain_Ints
+       and then (for all K in 0 .. Verdict.Int_Path_Len - 1 =>
+                   Verdict.Int_Path (K) < D.Peer_Int_Count
+                   and then D.Peer_Ints (Verdict.Int_Path (K)).Present),
      Post =>
        S.Negotiated_Suite = S.Negotiated_Suite'Old
        and then Result in OK | Error_Alert
@@ -1000,31 +1036,37 @@ is
                  else S.State = Error_State);
 
    procedure Check_Revocation_13
-     (S      : in out Session;
-      D      : in SPARKTLS.HS_Pool.HS_Data;
-      Cert_X : in X509.Byte_Seq;
-      Result : out Action)
+     (S       : in out Session;
+      D       : in SPARKTLS.HS_Pool.HS_Data;
+      Cert_X  : in X509.Byte_Seq;
+      Verdict : in Chain_Verdict;
+      Result  : out Action)
    is
       Rev : SPARKTLS.Revocation.Decision;
    begin
       Result := OK;
       SPARKTLS.Revocation.Evaluate
-        (Policy          => S.HC.Cfg.Revocation,
-         Staple_Asked    => S.HC.Cfg.Request_OCSP_Staple,
-         Allow_SHA1      => S.HC.Cfg.Allow_SHA1_CertID,
-         Skew_Seconds    => S.HC.Cfg.Revocation_Skew_Seconds,
-         CRLs            => S.HC.Cfg.CRLs,
-         Now             => S.HC.Cfg.Get_Time.all,
-         Leaf_DER        => Cert_X,
-         Leaf            => D.Peer_Leaf.Cert,
-         Ints            => D.Peer_Ints,
-         Int_Count       => D.Peer_Int_Count,
-         Roots           => S.HC.Cfg.Trust.Roots,
-         Root_Count      => S.HC.Cfg.Trust.Root_Count,
-         Stapled         => D.Stapled_OCSP,
-         Stapled_Len     => D.Stapled_OCSP_Len,
-         Stapled_Too_Big => D.Stapled_Too_Big,
-         Verdict         => Rev);
+        (Policy              => S.HC.Cfg.Revocation,
+         Staple_Asked        => S.HC.Cfg.Request_OCSP_Staple,
+         Allow_SHA1          => S.HC.Cfg.Allow_SHA1_CertID,
+         Skew_Seconds        => S.HC.Cfg.Revocation_Skew_Seconds,
+         CRLs                => S.HC.Cfg.CRLs,
+         Now                 => S.HC.Cfg.Get_Time.all,
+         Leaf_DER            => Cert_X,
+         Leaf                => D.Peer_Leaf.Cert,
+         Ints                => D.Peer_Ints,
+         Int_Count           => D.Peer_Int_Count,
+         Roots               => S.HC.Cfg.Trust.Roots,
+         Root_Count          => S.HC.Cfg.Trust.Root_Count,
+         Stapled             => D.Stapled_OCSP,
+         Stapled_Len         => D.Stapled_OCSP_Len,
+         Stapled_Too_Big     => D.Stapled_Too_Big,
+         PQ_Policy           => S.HC.Cfg.PQ_Policy,
+         Use_Validated_Chain => True,
+         Validated_Anchor    => Verdict.Anchor_Index,
+         Validated_Ints      => Verdict.Int_Path,
+         Validated_Int_Len   => Verdict.Int_Path_Len,
+         Verdict             => Rev);
       case Rev is
          when SPARKTLS.Revocation.Proceed =>
             null;
@@ -1174,6 +1216,32 @@ is
          end;
       end if;
 
+      --  Under PQ_Required / PQ_Pure_Only, even with Skip_Verify enabled,
+      --  the peer leaf certificate MUST carry an ML-DSA public key (and
+      --  under PQ_Pure_Only, an ML-DSA issuer signature as well).
+      if S.HC.Cfg.PQ_Policy /= PQ_Preferred and then D.Peer_Leaf.Present then
+         if not X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (D.Peer_Leaf.Cert))
+           or else (S.HC.Cfg.PQ_Policy = PQ_Pure_Only
+                    and then not X509.Is_Post_Quantum_Algorithm
+                                   (X509.Sig_Algorithm (D.Peer_Leaf.Cert)))
+         then
+            Send_HS_Encrypted_Alert (S, D, Bad_Certificate, Result);
+            return;
+         end if;
+      end if;
+
+      if D.Peer_Leaf.Present
+        and then X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (D.Peer_Leaf.Cert))
+      then
+         if X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (D.Peer_Leaf.Cert)) then
+            S.HC.Peer_PQ_Auth := PQ_Auth_Pure;
+         else
+            S.HC.Peer_PQ_Auth := PQ_Auth_Hybrid;
+         end if;
+      else
+         S.HC.Peer_PQ_Auth := PQ_Auth_None;
+      end if;
+
       if not S.HC.Cfg.Skip_Verify and then D.Peer_Leaf.Present then
          if S.HC.Cfg.Trust = null or else S.HC.Cfg.Get_Time = null then
             Send_HS_Encrypted_Alert (S, D, Bad_Certificate, Result);
@@ -1191,46 +1259,85 @@ is
             end loop;
             Verdict :=
               Validate_Chain_Anchored
-                (Leaf_DER   => Cert_X,
-                 Leaf       => D.Peer_Leaf.Cert,
-                 Ints       => D.Peer_Ints,
-                 Int_Count  => D.Peer_Int_Count,
-                 Roots      => S.HC.Cfg.Trust.Roots,
-                 Root_Count => S.HC.Cfg.Trust.Root_Count,
-                 Now        => S.HC.Cfg.Get_Time.all,
-                 Hostname   => S.HC.Cfg.Server_Name.Data (1 .. S.HC.Cfg.Server_Name.Len),
-                 Purpose    => S.HC.Cfg.Verify_Purpose,
-                 Mode       => S.HC.Cfg.Verify_Mode,
-                 Min_RSA_Bits => S.HC.Cfg.Min_RSA_Bits);
+                (Leaf_DER     => Cert_X,
+                 Leaf         => D.Peer_Leaf.Cert,
+                 Ints         => D.Peer_Ints,
+                 Int_Count    => D.Peer_Int_Count,
+                 Roots        => S.HC.Cfg.Trust.Roots,
+                 Root_Count   => S.HC.Cfg.Trust.Root_Count,
+                 Now          => S.HC.Cfg.Get_Time.all,
+                 Hostname     => S.HC.Cfg.Server_Name.Data (1 .. S.HC.Cfg.Server_Name.Len),
+                 Purpose      => S.HC.Cfg.Verify_Purpose,
+                 Mode         => S.HC.Cfg.Verify_Mode,
+                 Min_RSA_Bits => S.HC.Cfg.Min_RSA_Bits,
+                 PQ_Policy    => S.HC.Cfg.PQ_Policy);
             --  Application veto (Config.Verify_Peer): consulted only after
             --  the core accepted the chain, never when Skip_Verify is set.
             if Verdict.Result /= Valid then
                Send_HS_Encrypted_Alert (S, D, Bad_Certificate, Result);
                return;
             end if;
-            if (S.HC.Cfg.Verify_Peer /= null
-              and then not S.HC.Cfg.Verify_Peer
-                             (Cert_X,
-                              D.Peer_Leaf.Cert,
-                              D.Peer_Ints,
-                              D.Peer_Int_Count,
-                              S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).DER (0 .. S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).DER_Len - 1),
-                              S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).Cert,
-                              S.HC.Cfg.Server_Name.Data (1 .. S.HC.Cfg.Server_Name.Len),
-                              S.HC.Cfg.Verify_Purpose))
-            then
-               Send_HS_Encrypted_Alert (S, D, Certificate_Unknown, Result);
-               return;
+            if S.HC.Cfg.Verify_Peer /= null then
+               declare
+                  Anchor_Len : constant X509.N32 :=
+                    S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).DER_Len;
+               begin
+                  if Anchor_Len = 0
+                    or else Anchor_Len > X509.N32 (Max_Cert_DER)
+                    or else not S.HC.Cfg.Verify_Peer
+                                  (Cert_X,
+                                   D.Peer_Leaf.Cert,
+                                   D.Peer_Ints,
+                                   D.Peer_Int_Count,
+                                   S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).DER
+                                     (0 .. Anchor_Len - 1),
+                                   S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).Cert,
+                                   S.HC.Cfg.Server_Name.Data (1 .. S.HC.Cfg.Server_Name.Len),
+                                   S.HC.Cfg.Verify_Purpose)
+                  then
+                     Send_HS_Encrypted_Alert (S, D, Certificate_Unknown, Result);
+                     return;
+                  end if;
+               end;
             end if;
 
             --  Revocation (stapled OCSP, then configured CRLs), after the
             --  core and the application hook accepted the chain.
-            Check_Revocation_13 (S, D, Cert_X, Result);
+            Check_Revocation_13 (S, D, Cert_X, Verdict, Result);
             if Result /= OK then
                --  Check_Revocation_13 only records the verdict; put the
                --  alert on the wire (RFC 8446 6.2) under the handshake key.
                Send_HS_Encrypted_Alert (S, D, S.Last_Error, Result);
                return;
+            end if;
+
+            --  Record exact chain PQ provenance for PSK resumption tickets.
+            if X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (D.Peer_Leaf.Cert)) then
+               declare
+                  Chain_Pure : Boolean :=
+                    X509.Is_Post_Quantum_Algorithm (X509.Sig_Algorithm (D.Peer_Leaf.Cert))
+                    and then X509.Is_Post_Quantum_Algorithm
+                               (X509.PK_Algorithm (S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).Cert))
+                    and then X509.Is_Post_Quantum_Algorithm
+                               (X509.Sig_Algorithm (S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).Cert));
+               begin
+                  for K in 0 .. Verdict.Int_Path_Len - 1 loop
+                     declare
+                        Idx : constant Natural := Verdict.Int_Path (K);
+                     begin
+                        if not X509.Is_Post_Quantum_Algorithm
+                                 (X509.PK_Algorithm (D.Peer_Ints (Idx).Cert))
+                          or else not X509.Is_Post_Quantum_Algorithm
+                                        (X509.Sig_Algorithm (D.Peer_Ints (Idx).Cert))
+                        then
+                           Chain_Pure := False;
+                        end if;
+                     end;
+                  end loop;
+                  S.HC.Peer_PQ_Auth := (if Chain_Pure then PQ_Auth_Pure else PQ_Auth_Hybrid);
+               end;
+            else
+               S.HC.Peer_PQ_Auth := PQ_Auth_None;
             end if;
          end;
       end if;
@@ -1358,6 +1465,11 @@ is
                      return;
                   end if;
 
+                  if not Sig_Scheme_Allowed_For_PQ (S.HC.Cfg.PQ_Policy, Sig_Scheme) then
+                     Send_HS_Encrypted_Alert (S, D, Illegal_Parameter, Result);
+                     return;
+                  end if;
+
                   if S.HC.Cfg.Verify_Sig_Algo_Count > 0
                     and then not Sig_Scheme_In_List
                                    (Sig_Scheme,
@@ -1382,6 +1494,10 @@ is
                         then
                            Send_HS_Encrypted_Alert (S, D, Certificate_Verify_Failed, Result);
                            return;
+                        end if;
+                        S.Negotiated_Sig_Scheme := Sig_Scheme;
+                        if not Is_PQ_Sig_Scheme (Sig_Scheme) then
+                           S.HC.Peer_PQ_Auth := PQ_Auth_None;
                         end if;
                      end;
                   else
@@ -1673,41 +1789,44 @@ is
             Arena_Storage => D.Arena_Storage,
             Result        => Cert_Buf,
             Len           => Cert_Len);
-         if Cert_Len = 0 or else Cert_Len >= Transcript_Capacity or else Cert_Len > Max_Fragment
-         then
+         if Cert_Len = 0 or else Cert_Len >= Transcript_Capacity then
             Enter_Error_State (S, Internal_Error);
             Result := Error_Alert;
             return;
          end if;
 
          pragma Assert (Cert_Len < Transcript_Capacity);
-         pragma Assert (Cert_Len <= Max_Fragment);
-         if Cert_Len > 0 then
-            SPARKTLS_Transcript.Append (S.HC.TS, Cert_Buf (0 .. Cert_Len - 1));
-            Records.Build_Encrypted_Record
-              (Plaintext  => Cert_Buf (0 .. Cert_Len - 1),
-               Inner_Type => 16#16#,
-               Keys       => S.HC.Client_HS,
-               Output     => S.Output,
-               Bytes_Out  => Enc_Out);
-            if Enc_Out = 0 then
-               Result := Error_Alert;
-               return;
-            end if;
-         end if;
+         SPARKTLS_Transcript.Append (S.HC.TS, Cert_Buf (0 .. Cert_Len - 1));
+         --  Fragment across <= Max_Fragment (16 KB) encrypted records so
+         --  multi-cert post-quantum ML-DSA client chains work in mTLS.
+         declare
+            Pos   : N32 := 0;
+            Chunk : N32;
+         begin
+            while Pos < Cert_Len loop
+               pragma Loop_Invariant (Pos in 0 .. Cert_Len);
+               pragma Loop_Variant (Increases => Pos);
+               Chunk := N32'Min (N32 (Max_Fragment), Cert_Len - Pos);
+               Records.Build_Encrypted_Record
+                 (Plaintext  => Cert_Buf (Pos .. Pos + Chunk - 1),
+                  Inner_Type => 16#16#,
+                  Keys       => S.HC.Client_HS,
+                  Output     => S.Output,
+                  Bytes_Out  => Enc_Out);
+               if Enc_Out = 0 then
+                  Enter_Error_State (S, Insufficient_Buffer);
+                  Result := Error_Alert;
+                  return;
+               end if;
+               Pos := Pos + Chunk;
+            end loop;
+         end;
       end;
 
-      --  Send CertificateVerify (RFC 8446 4.4.3). Required after
-      --  any non-empty client Certificate to prove possession of
-      --  the private key. Was Ed25519-only  RSA-PSS / ECDSA certs
-      --  skipped the CV entirely, so the runner saw [Cert, Finished]
-      --  and rejected with "unexpected handshake message of type
-      --  finishedMsg when waiting for certificateVerifyMsg".
-      --  Sign only with a scheme the identity can produce: the executable
-      --  form of the compatibility fact that used to be threaded through
-      --  fourteen preconditions (RSA schemes need the RSA identity's modulus
-      --  bound, which the identity predicate then supplies).
-      if S.HC.Cfg.Local.Sign_Algo in Sign_Ed25519 | Sign_RSA_PSS | Sign_ECDSA_P256 | Sign_ECDSA_P384
+      --  Send CertificateVerify (RFC 8446 4.4.3).
+      if S.HC.Cfg.Local.Sign_Algo in
+           Sign_Ed25519 | Sign_RSA_PSS | Sign_ECDSA_P256 | Sign_ECDSA_P384
+           | Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87
         and then Handshake.Sig_Algo_Compatible_With_Cert (S.HC.Negotiated_Sig_Algo, S.HC.Cfg.Local.Sign_Algo)
       then
          declare
@@ -1726,7 +1845,7 @@ is
             end if;
 
             declare
-               CV_Buf : Byte_Seq (0 .. 523);
+               CV_Buf : Byte_Seq (0 .. Max_CV_Msg_Len - 1);
                CV_Len : N32;
             begin
                Handshake.TLS13.Build_Certificate_Verify
@@ -2380,6 +2499,12 @@ is
                                                  Sig_RSA_PSS_SHA256
                                                  | Sig_RSA_PSS_SHA384
                                                  | Sig_RSA_PSS_SHA512,
+                                             when Sign_MLDSA_44 =>
+                                               S.HC.Negotiated_Sig_Algo = Sig_MLDSA_44,
+                                             when Sign_MLDSA_65 =>
+                                               S.HC.Negotiated_Sig_Algo = Sig_MLDSA_65,
+                                             when Sign_MLDSA_87 =>
+                                               S.HC.Negotiated_Sig_Algo = Sig_MLDSA_87,
                                              when Sign_None => False))
                      or else (S.HC.Cfg.Local.Sign_Algo = Sign_RSA_PSS
                               and then S.HC.Cfg.Local.RSA_Mod_Len not in 64 .. 512)
@@ -2806,6 +2931,9 @@ is
             S.Ticket.Suite := Wire_Of (S.Negotiated_Suite);
             S.Ticket.Server_Name := S.Server_Name;
             S.Ticket.Resumption_Across_Names := False;
+            S.Ticket.Peer_Sig_Scheme := S.Negotiated_Sig_Scheme;
+            S.Ticket.PQ_Auth := S.Peer_PQ_Auth;
+            S.Ticket.Client_PQ_Auth := S.Local_PQ_Auth;
 
             case S.Negotiated_Suite is
                when Suite_AES_256_GCM_SHA384 =>

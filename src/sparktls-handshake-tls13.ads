@@ -12,7 +12,7 @@ package SPARKTLS.Handshake.TLS13
 is
    pragma Unevaluated_Use_Of_Old (Allow);
 
-   Max_Server_Hello : constant := 1536;   --  X25519MLKEM768 share: body up to 1212
+   Max_Server_Hello : constant := 2048;   --  MLKEM1024 share: body up to ~1660
 
    --  RFC 8446 4.1.3: SHA-256 ("HelloRetryRequest"), the Random value that
    --  marks a HelloRetryRequest. One definition for the server (the HRR
@@ -59,7 +59,7 @@ is
    with
      Pre =>
        Result'First = 0
-       and then Result'Last in 523 .. Max_Cert_Msg - 1
+       and then Result'Last in Max_CV_Msg_Len - 1 .. Max_Cert_Msg - 1
        and then Transcript_Hash'First = 0
        and then Transcript_Hash'Last in 31 | 47
        and then (if Sig_Algo_Wire in
@@ -187,11 +187,18 @@ is
      Post => Len in 6 .. N32 (Result'Length);
 
    --  RFC 8446 Section 4.3.2: CertificateRequest with an empty context
-   --  and the supported TLS 1.3 signature schemes.
+   --  and the supported TLS 1.3 signature schemes (honoring Verify_Sig_Algos
+   --  when configured, and filtering by PQ_Policy).
    procedure Build_Certificate_Request
-     (Arena_Storage : in out Arena_Bytes; Result : out Byte_Seq; Len : out N32)
+     (Arena_Storage         : in out Arena_Bytes;
+      Result                : out Byte_Seq;
+      Len                   : out N32;
+      PQ_Policy             : in Post_Quantum_Policy := PQ_Preferred;
+      Verify_Sig_Algos      : in Sig_Algo_List := (others => Scheme_None);
+      Verify_Sig_Algo_Count : in Natural := 0)
    with
-     Pre => Result'First = 0 and Result'Last in 31 .. 16#FFFF#,
+     Pre => Result'First = 0 and Result'Last in 47 .. 16#FFFF#
+            and Verify_Sig_Algo_Count <= Max_Sig_Algos,
      Post => Len <= N32 (Result'Length);
 
    --  RFC 8446 Section 4.4.4: Finished contains 32 bytes of

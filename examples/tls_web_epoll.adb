@@ -420,7 +420,7 @@ procedure TLS_Web_Epoll is
               and then Now - Conns (I).Opened_At > Handshake_Timeout
             then
                Close_Conn (I, "handshake timeout");
-            elsif Conns (I).State in Ready | Closing
+            elsif Conns (I).State in Ready | Sending | Closing
               and then Now - Conns (I).Last_Activity > Idle_Timeout
             then
                Close_Conn (I, "idle timeout");

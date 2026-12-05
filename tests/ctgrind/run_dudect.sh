@@ -23,7 +23,7 @@ echo "Rebuilding library + harnesses in optimize mode..."
 #  Capture rather than discard: a silent "Rebuild failed" is
 #  undiagnosable in CI, where the tree differs from a dev box.
 build_log="$(mktemp)"
-( cd "$DIR" && SPARKTLSCRYPTO_BUILD_MODE=optimize alr -n --no-tty build ) >"$build_log" 2>&1
+( cd "$DIR" && SPARKTLSCRYPTO_BUILD_MODE=optimize SPARKMLDSA_BUILD_MODE=optimize alr -n --no-tty build ) >"$build_log" 2>&1
 build_status=$?
 if [ "$build_status" -ne 0 ]; then
   echo "Rebuild failed; aborting. Build output:"
@@ -107,6 +107,7 @@ run_one dudect_p256_ecdsa  || fail=1
 run_one dudect_p384_ecdsa  || fail=1
 run_one dudect_aead        || fail=1
 run_one dudect_rsa_sign    || fail=1
+run_one dudect_mldsa       || fail=1
 
 if [ "$fail" -eq 0 ]; then
   echo "=== ALL dudect checks pass ==="

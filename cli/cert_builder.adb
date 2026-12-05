@@ -8,6 +8,10 @@ with SPARKNaCl.Hashing.SHA384;
 with SPARKTLSCrypto.P256.ECDSA;
 with SPARKTLSCrypto.P384.ECDSA;
 with SPARKTLSCrypto.RFC6979;
+with MLDSA;
+with MLDSA.ML_DSA_44;
+with MLDSA.ML_DSA_65;
+with MLDSA.ML_DSA_87;
 with CLI_Random;
 
 package body Cert_Builder is
@@ -135,6 +139,12 @@ package body Cert_Builder is
             Put_OID (Buf, Pos, X509.Byte_Seq (OID_SHA256_With_ECDSA));
          when Key_Util.Algo_P384 =>
             Put_OID (Buf, Pos, X509.Byte_Seq (OID_SHA384_With_ECDSA));
+         when Key_Util.Algo_MLDSA44 =>
+            Put_OID (Buf, Pos, X509.Byte_Seq (OID_ML_DSA_44));
+         when Key_Util.Algo_MLDSA65 =>
+            Put_OID (Buf, Pos, X509.Byte_Seq (OID_ML_DSA_65));
+         when Key_Util.Algo_MLDSA87 =>
+            Put_OID (Buf, Pos, X509.Byte_Seq (OID_ML_DSA_87));
       end case;
       End_Sequence (Buf, Pos, Seq);
    end Put_Sig_Algorithm;
@@ -592,7 +602,7 @@ package body Cert_Builder is
       --  ====== Sign the TBS ======
       declare
          TBS : constant X509.Byte_Seq := X509.Byte_Seq (TBS_Buf (0 .. TBS_Pos - 1));
-         Sig_DER : X509.Byte_Seq (0 .. 255) := (others => 0);
+         Sig_DER : X509.Byte_Seq (0 .. 4626) := (others => 0);
          Sig_Len : X509.N32 := 0;
          Outer   : X509.N32;
       begin
@@ -607,7 +617,7 @@ package body Cert_Builder is
                   for I in TBS'Range loop
                      TBS_N (N32 (I)) := Byte (TBS (I));
                   end loop;
-                  SPARKNaCl.Sign.Utils.Construct (Bytes_64 (Params.Key.Raw), SK);
+                  SPARKNaCl.Sign.Utils.Construct (Bytes_64 (Params.Key.Raw (0 .. 63)), SK);
                   SPARKNaCl.Sign.Sign (SM, TBS_N, SK);
                   Sig_Len := 64;
                   for I in X509.N32 range 0 .. 63 loop
@@ -692,6 +702,102 @@ package body Cert_Builder is
                   if not Sig_OK then return; end if;
 
                   ECDSA_To_DER (R_Out, S_Out, 48, Sig_DER, Sig_Len);
+               end;
+
+            when Key_Util.Algo_MLDSA44 =>
+               declare
+                  Msg_M  : MLDSA.Byte_Seq (0 .. MLDSA.I32 (TBS'Length) - 1);
+                  SK_M   : MLDSA.ML_DSA_44.Secret_Key;
+                  Rnd_X  : X509.Byte_Seq (0 .. 31);
+                  Rnd_M  : MLDSA.Bytes_32;
+                  Sig_M  : MLDSA.ML_DSA_44.Signature;
+                  R_OK, S_OK : Boolean;
+               begin
+                  Get_Random (Rnd_X, R_OK);
+                  if not R_OK then return; end if;
+                  for I in TBS'Range loop
+                     Msg_M (MLDSA.I32 (I - TBS'First)) := MLDSA.Byte (TBS (I));
+                  end loop;
+                  for I in SK_M'Range loop
+                     SK_M (I) := MLDSA.Byte (Params.Key.Raw (N32 (I)));
+                  end loop;
+                  for I in 0 .. 31 loop
+                     Rnd_M (MLDSA.I32 (I)) := MLDSA.Byte (Rnd_X (X509.N32 (I)));
+                  end loop;
+                  MLDSA.ML_DSA_44.Sign
+                    (SK_M, Msg_M, MLDSA.ML_DSA_44.Empty_Context, Rnd_M, Sig_M, S_OK);
+                  MLDSA.Sanitize (SK_M);
+                  MLDSA.Sanitize (Rnd_M);
+                  Key_Util.Sanitize_Bytes (Rnd_X);
+                  if not S_OK then return; end if;
+                  Sig_Len := X509.N32 (MLDSA.ML_DSA_44.Signature_Bytes);
+                  for I in Sig_M'Range loop
+                     Sig_DER (X509.N32 (I)) := X509.Byte (Sig_M (I));
+                  end loop;
+               end;
+
+            when Key_Util.Algo_MLDSA65 =>
+               declare
+                  Msg_M  : MLDSA.Byte_Seq (0 .. MLDSA.I32 (TBS'Length) - 1);
+                  SK_M   : MLDSA.ML_DSA_65.Secret_Key;
+                  Rnd_X  : X509.Byte_Seq (0 .. 31);
+                  Rnd_M  : MLDSA.Bytes_32;
+                  Sig_M  : MLDSA.ML_DSA_65.Signature;
+                  R_OK, S_OK : Boolean;
+               begin
+                  Get_Random (Rnd_X, R_OK);
+                  if not R_OK then return; end if;
+                  for I in TBS'Range loop
+                     Msg_M (MLDSA.I32 (I - TBS'First)) := MLDSA.Byte (TBS (I));
+                  end loop;
+                  for I in SK_M'Range loop
+                     SK_M (I) := MLDSA.Byte (Params.Key.Raw (N32 (I)));
+                  end loop;
+                  for I in 0 .. 31 loop
+                     Rnd_M (MLDSA.I32 (I)) := MLDSA.Byte (Rnd_X (X509.N32 (I)));
+                  end loop;
+                  MLDSA.ML_DSA_65.Sign
+                    (SK_M, Msg_M, MLDSA.ML_DSA_65.Empty_Context, Rnd_M, Sig_M, S_OK);
+                  MLDSA.Sanitize (SK_M);
+                  MLDSA.Sanitize (Rnd_M);
+                  Key_Util.Sanitize_Bytes (Rnd_X);
+                  if not S_OK then return; end if;
+                  Sig_Len := X509.N32 (MLDSA.ML_DSA_65.Signature_Bytes);
+                  for I in Sig_M'Range loop
+                     Sig_DER (X509.N32 (I)) := X509.Byte (Sig_M (I));
+                  end loop;
+               end;
+
+            when Key_Util.Algo_MLDSA87 =>
+               declare
+                  Msg_M  : MLDSA.Byte_Seq (0 .. MLDSA.I32 (TBS'Length) - 1);
+                  SK_M   : MLDSA.ML_DSA_87.Secret_Key;
+                  Rnd_X  : X509.Byte_Seq (0 .. 31);
+                  Rnd_M  : MLDSA.Bytes_32;
+                  Sig_M  : MLDSA.ML_DSA_87.Signature;
+                  R_OK, S_OK : Boolean;
+               begin
+                  Get_Random (Rnd_X, R_OK);
+                  if not R_OK then return; end if;
+                  for I in TBS'Range loop
+                     Msg_M (MLDSA.I32 (I - TBS'First)) := MLDSA.Byte (TBS (I));
+                  end loop;
+                  for I in SK_M'Range loop
+                     SK_M (I) := MLDSA.Byte (Params.Key.Raw (N32 (I)));
+                  end loop;
+                  for I in 0 .. 31 loop
+                     Rnd_M (MLDSA.I32 (I)) := MLDSA.Byte (Rnd_X (X509.N32 (I)));
+                  end loop;
+                  MLDSA.ML_DSA_87.Sign
+                    (SK_M, Msg_M, MLDSA.ML_DSA_87.Empty_Context, Rnd_M, Sig_M, S_OK);
+                  MLDSA.Sanitize (SK_M);
+                  MLDSA.Sanitize (Rnd_M);
+                  Key_Util.Sanitize_Bytes (Rnd_X);
+                  if not S_OK then return; end if;
+                  Sig_Len := X509.N32 (MLDSA.ML_DSA_87.Signature_Bytes);
+                  for I in Sig_M'Range loop
+                     Sig_DER (X509.N32 (I)) := X509.Byte (Sig_M (I));
+                  end loop;
                end;
          end case;
 

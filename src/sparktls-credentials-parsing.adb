@@ -1,4 +1,8 @@
 with SPARKTLSCrypto.Ed25519;
+with MLDSA;
+with MLDSA.ML_DSA_44;
+with MLDSA.ML_DSA_65;
+with MLDSA.ML_DSA_87;
 use SPARKTLSCrypto;
 with SPARKTLS.PEM; use SPARKTLS.PEM;
 with SPARKTLS.Cert_Verify;
@@ -33,6 +37,10 @@ is
             return;
          end if;
          Len := X509.N32 (Buf (Pos + 1));
+         if Len < 128 then
+            Len := 0;
+            return;
+         end if;
          Pos := Pos + 2;
          P_OK := True;
       elsif Buf (Pos) = 16#82# then
@@ -40,6 +48,10 @@ is
             return;
          end if;
          Len := X509.N32 (Buf (Pos + 1)) * 256 + X509.N32 (Buf (Pos + 2));
+         if Len < 256 then
+            Len := 0;
+            return;
+         end if;
          Pos := Pos + 3;
          P_OK := True;
       end if;
@@ -84,8 +96,14 @@ is
       pragma Assert (Pos + Raw_Len <= Buf'Last + 1);
       Val_Pos := Pos;
       Val_Len := Raw_Len;
-      --  Strip leading zero (sign padding)
+      --  Strip leading zero (sign padding); reject non-canonical leading 0x00
       if Raw_Len > 1 and then Buf (Pos) = 0 then
+         if Buf (Pos + 1) < 16#80# then
+            P_OK := False;
+            Val_Pos := 0;
+            Val_Len := 0;
+            return;
+         end if;
          Val_Pos := Pos + 1;
          Val_Len := Raw_Len - 1;
       end if;
@@ -279,6 +297,396 @@ is
       end;
    end Extract_RSA_Key;
 
+   --  RFC 9881 Section 6 ML-DSA PKCS#8 OneAsymmetricKey parser.
+   --  Supports all three ASN.1 CHOICE forms inside privateKey OCTET STRING:
+   --    1. [0] IMPLICIT OCTET STRING (32-byte seed) -> KeyGen_Internal -> SK
+   --    2. OCTET STRING (2560/4032/4896-byte expandedKey) -> SK_Valid -> SK
+   --    3. SEQUENCE { seed OCTET STRING (32), expandedKey OCTET STRING }
+   --       -> expand seed and verify equality with expandedKey -> SK
+   --  Strictly requires absent AlgorithmIdentifier.parameters.
+   procedure Extract_MLDSA_Key
+     (DER     : X509.Byte_Seq;
+      DER_Len : X509.N32;
+      Variant : Natural;   --  44, 65, or 87
+      Key_Out : out Byte_Seq;
+      Key_Len : out N32;
+      OK      : out Boolean)
+   with
+     Pre  =>
+       DER'First = 0
+       and then DER'Last < X509.N32'Last
+       and then DER_Len <= DER'Last + 1
+       and then Key_Out'First = 0
+       and then Key_Out'Last < N32'Last
+       and then Variant in 44 | 65 | 87,
+     Post =>
+       (if OK then Key_Len in 1 .. Key_Out'Last + 1)
+   is
+      SK_Len : constant X509.N32 :=
+        (case Variant is
+           when 44     => 2560,
+           when 65     => 4032,
+           when others => 4896);
+      Pos       : X509.N32 := 0;
+      Outer_Len : X509.N32;
+      Outer_End : X509.N32;
+      Ver_Pos   : X509.N32;
+      Ver_Len   : X509.N32;
+      Ver_Val   : X509.Byte;
+      Alg_Len   : X509.N32;
+      PK_Len    : X509.N32;
+      PK_End    : X509.N32;
+      P_OK      : Boolean;
+      PK_Bytes  : constant X509.N32 :=
+        (case Variant is
+           when 44     => 1312,
+           when 65     => 1952,
+           when others => 2592);
+      Last_Byte : constant X509.Byte :=
+        (case Variant is
+           when 44     => 16#11#,
+           when 65     => 16#12#,
+           when others => 16#13#);
+      Expected_OID : constant X509.Byte_Seq (0 .. 10) :=
+        (16#06#, 16#09#, 16#60#, 16#86#, 16#48#, 16#01#, 16#65#, 16#03#, 16#04#, 16#03#,
+         Last_Byte);
+
+      procedure Expand_And_Store
+        (Seed_Start : X509.N32;
+         Has_Exp    : Boolean;
+         Exp_Start  : X509.N32;
+         Exp_OK     : out Boolean)
+      with
+        Pre  =>
+          DER'First = 0
+          and then DER'Last < X509.N32'Last
+          and then Key_Out'First = 0
+          and then Key_Out'Last < N32'Last
+          and then Variant in 44 | 65 | 87
+          and then Seed_Start <= DER'Last
+          and then DER'Last - Seed_Start >= 31
+          and then (not Has_Exp or else (Exp_Start <= DER'Last
+                                         and then DER'Last - Exp_Start >= SK_Len - 1))
+          and then Key_Out'Last >= N32 (SK_Len) - 1,
+        Post =>
+          (if Exp_OK then Key_Len = N32 (SK_Len))
+      is
+         Seed : MLDSA.Bytes_32 := (others => 0);
+      function CT_Equal (A, B : MLDSA.Byte_Seq) return Boolean
+      with Pre => A'First = B'First and then A'Last = B'Last
+      is
+         Diff : Unsigned_8 := 0;
+      begin
+         for I in A'Range loop
+            Diff := Diff or (Unsigned_8 (A (I)) xor Unsigned_8 (B (I)));
+         end loop;
+         return Diff = 0;
+      end CT_Equal;
+
+      begin
+         Exp_OK := False;
+         for I in Seed'Range loop
+            Seed (I) := MLDSA.Byte (DER (Seed_Start + X509.N32 (I)));
+         end loop;
+         case Variant is
+            when 44 =>
+               declare
+                  PK_M  : MLDSA.ML_DSA_44.Public_Key;
+                  SK_M  : MLDSA.ML_DSA_44.Secret_Key;
+                  Ref_M : MLDSA.ML_DSA_44.Secret_Key := (others => 0);
+               begin
+                  MLDSA.ML_DSA_44.KeyGen_Internal (Seed, PK_M, SK_M);
+                  if Has_Exp then
+                     for I in Ref_M'Range loop
+                        Ref_M (I) := MLDSA.Byte (DER (Exp_Start + X509.N32 (I)));
+                     end loop;
+                     if not CT_Equal (SK_M, Ref_M) then
+                        MLDSA.Sanitize (SK_M);
+                        MLDSA.Sanitize (Ref_M);
+                        MLDSA.Sanitize (Seed);
+                        return;
+                     end if;
+                     MLDSA.Sanitize (Ref_M);
+                  end if;
+                  for I in SK_M'Range loop
+                     Key_Out (N32 (I)) := Byte (SK_M (I));
+                  end loop;
+                  MLDSA.Sanitize (SK_M);
+                  Key_Len := 2560;
+                  Exp_OK := True;
+               end;
+            when 65 =>
+               declare
+                  PK_M  : MLDSA.ML_DSA_65.Public_Key;
+                  SK_M  : MLDSA.ML_DSA_65.Secret_Key;
+                  Ref_M : MLDSA.ML_DSA_65.Secret_Key := (others => 0);
+               begin
+                  MLDSA.ML_DSA_65.KeyGen_Internal (Seed, PK_M, SK_M);
+                  if Has_Exp then
+                     for I in Ref_M'Range loop
+                        Ref_M (I) := MLDSA.Byte (DER (Exp_Start + X509.N32 (I)));
+                     end loop;
+                     if not CT_Equal (SK_M, Ref_M) then
+                        MLDSA.Sanitize (SK_M);
+                        MLDSA.Sanitize (Ref_M);
+                        MLDSA.Sanitize (Seed);
+                        return;
+                     end if;
+                     MLDSA.Sanitize (Ref_M);
+                  end if;
+                  for I in SK_M'Range loop
+                     Key_Out (N32 (I)) := Byte (SK_M (I));
+                  end loop;
+                  MLDSA.Sanitize (SK_M);
+                  Key_Len := 4032;
+                  Exp_OK := True;
+               end;
+            when others =>
+               declare
+                  PK_M  : MLDSA.ML_DSA_87.Public_Key;
+                  SK_M  : MLDSA.ML_DSA_87.Secret_Key;
+                  Ref_M : MLDSA.ML_DSA_87.Secret_Key := (others => 0);
+               begin
+                  MLDSA.ML_DSA_87.KeyGen_Internal (Seed, PK_M, SK_M);
+                  if Has_Exp then
+                     for I in Ref_M'Range loop
+                        Ref_M (I) := MLDSA.Byte (DER (Exp_Start + X509.N32 (I)));
+                     end loop;
+                     if not CT_Equal (SK_M, Ref_M) then
+                        MLDSA.Sanitize (SK_M);
+                        MLDSA.Sanitize (Ref_M);
+                        MLDSA.Sanitize (Seed);
+                        return;
+                     end if;
+                     MLDSA.Sanitize (Ref_M);
+                  end if;
+                  for I in SK_M'Range loop
+                     Key_Out (N32 (I)) := Byte (SK_M (I));
+                  end loop;
+                  MLDSA.Sanitize (SK_M);
+                  Key_Len := 4896;
+                  Exp_OK := True;
+               end;
+         end case;
+         MLDSA.Sanitize (Seed);
+      end Expand_And_Store;
+   begin
+      Key_Out := (others => 0);
+      Key_Len := 0;
+      OK := False;
+
+      if Key_Out'Last < N32 (SK_Len) - 1 or else DER_Len < 24 then
+         return;
+      end if;
+
+      --  Outer OneAsymmetricKey SEQUENCE
+      if DER (0) /= 16#30# then
+         return;
+      end if;
+      Pos := 1;
+      Parse_ASN1_Length (DER, Pos, Outer_Len, P_OK);
+      if not P_OK or else Outer_Len > DER_Len or else Pos > DER_Len - Outer_Len
+        or else Pos + Outer_Len /= DER_Len
+      then
+         return;
+      end if;
+      Outer_End := Pos + Outer_Len;
+
+      --  Version INTEGER (0 = v1 or 1 = v2)
+      Parse_ASN1_Integer (DER, Pos, Ver_Pos, Ver_Len, P_OK);
+      if not P_OK or else Ver_Len /= 1 or else DER (Ver_Pos) > 1 or else Pos > Outer_End then
+         return;
+      end if;
+      Ver_Val := DER (Ver_Pos);
+
+      --  AlgorithmIdentifier SEQUENCE { OID } (MUST have absent parameters!)
+      if Pos >= Outer_End or else DER (Pos) /= 16#30# then
+         return;
+      end if;
+      Pos := Pos + 1;
+      Parse_ASN1_Length (DER, Pos, Alg_Len, P_OK);
+      if not P_OK or else Alg_Len /= 11 or else Pos >= Outer_End
+        or else Outer_End - Pos < 11
+      then
+         return;
+      end if;
+      if DER (Pos .. Pos + 10) /= Expected_OID then
+         return;
+      end if;
+      Pos := Pos + 11;
+
+      --  privateKey OCTET STRING
+      if Pos >= Outer_End or else DER (Pos) /= 16#04# then
+         return;
+      end if;
+      Pos := Pos + 1;
+      Parse_ASN1_Length (DER, Pos, PK_Len, P_OK);
+      if not P_OK or else PK_Len < 2 or else Pos >= Outer_End
+        or else Outer_End - Pos < PK_Len
+      then
+         return;
+      end if;
+      PK_End := Pos + PK_Len;
+
+      --  Validate optional RFC 5958 trailer inside OneAsymmetricKey before
+      --  doing any key expansion: [0] IMPLICIT Attributes OPTIONAL, followed
+      --  (only when version = 1) by [1] IMPLICIT BIT STRING publicKey OPTIONAL.
+      --  Reject any unexpected tag, non-zero unused bits, wrong PK length, or
+      --  trailing garbage past Outer_End.
+      declare
+         Tail : X509.N32 := PK_End;
+         TLen : X509.N32;
+      begin
+         if Tail < Outer_End and then DER (Tail) = 16#A0# then
+            Tail := Tail + 1;
+            Parse_ASN1_Length (DER, Tail, TLen, P_OK);
+            if not P_OK or else Tail > Outer_End or else Outer_End - Tail < TLen then
+               return;
+            end if;
+            Tail := Tail + TLen;
+         end if;
+         if Tail < Outer_End and then DER (Tail) = 16#81# then
+            if Ver_Val /= 1 then
+               return;
+            end if;
+            Tail := Tail + 1;
+            Parse_ASN1_Length (DER, Tail, TLen, P_OK);
+            if not P_OK or else TLen /= PK_Bytes + 1 or else Tail >= Outer_End
+              or else Outer_End - Tail < TLen or else DER (Tail) /= 0
+            then
+               return;
+            end if;
+            Tail := Tail + TLen;
+         end if;
+         if Tail /= Outer_End then
+            return;
+         end if;
+      end;
+
+      --  RFC 9881 CHOICE inside privateKey:
+      if DER (Pos) = 16#80# then
+         --  Form 1: [0] IMPLICIT OCTET STRING (32-byte seed)
+         declare
+            Seed_Len : X509.N32;
+         begin
+            Pos := Pos + 1;
+            Parse_ASN1_Length (DER, Pos, Seed_Len, P_OK);
+            if not P_OK or else Seed_Len /= 32 or else Pos >= PK_End
+              or else PK_End - Pos /= 32
+            then
+               return;
+            end if;
+            Expand_And_Store (Pos, False, 0, OK);
+         end;
+      elsif DER (Pos) = 16#04# then
+         --  Form 2: OCTET STRING (expandedKey)
+         declare
+            Exp_Len : X509.N32;
+         begin
+            Pos := Pos + 1;
+            Parse_ASN1_Length (DER, Pos, Exp_Len, P_OK);
+            if not P_OK or else Exp_Len /= SK_Len or else Pos >= PK_End
+              or else PK_End - Pos /= SK_Len
+            then
+               return;
+            end if;
+            case Variant is
+               when 44 =>
+                  declare
+                     SK_M  : MLDSA.ML_DSA_44.Secret_Key := (others => 0);
+                     Valid : Boolean;
+                  begin
+                     for I in SK_M'Range loop
+                        SK_M (I) := MLDSA.Byte (DER (Pos + X509.N32 (I)));
+                     end loop;
+                     Valid := MLDSA.ML_DSA_44.SK_Valid (SK_M);
+                     if Valid then
+                        for I in SK_M'Range loop
+                           Key_Out (N32 (I)) := Byte (SK_M (I));
+                        end loop;
+                        Key_Len := 2560;
+                        OK := True;
+                     end if;
+                     MLDSA.Sanitize (SK_M);
+                  end;
+               when 65 =>
+                  declare
+                     SK_M  : MLDSA.ML_DSA_65.Secret_Key := (others => 0);
+                     Valid : Boolean;
+                  begin
+                     for I in SK_M'Range loop
+                        SK_M (I) := MLDSA.Byte (DER (Pos + X509.N32 (I)));
+                     end loop;
+                     Valid := MLDSA.ML_DSA_65.SK_Valid (SK_M);
+                     if Valid then
+                        for I in SK_M'Range loop
+                           Key_Out (N32 (I)) := Byte (SK_M (I));
+                        end loop;
+                        Key_Len := 4032;
+                        OK := True;
+                     end if;
+                     MLDSA.Sanitize (SK_M);
+                  end;
+               when others =>
+                  declare
+                     SK_M  : MLDSA.ML_DSA_87.Secret_Key := (others => 0);
+                     Valid : Boolean;
+                  begin
+                     for I in SK_M'Range loop
+                        SK_M (I) := MLDSA.Byte (DER (Pos + X509.N32 (I)));
+                     end loop;
+                     Valid := MLDSA.ML_DSA_87.SK_Valid (SK_M);
+                     if Valid then
+                        for I in SK_M'Range loop
+                           Key_Out (N32 (I)) := Byte (SK_M (I));
+                        end loop;
+                        Key_Len := 4896;
+                        OK := True;
+                     end if;
+                     MLDSA.Sanitize (SK_M);
+                  end;
+            end case;
+         end;
+      elsif DER (Pos) = 16#30# then
+         --  Form 3: SEQUENCE { seed OCTET STRING (32), expandedKey OCTET STRING }
+         declare
+            Seq_Len  : X509.N32;
+            Seed_Len : X509.N32;
+            Seed_Pos : X509.N32;
+            Exp_Len  : X509.N32;
+         begin
+            Pos := Pos + 1;
+            Parse_ASN1_Length (DER, Pos, Seq_Len, P_OK);
+            if not P_OK or else Pos > PK_End or else Seq_Len /= PK_End - Pos then
+               return;
+            end if;
+            if Pos >= PK_End or else DER (Pos) /= 16#04# then
+               return;
+            end if;
+            Pos := Pos + 1;
+            Parse_ASN1_Length (DER, Pos, Seed_Len, P_OK);
+            if not P_OK or else Seed_Len /= 32 or else Pos >= PK_End
+              or else PK_End - Pos < 32
+            then
+               return;
+            end if;
+            Seed_Pos := Pos;
+            Pos := Pos + 32;
+            if Pos >= PK_End or else DER (Pos) /= 16#04# then
+               return;
+            end if;
+            Pos := Pos + 1;
+            Parse_ASN1_Length (DER, Pos, Exp_Len, P_OK);
+            if not P_OK or else Exp_Len /= SK_Len or else Pos >= PK_End
+              or else PK_End - Pos /= SK_Len
+            then
+               return;
+            end if;
+            Expand_And_Store (Seed_Pos, True, Pos, OK);
+         end;
+      end if;
+   end Extract_MLDSA_Key;
+
    ----------------------------------------------------------------------------
    --  Extract_Key
    ----------------------------------------------------------------------------
@@ -296,6 +704,30 @@ is
 
       if DER_Len < 20 then
          return;
+      end if;
+
+      --  RFC 9881 ML-DSA-44 / ML-DSA-65 / ML-DSA-87 OIDs:
+      --  2.16.840.1.101.3.4.3.{17,18,19} = 06 09 60 86 48 01 65 03 04 03 {11,12,13}
+      if DER_Len >= 24 then
+         declare
+            MLDSA_Prefix : constant X509.Byte_Seq (0 .. 9) :=
+              (16#06#, 16#09#, 16#60#, 16#86#, 16#48#, 16#01#, 16#65#, 16#03#, 16#04#, 16#03#);
+         begin
+            for Start in X509.N32 range 0 .. X509.N32'Min (DER_Len - 11, 20) loop
+               if DER (Start .. Start + 9) = MLDSA_Prefix then
+                  if DER (Start + 10) = 16#11# then
+                     Extract_MLDSA_Key (DER, DER_Len, 44, Key_Out, Key_Len, OK);
+                     return;
+                  elsif DER (Start + 10) = 16#12# then
+                     Extract_MLDSA_Key (DER, DER_Len, 65, Key_Out, Key_Len, OK);
+                     return;
+                  elsif DER (Start + 10) = 16#13# then
+                     Extract_MLDSA_Key (DER, DER_Len, 87, Key_Out, Key_Len, OK);
+                     return;
+                  end if;
+               end if;
+            end loop;
+         end;
       end if;
 
       --  Ed25519 OID: 06 03 2B 65 70
@@ -320,6 +752,8 @@ is
                Key_Len := 64;
                OK := True;
             end if;
+            Sanitize (Byte_Seq (Seed));
+            Sanitize (Byte_Seq (SK));
          end;
          return;
       end if;
@@ -395,6 +829,18 @@ is
    --  Load_Identity_PEM
    ----------------------------------------------------------------------------
 
+   procedure Scrub_DER (B : out X509.Byte_Seq)
+   with
+     Global => null,
+     No_Inline,
+     Post   => (for all I in B'Range => B (I) = 0);
+
+   procedure Scrub_DER (B : out X509.Byte_Seq) is
+   begin
+      B := (others => 0);
+      pragma Inspection_Point (B);
+   end Scrub_DER;
+
    procedure Load_Identity_PEM
      (Id          : out Identity;
       Cert_PEM    : String;
@@ -404,7 +850,7 @@ is
    is
       Cert_Result : PEM.Decode_Result;
       Key_Result  : PEM.Decode_Result;
-      Key_Buf     : Byte_Seq (0 .. 2399);   --  RSA-4096 with CRT = 2314
+      Key_Buf     : Byte_Seq (0 .. Max_MLDSA_SK_Bytes - 1);   --  ML-DSA-87 SK = 4896
       Key_Len     : N32;
       Key_OK      : Boolean;
       Set_OK      : Boolean;
@@ -440,10 +886,13 @@ is
       if not Public_Only then
          PEM.Decode (Key_PEM, Key_Result);
          if not Key_Result.OK or else Key_Result.Label /= PEM.Label_Private_Key then
+            Scrub_DER (Key_Result.DER);
             return;
          end if;
          Extract_Key (Key_Result.DER, Key_Result.DER_Len, Key_Buf, Key_Len, Key_OK);
+         Scrub_DER (Key_Result.DER);
          if not Key_OK or Key_Len = 0 then
+            Sanitize (Key_Buf);
             return;
          end if;
       end if;
@@ -451,6 +900,7 @@ is
       --  3: Decode leaf cert (first PEM block of Cert_PEM)
       PEM.Decode (Cert_PEM, Cert_Result);
       if not Cert_Result.OK or else Cert_Result.Label /= PEM.Label_Certificate then
+         Sanitize (Key_Buf);
          return;
       end if;
 
@@ -463,6 +913,7 @@ is
            (Id, Cert_Result.DER (0 .. Cert_Result.DER_Len - 1), Key_Buf (0 .. Key_Len - 1),
             Set_OK);
       end if;
+      Sanitize (Key_Buf);
       if not Set_OK then
          return;
       end if;

@@ -27,7 +27,9 @@ with Interfaces;          use Interfaces;
 with SPARKNaCl;           use SPARKNaCl;
 with SPARKTLSCrypto.RSA;
 with SPARKTLSCrypto.P256.ECDSA;
+with SPARKTLSCrypto.P256.Point;
 with SPARKTLSCrypto.P384.ECDSA;
+with SPARKTLSCrypto.P384.Point;
 with SPARKTLSCrypto.Ed25519;
 with SPARKTLSCrypto.AES_GCM;
 with SPARKTLSCrypto.ChaCha20_Poly1305;
@@ -36,6 +38,10 @@ with SPARKNaCl.Core;
 with SPARKTLSCrypto.Hashing.SHA256;
 with SPARKNaCl.Hashing.SHA384;
 with SPARKNaCl.Hashing.SHA512;
+with MLDSA;
+with MLDSA.ML_DSA_44;
+with MLDSA.ML_DSA_65;
+with MLDSA.ML_DSA_87;
 
 procedure Wycheproof_Runner is
 
@@ -590,6 +596,292 @@ procedure Wycheproof_Runner is
       if OK then Reply_Valid; else Reply_Invalid; end if;
    end Do_Ed25519;
 
+   --  Convert big-endian unsigned integer bytes (with optional leading 0x00)
+   --  into a fixed-width big-endian buffer of length Width.
+   procedure Fit_Scalar
+     (Src   : in  Byte_Seq;
+      Dst   : out Byte_Seq;
+      OK    : out Boolean)
+   is
+      First : N32 := Src'First;
+   begin
+      Dst := (others => 0);
+      OK  := False;
+      if Src'Length = 0 then
+         return;
+      end if;
+      while First < Src'Last and then Src (First) = 0 loop
+         First := First + 1;
+      end loop;
+      declare
+         Trimmed_Len : constant N32 := Src'Last - First + 1;
+      begin
+         if Trimmed_Len > Dst'Length then
+            return;
+         end if;
+         for I in N32 range 0 .. Trimmed_Len - 1 loop
+            Dst (Dst'Last - Trimmed_Len + 1 + I) := Src (First + I);
+         end loop;
+         OK := True;
+      end;
+   end Fit_Scalar;
+
+   procedure Do_ECDH_P256 (Hex_Pub, Hex_Priv, Hex_Shared : String) is
+      use SPARKTLSCrypto.P256.Point;
+      Pub_B    : constant Byte_Seq := Hex_To_Bytes (Hex_Pub);
+      Priv_B   : constant Byte_Seq := Hex_To_Bytes (Hex_Priv);
+      Exp_B    : constant Byte_Seq := Hex_To_Bytes (Hex_Shared);
+      SK       : Byte_Seq (0 .. 31);
+      Fit_OK   : Boolean;
+      Peer_Pt  : P256_Jacobian;
+      Valid    : Unsigned_32;
+      Blind    : constant Byte_Seq (0 .. 39) :=
+        (0 => 16#A5#, 1 => 16#5A#, 8 => 16#11#, others => 16#3C#);
+      Enc      : Byte_Seq (0 .. 64);
+      All_Zero : Boolean := True;
+   begin
+      if Pub_B'Length /= 65 or else Exp_B'Length /= 32 then
+         Reply_Invalid; return;
+      end if;
+      Fit_Scalar (Priv_B, SK, Fit_OK);
+      if not Fit_OK then
+         Reply_Invalid; return;
+      end if;
+      P256_Decode (Peer_Pt, Pub_B, Valid);
+      if Valid = 0 then
+         Reply_Invalid; return;
+      end if;
+      P256_Mul_Blinded (Peer_Pt, SK, Blind);
+      P256_To_Affine (Peer_Pt);
+      P256_Encode (Enc, Peer_Pt);
+      for I in N32 range 1 .. 64 loop
+         if Enc (I) /= 0 then
+            All_Zero := False;
+         end if;
+      end loop;
+      if All_Zero then
+         Reply_Invalid; return;
+      end if;
+      for I in N32 range 0 .. 31 loop
+         if Enc (1 + I) /= Exp_B (Exp_B'First + I) then
+            Reply_Invalid; return;
+         end if;
+      end loop;
+      Reply_Valid;
+   end Do_ECDH_P256;
+
+   procedure Do_ECDH_P384 (Hex_Pub, Hex_Priv, Hex_Shared : String) is
+      Pub_B   : constant Byte_Seq := Hex_To_Bytes (Hex_Pub);
+      Priv_B  : constant Byte_Seq := Hex_To_Bytes (Hex_Priv);
+      Exp_B   : constant Byte_Seq := Hex_To_Bytes (Hex_Shared);
+      SK      : Byte_Seq (0 .. 47);
+      Fit_OK  : Boolean;
+      Blind   : constant Byte_Seq (0 .. SPARKTLSCrypto.P384.Point.Blind_Len - 1) :=
+        (0 => 16#5A#, 1 => 16#A5#, 8 => 16#22#, others => 16#7E#);
+      Secret  : Bytes_48;
+      OK      : Boolean;
+   begin
+      if Pub_B'Length /= 97 or else Exp_B'Length /= 48 then
+         Reply_Invalid; return;
+      end if;
+      Fit_Scalar (Priv_B, SK, Fit_OK);
+      if not Fit_OK then
+         Reply_Invalid; return;
+      end if;
+      SPARKTLSCrypto.P384.Point.P384_ECDHE_Blinded
+        (Secret => Secret, OK => OK, SK => SK, Peer_PK => Pub_B, Blind => Blind);
+      if not OK then
+         Reply_Invalid; return;
+      end if;
+      for I in N32 range 0 .. 47 loop
+         if Secret (I) /= Exp_B (Exp_B'First + I) then
+            Reply_Invalid; return;
+         end if;
+      end loop;
+      Reply_Valid;
+   end Do_ECDH_P384;
+
+   function To_MLDSA_Bytes (B : Byte_Seq) return MLDSA.Byte_Seq is
+      use type MLDSA.I32;
+   begin
+      if B'Length = 0 then
+         return MLDSA.Byte_Seq'(1 .. 0 => 0);
+      end if;
+      declare
+         R : MLDSA.Byte_Seq (0 .. MLDSA.I32 (B'Length) - 1);
+      begin
+         for I in N32 range 0 .. N32 (B'Length) - 1 loop
+            R (MLDSA.I32 (I)) := MLDSA.Byte (B (B'First + I));
+         end loop;
+         return R;
+      end;
+   end To_MLDSA_Bytes;
+
+   procedure Do_MLDSA_Verify
+     (Level, Hex_PK, Hex_Msg, Hex_Ctx, Hex_Sig : String)
+   is
+      use type MLDSA.I32;
+      PK_B  : constant MLDSA.Byte_Seq := To_MLDSA_Bytes (Hex_To_Bytes (Hex_PK));
+      Msg_B : constant MLDSA.Byte_Seq := To_MLDSA_Bytes (Hex_To_Bytes (Hex_Msg));
+      Ctx_B : constant MLDSA.Byte_Seq := To_MLDSA_Bytes (Hex_To_Bytes (Hex_Ctx));
+      Sig_B : constant MLDSA.Byte_Seq := To_MLDSA_Bytes (Hex_To_Bytes (Hex_Sig));
+      OK    : Boolean := False;
+   begin
+      if Ctx_B'Length > 255 then
+         Reply_Invalid; return;
+      end if;
+      if Level = "44" then
+         if PK_B'Length /= MLDSA.ML_DSA_44.Public_Key_Bytes
+           or else Sig_B'Length /= MLDSA.ML_DSA_44.Signature_Bytes
+         then
+            Reply_Invalid; return;
+         end if;
+         OK := MLDSA.ML_DSA_44.Verify
+           (MLDSA.ML_DSA_44.Public_Key (PK_B), Msg_B, Ctx_B,
+            MLDSA.ML_DSA_44.Signature (Sig_B));
+      elsif Level = "65" then
+         if PK_B'Length /= MLDSA.ML_DSA_65.Public_Key_Bytes
+           or else Sig_B'Length /= MLDSA.ML_DSA_65.Signature_Bytes
+         then
+            Reply_Invalid; return;
+         end if;
+         OK := MLDSA.ML_DSA_65.Verify
+           (MLDSA.ML_DSA_65.Public_Key (PK_B), Msg_B, Ctx_B,
+            MLDSA.ML_DSA_65.Signature (Sig_B));
+      elsif Level = "87" then
+         if PK_B'Length /= MLDSA.ML_DSA_87.Public_Key_Bytes
+           or else Sig_B'Length /= MLDSA.ML_DSA_87.Signature_Bytes
+         then
+            Reply_Invalid; return;
+         end if;
+         OK := MLDSA.ML_DSA_87.Verify
+           (MLDSA.ML_DSA_87.Public_Key (PK_B), Msg_B, Ctx_B,
+            MLDSA.ML_DSA_87.Signature (Sig_B));
+      else
+         Reply_Invalid; return;
+      end if;
+      if OK then Reply_Valid; else Reply_Invalid; end if;
+   end Do_MLDSA_Verify;
+
+   procedure Do_MLDSA_Sign
+     (Level, Mode, Hex_Key, Hex_Data, Hex_Ctx, Hex_Rnd, Hex_Exp_Sig : String)
+   is
+      use type MLDSA.I32;
+      use type MLDSA.Byte_Seq;
+      Key_B  : constant MLDSA.Byte_Seq := To_MLDSA_Bytes (Hex_To_Bytes (Hex_Key));
+      Data_B : constant MLDSA.Byte_Seq := To_MLDSA_Bytes (Hex_To_Bytes (Hex_Data));
+      Ctx_B  : constant MLDSA.Byte_Seq := To_MLDSA_Bytes (Hex_To_Bytes (Hex_Ctx));
+      Rnd_B  : constant MLDSA.Byte_Seq := To_MLDSA_Bytes (Hex_To_Bytes (Hex_Rnd));
+      Exp_B  : constant MLDSA.Byte_Seq := To_MLDSA_Bytes (Hex_To_Bytes (Hex_Exp_Sig));
+      Rnd    : MLDSA.Bytes_32 := (others => 0);
+      Is_Seed : constant Boolean := (Mode = "seed" or else Mode = "seed_mu");
+      Is_Mu   : constant Boolean := (Mode = "sk_mu" or else Mode = "seed_mu");
+      OK     : Boolean := False;
+   begin
+      if Rnd_B'Length = 32 then
+         Rnd := MLDSA.Bytes_32 (Rnd_B);
+      elsif Rnd_B'Length /= 0 then
+         Reply_Invalid; return;
+      end if;
+      if not Is_Mu and then Ctx_B'Length > 255 then
+         Reply_Invalid; return;
+      end if;
+      if Is_Mu and then Data_B'Length /= 64 then
+         Reply_Invalid; return;
+      end if;
+      if Is_Seed and then Key_B'Length /= 32 then
+         Reply_Invalid; return;
+      end if;
+
+      if Level = "44" then
+         declare
+            PK  : MLDSA.ML_DSA_44.Public_Key;
+            SK  : MLDSA.ML_DSA_44.Secret_Key;
+            Sig : MLDSA.ML_DSA_44.Signature;
+         begin
+            if Exp_B'Length /= MLDSA.ML_DSA_44.Signature_Bytes then
+               Reply_Invalid; return;
+            end if;
+            if Is_Seed then
+               MLDSA.ML_DSA_44.KeyGen_Internal (MLDSA.Bytes_32 (Key_B), PK, SK);
+            else
+               if Key_B'Length /= MLDSA.ML_DSA_44.Secret_Key_Bytes then
+                  Reply_Invalid; return;
+               end if;
+               SK := MLDSA.ML_DSA_44.Secret_Key (Key_B);
+            end if;
+            if Is_Mu then
+               MLDSA.ML_DSA_44.Sign_Mu (SK, MLDSA.Bytes_64 (Data_B), Rnd, Sig, OK);
+            else
+               MLDSA.ML_DSA_44.Sign (SK, Data_B, Ctx_B, Rnd, Sig, OK);
+            end if;
+            if OK and then MLDSA.Byte_Seq (Sig) = Exp_B then
+               Reply_Valid;
+            else
+               Reply_Invalid;
+            end if;
+         end;
+      elsif Level = "65" then
+         declare
+            PK  : MLDSA.ML_DSA_65.Public_Key;
+            SK  : MLDSA.ML_DSA_65.Secret_Key;
+            Sig : MLDSA.ML_DSA_65.Signature;
+         begin
+            if Exp_B'Length /= MLDSA.ML_DSA_65.Signature_Bytes then
+               Reply_Invalid; return;
+            end if;
+            if Is_Seed then
+               MLDSA.ML_DSA_65.KeyGen_Internal (MLDSA.Bytes_32 (Key_B), PK, SK);
+            else
+               if Key_B'Length /= MLDSA.ML_DSA_65.Secret_Key_Bytes then
+                  Reply_Invalid; return;
+               end if;
+               SK := MLDSA.ML_DSA_65.Secret_Key (Key_B);
+            end if;
+            if Is_Mu then
+               MLDSA.ML_DSA_65.Sign_Mu (SK, MLDSA.Bytes_64 (Data_B), Rnd, Sig, OK);
+            else
+               MLDSA.ML_DSA_65.Sign (SK, Data_B, Ctx_B, Rnd, Sig, OK);
+            end if;
+            if OK and then MLDSA.Byte_Seq (Sig) = Exp_B then
+               Reply_Valid;
+            else
+               Reply_Invalid;
+            end if;
+         end;
+      elsif Level = "87" then
+         declare
+            PK  : MLDSA.ML_DSA_87.Public_Key;
+            SK  : MLDSA.ML_DSA_87.Secret_Key;
+            Sig : MLDSA.ML_DSA_87.Signature;
+         begin
+            if Exp_B'Length /= MLDSA.ML_DSA_87.Signature_Bytes then
+               Reply_Invalid; return;
+            end if;
+            if Is_Seed then
+               MLDSA.ML_DSA_87.KeyGen_Internal (MLDSA.Bytes_32 (Key_B), PK, SK);
+            else
+               if Key_B'Length /= MLDSA.ML_DSA_87.Secret_Key_Bytes then
+                  Reply_Invalid; return;
+               end if;
+               SK := MLDSA.ML_DSA_87.Secret_Key (Key_B);
+            end if;
+            if Is_Mu then
+               MLDSA.ML_DSA_87.Sign_Mu (SK, MLDSA.Bytes_64 (Data_B), Rnd, Sig, OK);
+            else
+               MLDSA.ML_DSA_87.Sign (SK, Data_B, Ctx_B, Rnd, Sig, OK);
+            end if;
+            if OK and then MLDSA.Byte_Seq (Sig) = Exp_B then
+               Reply_Valid;
+            else
+               Reply_Invalid;
+            end if;
+         end;
+      else
+         Reply_Invalid;
+      end if;
+   end Do_MLDSA_Sign;
+
 begin
    loop
       declare
@@ -644,6 +936,25 @@ begin
             Do_Ed25519
               (To_String (Toks (2)), To_String (Toks (3)),
                To_String (Toks (4)));
+         elsif To_String (Toks (1)) = "ecdh_p256" and Toks'Length = 4 then
+            Do_ECDH_P256
+              (To_String (Toks (2)), To_String (Toks (3)),
+               To_String (Toks (4)));
+         elsif To_String (Toks (1)) = "ecdh_p384" and Toks'Length = 4 then
+            Do_ECDH_P384
+              (To_String (Toks (2)), To_String (Toks (3)),
+               To_String (Toks (4)));
+         elsif To_String (Toks (1)) = "mldsa_verify" and Toks'Length = 6 then
+            Do_MLDSA_Verify
+              (To_String (Toks (2)), To_String (Toks (3)),
+               To_String (Toks (4)), To_String (Toks (5)),
+               To_String (Toks (6)));
+         elsif To_String (Toks (1)) = "mldsa_sign" and Toks'Length = 8 then
+            Do_MLDSA_Sign
+              (To_String (Toks (2)), To_String (Toks (3)),
+               To_String (Toks (4)), To_String (Toks (5)),
+               To_String (Toks (6)), To_String (Toks (7)),
+               To_String (Toks (8)));
          else
             Reply_Invalid;  --  unknown command counts as invalid
          end if;

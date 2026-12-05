@@ -19,10 +19,16 @@ procedure SPARKTLS_CLI is
       Put_Line ("Usage: sparktls_cli <command> [options]");
       New_Line;
       Put_Line ("Commands:");
-      Put_Line ("  generate <algo> key to <file>");
-      Put_Line ("      Generate a PEM private key. algo: ed25519, p256, p384");
+      Put_Line ("  generate <algo> key to <file> [as seed|expanded|both]");
+      Put_Line ("      Generate a PEM private key.");
+      Put_Line ("      Post-Quantum: mldsa44, mldsa65 (post-quantum, pq), mldsa87");
+      Put_Line ("      Classical:    ed25519, p256, p384");
       Put_Line ("  devcert <name> to <key-file> <cert-file> [options]");
-      Put_Line ("      Generate a key and self-signed development certificate");
+      Put_Line ("      Generate a post-quantum ML-DSA-65 key and self-signed dev cert");
+      Put_Line ("  devcert-classical <name> to <key-file> <cert-file> [options]");
+      Put_Line ("      Generate a classical P-256 key and self-signed dev cert");
+      Put_Line ("  create pki for <name> in <dir> [options]");
+      Put_Line ("      Create a ready-to-run ML-DSA-87 CA + ML-DSA-65 server cert");
       New_Line;
       Put_Line ("  create cert for <name> using <key> to <file> [options]");
       Put_Line ("      Create a self-signed leaf certificate");
@@ -38,20 +44,22 @@ procedure SPARKTLS_CLI is
       New_Line;
       Put_Line ("  show <cert.pem|cert.der> [--brief]");
       Put_Line ("      Display parsed certificate fields");
-      Put_Line ("  verify <cert.pem|cert.der> --ca <ca.pem|ca.der> [--ca <int>] [--host <name>]");
-      Put_Line ("      Validate a certificate chain and optional hostname");
+      Put_Line ("  verify <cert.pem|cert.der> --ca <ca.pem|ca.der> [--host <name>] [require-pq]");
+      Put_Line ("      Validate a certificate chain, hostname, and optional PQ policy");
       New_Line;
       Put_Line ("Common options:");
-      Put_Line ("  valid-for <days>       Certificate validity period");
-      Put_Line ("  with-san <n1,n2,...>   DNS names or IPv4 addresses");
-      Put_Line ("  with-org <org>         Organization name");
-      Put_Line ("  algo <ed25519|p256|p384>  devcert key algorithm");
+      Put_Line ("  valid-for <days>         Certificate validity period");
+      Put_Line ("  with-san <n1,n2,...>     DNS names or IPv4 addresses");
+      Put_Line ("  with-org <org>           Organization name");
+      Put_Line ("  algo <mldsa65|...|p256>  devcert key algorithm");
       New_Line;
       Put_Line ("Examples:");
       Put_Line ("  sparktls_cli devcert localhost to server.key server.crt");
-      Put_Line ("  sparktls_cli generate p256 key to ca.key");
-      Put_Line ("  sparktls_cli create ca for ""Local Test CA"" using ca.key to ca.crt");
+      Put_Line ("  sparktls_cli create pki for localhost in ./pq-pki");
+      Put_Line ("  sparktls_cli generate mldsa87 key to ca.key");
+      Put_Line ("  sparktls_cli create ca for ""Local PQ CA"" using ca.key to ca.crt");
       Put_Line ("  sparktls_cli sign server.key with-ca ca.key ca.crt for localhost to server.crt");
+      Put_Line ("  sparktls_cli verify server.crt --ca ca.crt --host localhost require-pq");
       New_Line;
       Put_Line ("Note: certificate inputs may be PEM or DER.");
    end Print_Usage;
@@ -85,7 +93,9 @@ begin
       elsif Cmd = "sign-csr" then
          Cmd_CSR.Run_Sign;
       elsif Cmd = "devcert" then
-         Cmd_Devcert.Run;
+         Cmd_Devcert.Run (Default_PQ => True);
+      elsif Cmd = "devcert-classical" then
+         Cmd_Devcert.Run (Default_PQ => False);
       elsif Cmd = "help" or Cmd = "--help" or Cmd = "-h" then
          Print_Usage;
       else

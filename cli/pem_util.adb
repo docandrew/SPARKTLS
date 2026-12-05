@@ -10,6 +10,15 @@ use type SPARKNaCl.N32;
 package body PEM_Util is
    use type X509.N32;
 
+   procedure Scrub_String (S : in out String)
+   with No_Inline
+   is
+   begin
+      for I in S'Range loop
+         S (I) := ASCII.NUL;
+      end loop;
+   end Scrub_String;
+
    function Encode_PEM
      (DER   : X509.Byte_Seq;
       Label : String) return String
@@ -26,6 +35,7 @@ package body PEM_Util is
          Plain (SPARKNaCl.N32 (I - DER'First)) := SPARKNaCl.Byte (DER (I));
       end loop;
       SPARKTLSCrypto.Base64.Encode (Plain, B64_Buf, B64_Len);
+      SPARKNaCl.Sanitize (Plain);
 
       declare
          B64 : constant String := B64_Buf (1 .. B64_Len);
@@ -64,6 +74,7 @@ package body PEM_Util is
          end;
 
          Append (Footer);
+         Scrub_String (B64_Buf);
          return Result (1 .. Pos);
       end;
    end Encode_PEM;
@@ -86,7 +97,7 @@ package body PEM_Util is
       OK    : out Boolean)
    is
       use type Interfaces.C.int;
-      PEM     : constant String := Encode_PEM (DER, Label);
+      PEM     : String := Encode_PEM (DER, Label);
       Secret  : constant Boolean := Label = "PRIVATE KEY";
       C_Path  : Interfaces.C.Strings.chars_ptr := Interfaces.C.Strings.New_String (Path);
       FD      : Interfaces.C.int;
@@ -98,16 +109,19 @@ package body PEM_Util is
            (Ada.Text_IO.Standard_Error,
             "Error: " & Path & " already exists; remove it or choose another name");
          Interfaces.C.Strings.Free (C_Path);
+         if Secret then Scrub_String (PEM); end if;
          return;
       end if;
       FD := C_Open (C_Path, O_WRONLY + O_CREAT + O_EXCL, (if Secret then 8#600# else 8#644#));
       Interfaces.C.Strings.Free (C_Path);
       if FD < 0 then
          Ada.Text_IO.Put_Line (Ada.Text_IO.Standard_Error, "Error: cannot create " & Path);
+         if Secret then Scrub_String (PEM); end if;
          return;
       end if;
       Written := GNAT.OS_Lib.Write (GNAT.OS_Lib.File_Descriptor (FD), PEM'Address, PEM'Length);
       GNAT.OS_Lib.Close (GNAT.OS_Lib.File_Descriptor (FD));
+      if Secret then Scrub_String (PEM); end if;
       OK := Written = PEM'Length;
    end Write_PEM_File;
 
