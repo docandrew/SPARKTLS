@@ -549,18 +549,30 @@ is
       Int_Path_Len : Natural range 0 .. Max_Validated_Chain_Ints := 0;
    end record;
 
-   --  PKIX trust-anchor, intermediate, and chain-link predicates (used in
-   --  Validate_Chain_Anchored's postcondition so callers get formal guarantees
-   --  that every certificate along the validated path satisfied RFC 5280 /
-   --  WebPKI / PQ checks without repeating slice boilerplate).
+   --  PKIX trust-anchor, intermediate, and chain-link predicates. Completed in
+   --  the body (with Ghost lemmas below) so callers of Validate_Chain_Anchored
+   --  do not import nested X509/Pool_Entry quantifiers into unrelated VCs while
+   --  retaining full formal proof of every PKIX property.
    function Valid_Anchor_Entry
      (E            : Pool_Entry;
       Now          : X509.Date_Time;
       Mode         : Validation_Mode;
       Purpose      : Validation_Purpose;
       Min_RSA_Bits : Natural;
-      PQ_Policy    : Post_Quantum_Policy) return Boolean
-   is (E.Present
+      PQ_Policy    : Post_Quantum_Policy) return Boolean;
+
+   procedure Lemma_Valid_Anchor_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy)
+   with
+     Ghost,
+     Pre  => Valid_Anchor_Entry (E, Now, Mode, Purpose, Min_RSA_Bits, PQ_Policy),
+     Post =>
+       E.Present
        and then X509.Is_Valid (E.Cert)
        and then X509.Is_Date_Valid (E.Cert, Now)
        and then X509.Is_CA (E.Cert)
@@ -573,7 +585,7 @@ is
        and then (if PQ_Policy = PQ_Pure_Only
                  then
                    Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert))
-                   and then Is_PQ_X509_Algo (X509.Sig_Algorithm (E.Cert))));
+                   and then Is_PQ_X509_Algo (X509.Sig_Algorithm (E.Cert)));
 
    function Valid_Intermediate_Entry
      (E            : Pool_Entry;
@@ -581,8 +593,20 @@ is
       Mode         : Validation_Mode;
       Purpose      : Validation_Purpose;
       Min_RSA_Bits : Natural;
-      PQ_Policy    : Post_Quantum_Policy) return Boolean
-   is (E.Present
+      PQ_Policy    : Post_Quantum_Policy) return Boolean;
+
+   procedure Lemma_Valid_Intermediate_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy)
+   with
+     Ghost,
+     Pre  => Valid_Intermediate_Entry (E, Now, Mode, Purpose, Min_RSA_Bits, PQ_Policy),
+     Post =>
+       E.Present
        and then X509.Is_Structurally_Valid (E.Cert, Now)
        and then X509.Is_Date_Valid (E.Cert, Now)
        and then X509.Is_CA (E.Cert)
@@ -597,14 +621,12 @@ is
                    Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert))
                    and then Is_PQ_X509_Algo (X509.Sig_Algorithm (E.Cert)))
        and then (if PQ_Policy = PQ_Required
-                 then Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert))));
+                 then Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert)));
 
    function Leaf_Satisfies_Entry_NC
      (Leaf     : X509.Certificate;
       Leaf_DER : X509.Byte_Seq;
       Issuer   : Pool_Entry) return Boolean
-   is (X509.Satisfies_Name_Constraints
-         (Leaf, Leaf_DER, Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)))
    with
      Pre =>
        Leaf_DER'First = 0
@@ -616,8 +638,6 @@ is
      (Leaf     : X509.Certificate;
       Leaf_DER : X509.Byte_Seq;
       Issuer   : Pool_Entry) return Boolean
-   is (X509.Issuer_Matches
-         (Leaf, Leaf_DER, Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)))
    with
      Pre =>
        Leaf_DER'First = 0
@@ -627,9 +647,6 @@ is
 
    function Entry_Issuer_Matches
      (Child : Pool_Entry; Issuer : Pool_Entry) return Boolean
-   is (X509.Issuer_Matches
-         (Child.Cert, Child.DER (0 .. Child.DER_Len - 1),
-          Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)))
    with Pre => Child.Present and Issuer.Present;
 
    function Validate_Chain_Anchored
@@ -670,6 +687,7 @@ is
           and then (if Hostname'Length > 0
                     then X509.Matches_Hostname (Leaf, Leaf_DER, Hostname))
           and then Validate_Chain_Anchored'Result.Anchor_Index < Root_Count
+          and then Roots (Validate_Chain_Anchored'Result.Anchor_Index).Present
           and then Valid_Anchor_Entry
                      (Roots (Validate_Chain_Anchored'Result.Anchor_Index),
                       Now, Mode, Purpose, Min_RSA_Bits, PQ_Policy)
@@ -679,6 +697,7 @@ is
           and then Validate_Chain_Anchored'Result.Int_Path_Len <= Max_Validated_Chain_Ints
           and then (for all K in 0 .. Validate_Chain_Anchored'Result.Int_Path_Len - 1 =>
                       Validate_Chain_Anchored'Result.Int_Path (K) < Int_Count
+                      and then Ints (Validate_Chain_Anchored'Result.Int_Path (K)).Present
                       and then Valid_Intermediate_Entry
                                  (Ints (Validate_Chain_Anchored'Result.Int_Path (K)),
                                   Now, Mode, Purpose, Min_RSA_Bits, PQ_Policy)

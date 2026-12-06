@@ -838,6 +838,8 @@ is
                         pragma
                           Assert_And_Cut
                             (S.State = Error_State
+                             and then not Has_Plaintext (S)
+                             and then Result /= Plaintext_Ready
                              and then S.State in Wait_Client_Hello | Error_State
                              and then
                                (if S.State /= Wait_Client_Hello then S.State = Error_State));
@@ -852,6 +854,7 @@ is
                      pragma
                        Assert_And_Cut
                          (S.Role = Role_Server
+                          and then S.State = Wait_Client_Hello
                           and then
                             (if S.State = Wait_Client_Hello
                              then S.HC.Legacy_Session_ID_Len in 0 .. 32)

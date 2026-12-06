@@ -1,6 +1,7 @@
 with SPARKNaCl; use SPARKNaCl;
 with X509;
 with SPARKTLS.HS_Pool;
+with SPARKTLS_Reassembly;
 with SPARKTLS.Handshake.Server_Msgs;
 
 --  Certificate parsing and X.509 storage shared across protocol versions.
@@ -84,7 +85,10 @@ is
        and then C_Len <= N32 (Max_Cert_DER),
      --  Control-plane framing is AUTOMATIC now: this subprogram
      --  only receives the data-plane record (#106).
-     Post => D.Peer_Leaf.DER_Len = X509.N32 (C_Len) and then not D.Peer_Leaf.Present;
+     Post =>
+       D.Peer_Leaf.DER_Len = X509.N32 (C_Len)
+       and then not D.Peer_Leaf.Present
+       and then SPARKTLS_Reassembly.Used (D.Reasm) = SPARKTLS_Reassembly.Used (D.Reasm)'Old;
 
    procedure Store_Intermediate
      (Cert_RFLX : in RFLX.RFLX_Builtin_Types.Bytes;

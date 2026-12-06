@@ -236,21 +236,21 @@ is
       Validated_Ints      : in     Validated_Int_Path := (others => 0);
       Validated_Int_Len   : in     Natural := 0)
    with Pre => Leaf_DER'First = 0
-               and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
-               and X509.Spans_Valid (Leaf, Leaf_DER'Last)
-               and Int_Count <= Max_Pool_Size
-               and Root_Count <= Max_Root_Pool_Size
-               and Stapled'First = 0
-               and Stapled'Last = Max_OCSP_Response - 1
-               and Stapled_Len <= Max_OCSP_Response
-               and Skew_Seconds <= 86_400
-               and (if Use_Validated_Chain then
-                      Validated_Anchor < Root_Count
-                      and then Roots (Validated_Anchor).Present
-                      and then Validated_Int_Len <= Max_Validated_Chain_Ints
-                      and then (for all K in 0 .. Validated_Int_Len - 1 =>
-                                  Validated_Ints (K) < Int_Count
-                                  and then Ints (Validated_Ints (K)).Present));
+               and then Leaf_DER'Last < X509.N32 (Max_Cert_DER)
+               and then X509.Spans_Valid (Leaf, Leaf_DER'Last)
+               and then Int_Count <= Max_Pool_Size
+               and then Root_Count <= Max_Root_Pool_Size
+               and then Stapled'First = 0
+               and then Stapled'Last = Max_OCSP_Response - 1
+               and then Stapled_Len <= Max_OCSP_Response
+               and then Skew_Seconds <= 86_400
+               and then (if Use_Validated_Chain then
+                           Validated_Anchor < Root_Count
+                           and then Roots (Validated_Anchor).Present
+                           and then Validated_Int_Len <= Max_Validated_Chain_Ints
+                           and then (for all K in 0 .. Validated_Int_Len - 1 =>
+                                       Validated_Ints (K) < Int_Count
+                                       and then Ints (Validated_Ints (K)).Present));
 
    ----------------------------------------------------------------------------
    --  Time helpers (public for tests)

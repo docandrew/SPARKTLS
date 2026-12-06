@@ -552,6 +552,10 @@ is
       --  The sig algo wire value is the 2-byte SignatureScheme from
       --  the client's signature_algorithms extension.
       begin
+         if Is_PQ_Sig_Scheme (HC.Negotiated_Sig_Algo) then
+            --  draft-ietf-tls-mldsa 3: ML-DSA is TLS 1.3 only; refuse in TLS 1.2 SKE.
+            return;
+         end if;
          if Sign /= null then
             --  External signer.
             declare
@@ -1422,7 +1426,10 @@ is
             Digest : Byte_Seq (0 .. 63) := (others => 0);
             D_Len  : constant N32 := Transcript_Hash'Length;
          begin
-            if D_Len not in 32 | 48 | 64 or else Sig_Algo_Wire = Sig_Ed25519 then
+            if D_Len not in 32 | 48 | 64
+              or else Sig_Algo_Wire = Sig_Ed25519
+              or else Is_PQ_Sig_Scheme (Sig_Algo_Wire)
+            then
                return;
             end if;
             Digest (0 .. D_Len - 1) := Transcript_Hash;

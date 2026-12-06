@@ -167,8 +167,9 @@ is
    with
      Pre  => S.Version = TLS_1_2 and then S.State = Wait_Client_Hello and then S.Role = Role_Server,
      Post =>
-       Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready);
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
    --  No Role conjunct: S is Server_Session, so
    --  S.Role = Role_Server is the discriminant -- stating it
    --  would be a tautology carried in every VC of this body.
@@ -197,8 +198,9 @@ is
           | Suite_ECDHE_RSA_CHACHA20_SHA256
           | Suite_ECDHE_ECDSA_CHACHA20_SHA256,
      Post =>
-       Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready);
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
 
    procedure Build_Server_Flight_12
      (S : in out Server_Session; Cfg : in Ready_Config; Result : out Action) is
@@ -611,6 +613,12 @@ is
    is
       procedure Flight
         (S : in out Server_Session; Cfg : in Ready_Config; Result : out Action)
+      with
+        Pre  => S.State = Wait_Client_Hello and then S.Role = Role_Server,
+        Post =>
+          S.State not in Connected | Closing
+          and then (if S.State = Error_State
+                    then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
       is
          Rand_OK    : Boolean;
          Rec_Out    : N32;
@@ -1085,7 +1093,11 @@ is
              | Suite_ECDHE_ECDSA_AES128_GCM_SHA256
              | Suite_ECDHE_ECDSA_AES256_GCM_SHA384
              | Suite_ECDHE_RSA_CHACHA20_SHA256
-             | Suite_ECDHE_ECDSA_CHACHA20_SHA256
+             | Suite_ECDHE_ECDSA_CHACHA20_SHA256,
+        Post =>
+          S.State not in Connected | Closing
+          and then (if S.State = Error_State
+                    then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
       is
          use Key_Schedule_12;
          use type SPARKTLS.Tickets.Bytes_4;
@@ -1466,7 +1478,9 @@ is
        and then S.Input.Read_Pos + Rec.Record_Len <= IO_Buffer_Capacity,
      Post =>
        S.State = Error_State
+       and then not Has_Plaintext (S)
        and then Result /= OK
+       and then Result /= Plaintext_Ready
        and then S.Negotiated_Suite = S.Negotiated_Suite'Old
    is
    begin
@@ -1549,7 +1563,11 @@ is
        and then Rec.Fragment_Pos <= N32'Last - Rec.Fragment_Len
        and then Rec.Record_Len = Rec.Fragment_Pos + Rec.Fragment_Len
        and then Rec.Record_Len <= S.Input.Write_Pos - S.Input.Read_Pos
-       and then S.Input.Read_Pos <= N32'Last - Rec.Record_Len
+       and then S.Input.Read_Pos <= N32'Last - Rec.Record_Len,
+     Post =>
+       S.State = Error_State
+       and then not Has_Plaintext (S)
+       and then Result /= Plaintext_Ready
    is
    begin
       if Rec.Content = Records.Content_Handshake and then Rec.Fragment_Len >= 4 then
@@ -1623,6 +1641,9 @@ is
      Post =>
        (if S.HC.CCS_Received and then not S.HC.CCS_Received'Old
         then Used (D.Reasm) = 0)
+       and then (S.State = S.State'Old or else S.State = Error_State)
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
    is
       CCS_Pos : constant N32 := S.Input.Read_Pos + Rec.Fragment_Pos;
       --  RFC 5246 7.3: the client's ChangeCipherSpec follows its
@@ -1663,7 +1684,11 @@ is
        and then Rec.Fragment_Pos <= N32'Last - Rec.Fragment_Len
        and then Rec.Record_Len = Rec.Fragment_Pos + Rec.Fragment_Len
        and then Rec.Record_Len <= S.Input.Write_Pos - S.Input.Read_Pos
-       and then S.Input.Read_Pos <= N32'Last - Rec.Record_Len
+       and then S.Input.Read_Pos <= N32'Last - Rec.Record_Len,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
    is
       --  RFC 5246 7.2.1: close_notify can arrive at any time, including
       --  mid-handshake before keys are established; reply with a
@@ -1795,7 +1820,9 @@ is
        S.Negotiated_Suite = S.Negotiated_Suite'Old
        and then (if Result = OK
                  then S.State in Wait_Client_Cert_Verify | Wait_Client_Finished
-                 else S.State = Error_State);
+                 else S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result /= Plaintext_Ready);
 
    procedure Handle_Client_CertVerify_Msg_12
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Msg : in Byte_Seq; Result : out Action)
@@ -1808,7 +1835,10 @@ is
        and then S.HC.CKE_Received_12,
      Post =>
        S.Negotiated_Suite = S.Negotiated_Suite'Old
-       and then (if Result = OK then S.State = Wait_Client_Finished else S.State = Error_State);
+       and then (if Result = OK then S.State = Wait_Client_Finished
+                 else S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result /= Plaintext_Ready);
 
    --  RFC 5246 7.2.2 / RFC 8446 6.2: invalid peer share is
    --  illegal_parameter; an unselectable group is the generic
@@ -1852,7 +1882,9 @@ is
      Post =>
        S.Negotiated_Suite = S.Negotiated_Suite'Old
        and then (if Result = OK then S.State = S.State'Old and then S.HC.CKE_Received_12
-                 else S.State = Error_State)
+                 else S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result /= Plaintext_Ready)
    is
       CKE_OK                 : Boolean;
       Saved_Negotiated_Suite : constant Supported_Suite := S.Negotiated_Suite
@@ -1942,7 +1974,11 @@ is
        and then S.Input.Read_Pos + Rec.Record_Len <= IO_Buffer_Capacity
        and then S.HC.Cfg in Ready_Config
        and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify | Wait_Client_Finished
-       and then (if S.State = Wait_Client_Finished then not S.HC.CKE_Received_12)
+       and then (if S.State = Wait_Client_Finished then not S.HC.CKE_Received_12),
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
    is
       Frag_Len : constant N32 := Rec.Fragment_Len;
       FS       : constant N32 := S.Input.Read_Pos + Rec.Fragment_Pos;
@@ -2064,8 +2100,9 @@ is
    with
      Pre  => S.State = Wait_Client_Finished,
      Post =>
-       Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
    is
       Rec : Records.Parse_Result;
    begin
@@ -2210,8 +2247,9 @@ is
    with
      Pre  => S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify,
      Post =>
-       Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
    is
       Rec : Records.Parse_Result;
    begin
@@ -3170,6 +3208,10 @@ is
                Bytes_Out   => A);
             pragma Assert (A <= N32 (S.Output.Storage'Length));
          end;
+         pragma Assert_And_Cut
+           (S.State in Connected | Closing
+            and then Auth_Invariant (S)
+            and then Policy_Invariant (S));
          Result := (if Output_Pending (S) > 0 then Has_Output else OK);
          return;
       end if;
@@ -3245,6 +3287,18 @@ is
                return;
             end if;
 
+            pragma
+              Assert_And_Cut
+                (S.State in Connected | Closing
+                 and then Auth_Invariant (S)
+                 and then Policy_Invariant (S)
+                 and then Rec.Content in Records.Content_Application_Data | Records.Content_Alert
+                 and then PL <= N32 (Plaintext'Length)
+                 and then Plaintext'First = 0
+                 and then PL <= Max_Record_Plaintext
+                 and then S.App_Data_Len <= Max_Record_Plaintext
+                 and then S.Empty_Records_Recvd <= Max_Empty_Records);
+
             case Rec.Content is
                when Records.Content_Application_Data =>
                   if S.State = Closing and then PL > 0 then
@@ -3304,6 +3358,10 @@ is
                         end;
                         Set_State (S, Closing);
                      end if;
+                     pragma Assert_And_Cut
+                       (S.State in Connected | Closing
+                        and then Auth_Invariant (S)
+                        and then Policy_Invariant (S));
                      if Output_Pending (S) > 0 then
                         Result := Has_Output;
                      else

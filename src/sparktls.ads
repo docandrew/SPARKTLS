@@ -3279,6 +3279,16 @@ is
    with Ghost;
    function Error_State_Scrubbed (S : Session) return Boolean
    with Ghost;
+   procedure Lemma_Error_State_Scrubbed (S : Session)
+   with
+     Ghost,
+     Pre  => Error_State_Scrubbed (S),
+     Post =>
+       Session_Secrets_Zeroed (S)
+       and then Tickets_Zeroed (S)
+       and then Session_HC_Secrets_Zeroed (S);
+   function Same_Auth_State (A, B : Session) return Boolean
+   with Ghost;
 
    --  Security invariants (Areas 1 & 3):
    --    Auth_Invariant: Connected/Closing requires Finished verified +
@@ -3372,6 +3382,7 @@ is
        and Negotiated_Suite (S) = Negotiated_Suite (S)'Old
        and Negotiated_Suite_12 (S) = Negotiated_Suite_12 (S)'Old
        and App_Data_Len (S) = App_Data_Len (S)'Old
+       and Same_Auth_State (S, S'Old)
        and Auth_Invariant (S) = Auth_Invariant (S)'Old
        and Policy_Invariant (S) = Policy_Invariant (S)'Old;
 
@@ -3397,6 +3408,7 @@ is
      and Client_Seq_12 (S) = Client_Seq_12 (S)'Old
      and Negotiated_Suite (S) = Negotiated_Suite (S)'Old
      and Negotiated_Suite_12 (S) = Negotiated_Suite_12 (S)'Old
+     and Same_Auth_State (S, S'Old)
      and Auth_Invariant (S) = Auth_Invariant (S)'Old
      and Policy_Invariant (S) = Policy_Invariant (S)'Old
      and Has_Plaintext (S) = Has_Plaintext (S)'Old;
@@ -3416,6 +3428,7 @@ is
      and Client_Seq_12 (S) = Client_Seq_12 (S)'Old
      and Negotiated_Suite (S) = Negotiated_Suite (S)'Old
      and Negotiated_Suite_12 (S) = Negotiated_Suite_12 (S)'Old
+     and Same_Auth_State (S, S'Old)
      and Auth_Invariant (S) = Auth_Invariant (S)'Old
      and Policy_Invariant (S) = Policy_Invariant (S)'Old
      and Has_Plaintext (S) = Has_Plaintext (S)'Old;
@@ -3425,6 +3438,9 @@ is
        State (S) = State (S)'Old
        and Role (S) = Role (S)'Old
        and Last_Error (S) = Last_Error (S)'Old
+       and Same_Auth_State (S, S'Old)
+       and Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and Policy_Invariant (S) = Policy_Invariant (S)'Old
        and Has_Plaintext (S) = Has_Plaintext (S)'Old;
 
    --  Push received ciphertext bytes into the session's input buffer.
@@ -3976,63 +3992,15 @@ private
    is (if S.Role = Role_Client then S.Client_App.Counter else S.Server_App.Counter);
    function Key_Update_Pending (S : Session) return Boolean
    is (S.Key_Update_Pending);
-   function Session_Secrets_Zeroed (S : Session) return Boolean
-   is (Traffic_Keys_Zeroed (S.Client_App)
-       and Traffic_Keys_Zeroed (S.Server_App)
-       and not SPARKTLSCrypto.AES_GCM.Is_Prepared (S.Write_GCM)
-       and S.Client_App_Secret = Bytes_48'(others => 0)
-       and S.Server_App_Secret = Bytes_48'(others => 0)
-       and S.App_Secret_Len = 0
-       and S.Res_Master = Bytes_48'(others => 0)
-       and S.Res_Master_Len = 0
-       and S.Exporter_Secret = Bytes_48'(others => 0)
-       and S.Exporter_Secret_Len = 0
-       and S.Exporter_Client_Random = Bytes_32'(others => 0)
-       and S.Exporter_Server_Random = Bytes_32'(others => 0)
-       and S.Client_IV_12 = Bytes_12'(others => 0)
-       and S.Server_IV_12 = Bytes_12'(others => 0)
-       and S.App_Data = Byte_Seq'(0 .. Max_Record_Plaintext - 1 => 0)
-       and S.App_Data_Len = 0
-       and Post_HS_Reasm.Used (S.Post_HS) = 0);
-   function Tickets_Zeroed (S : Session) return Boolean
-   is (not S.Ticket.Valid
-       and S.Ticket.PSK = Bytes_48'(others => 0)
-       and S.Ticket.PSK_Len = 0
-       and S.Ticket.Ticket_Len = 0
-       and not S.TLS12_New_Ticket.Valid
-       and S.TLS12_New_Ticket.Master_Secret = Bytes_48'(others => 0)
-       and S.TLS12_New_Ticket.Ticket_Len = 0);
-   function Handshake_Context_Secrets_Zeroed (HC : Handshake_Context) return Boolean
-   is (HC.KE.Shared = Bytes_64'(others => 0)
-       and HC.KE.Local_SK = Bytes_32'(others => 0)
-       and HC.KE.P256_SK = Bytes_32'(others => 0)
-       and HC.KE.P384_SK = Bytes_48'(others => 0)
-       and HC.KE.Hybrid_SK = Bytes_32'(others => 0)
-       and (for all I in HC.KE.Hybrid_DK'Range => HC.KE.Hybrid_DK (I) = 0)
-       and (for all I in HC.KE.MLKEM768_Key_DK'Range => HC.KE.MLKEM768_Key_DK (I) = 0)
-       and (for all I in HC.KE.MLKEM1024_Key_DK'Range => HC.KE.MLKEM1024_Key_DK (I) = 0)
-       and HC.Client_HS_Secret = Bytes_48'(others => 0)
-       and HC.Server_HS_Secret = Bytes_48'(others => 0)
-       and HC.Handshake_Secret = Bytes_48'(others => 0)
-       and HC.Master_Secret = Bytes_48'(others => 0)
-       and Traffic_Keys_Zeroed (HC.Client_HS)
-       and Traffic_Keys_Zeroed (HC.Server_HS)
-       and HC.Master_Secret_12 = Bytes_48'(others => 0)
-       and HC.Client_Write_IV_12 = Bytes_12'(others => 0)
-       and HC.Server_Write_IV_12 = Bytes_12'(others => 0)
-       and HC.T12.Resumed_Master_Secret = Bytes_48'(others => 0)
-       and HC.PSK.Value = Bytes_48'(others => 0)
-       and HC.PSK.Binder = Bytes_48'(others => 0)
-       and not HC.Cfg.Resume_Ticket.Valid
-       and HC.Cfg.Resume_Ticket.PSK = Bytes_48'(others => 0)
-       and not HC.Cfg.TLS12_Resume_Ticket.Valid
-       and HC.Cfg.TLS12_Resume_Ticket.Master_Secret = Bytes_48'(others => 0));
-   function Session_HC_Secrets_Zeroed (S : Session) return Boolean
-   is (Handshake_Context_Secrets_Zeroed (S.HC));
-   function Error_State_Scrubbed (S : Session) return Boolean
-   is (Session_Secrets_Zeroed (S)
-       and Tickets_Zeroed (S)
-       and Handshake_Context_Secrets_Zeroed (S.HC));
+   --  Session_Secrets_Zeroed, Tickets_Zeroed, Handshake_Context_Secrets_Zeroed,
+   --  Session_HC_Secrets_Zeroed, and Error_State_Scrubbed are completed in
+   --  sparktls.adb (not as spec expression functions) so callers of
+   --  Sanitize_Keys / Scrub_Ticket_Secrets / Scrub_Handshake_Context /
+   --  Enter_Error_State do not import all 35 array-zeroing quantifiers into
+   --  every VC across child units. All 35 zeroing properties remain proved
+   --  inside sparktls.adb; Lemma_Error_State_Scrubbed exposes the conjunction.
+   function Same_Auth_State (A, B : Session) return Boolean
+   is (A.Auth = B.Auth and then A.Negotiated_Sig_Scheme = B.Negotiated_Sig_Scheme);
 
    function Auth_Invariant (S : Session) return Boolean
    is (S.Auth.Finished_Verified

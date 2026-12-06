@@ -1328,7 +1328,8 @@ is
             end if;
 
             pragma Assert_And_Cut
-              (Session_Security_Invariant (S)
+              (S.Role = Role_Client
+               and then Session_Security_Invariant (S)
                and then (if S.State = Error_State then Result /= Plaintext_Ready)
                and then Sl in 1 .. Pool.Size);
 
@@ -1413,7 +1414,7 @@ is
             null;
       end case;
 
-      pragma Assert_And_Cut
+      pragma Assert
         (S.State = Connected
          and then Auth_Invariant (S)
          and then Policy_Invariant (S));

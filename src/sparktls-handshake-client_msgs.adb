@@ -727,6 +727,7 @@ is
       SA_Raw (1) := Byte ((SA_Raw'Length - 2) mod 256);
       if Cfg.Verify_Sig_Algo_Count > 0 then
          for J in Sig_Algo_Index loop
+            pragma Loop_Invariant (P = 2 + 2 * N32 (J));
             exit when J >= Cfg.Verify_Sig_Algo_Count;
             SA_Raw (P) := Byte (Sig_Scheme_Wire (Cfg.Verify_Sig_Algos (J)) / 256);
             SA_Raw (P + 1) := Byte (Sig_Scheme_Wire (Cfg.Verify_Sig_Algos (J)) mod 256);

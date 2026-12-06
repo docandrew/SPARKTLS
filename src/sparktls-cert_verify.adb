@@ -2052,6 +2052,96 @@ is
    --  Chain building and validation
    ----------------------------------------------------------------------------
 
+   function Valid_Anchor_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy) return Boolean
+   is (E.Present
+       and then X509.Is_Valid (E.Cert)
+       and then X509.Is_Date_Valid (E.Cert, Now)
+       and then X509.Is_CA (E.Cert)
+       and then X509.Is_Basic_Constraints_Critical (E.Cert)
+       and then not X509.Has_Unknown_Critical_Extension (E.Cert)
+       and then not X509.CA_Missing_Subject_Key_ID (E.Cert)
+       and then X509.Issuer_May_Sign (E.Cert)
+       and then X509.Issuer_EKU_Allows_Signing (E.Cert, EKU_Purpose_Of (Purpose))
+       and then RSA_Key_Acceptable (E.Cert, Mode, Min_RSA_Bits)
+       and then (if PQ_Policy = PQ_Pure_Only
+                 then
+                   Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert))
+                   and then Is_PQ_X509_Algo (X509.Sig_Algorithm (E.Cert))));
+
+   procedure Lemma_Valid_Anchor_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy)
+   is
+   begin
+      null;
+   end Lemma_Valid_Anchor_Entry;
+
+   function Valid_Intermediate_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy) return Boolean
+   is (E.Present
+       and then X509.Is_Structurally_Valid (E.Cert, Now)
+       and then X509.Is_Date_Valid (E.Cert, Now)
+       and then X509.Is_CA (E.Cert)
+       and then X509.Authority_Key_ID (E.Cert).Present
+       and then X509.Issuer_May_Sign (E.Cert)
+       and then X509.Issuer_EKU_Allows_Signing (E.Cert, EKU_Purpose_Of (Purpose))
+       and then (if Mode = Mode_RFC5280
+                 then not X509.Has_NC_Noncritical (E.Cert))
+       and then RSA_Key_Acceptable (E.Cert, Mode, Min_RSA_Bits)
+       and then (if PQ_Policy = PQ_Pure_Only
+                 then
+                   Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert))
+                   and then Is_PQ_X509_Algo (X509.Sig_Algorithm (E.Cert)))
+       and then (if PQ_Policy = PQ_Required
+                 then Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert))));
+
+   procedure Lemma_Valid_Intermediate_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy)
+   is
+   begin
+      null;
+   end Lemma_Valid_Intermediate_Entry;
+
+   function Leaf_Satisfies_Entry_NC
+     (Leaf     : X509.Certificate;
+      Leaf_DER : X509.Byte_Seq;
+      Issuer   : Pool_Entry) return Boolean
+   is (X509.Satisfies_Name_Constraints
+         (Leaf, Leaf_DER, Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)));
+
+   function Leaf_Issuer_Matches_Entry
+     (Leaf     : X509.Certificate;
+      Leaf_DER : X509.Byte_Seq;
+      Issuer   : Pool_Entry) return Boolean
+   is (X509.Issuer_Matches
+         (Leaf, Leaf_DER, Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)));
+
+   function Entry_Issuer_Matches
+     (Child : Pool_Entry; Issuer : Pool_Entry) return Boolean
+   is (X509.Issuer_Matches
+         (Child.Cert, Child.DER (0 .. Child.DER_Len - 1),
+          Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)));
+
    function Validate_Chain_Anchored
      (Leaf_DER     : X509.Byte_Seq;
       Leaf         : X509.Certificate;

@@ -21,8 +21,9 @@ is
        and then S.State in Wait_Client_Hello | Wait_Client_Hello_Retry
        and then SPARKTLS_Reassembly.Used (D.Reasm) = 0,
      Post =>
-       Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready);
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
 
    procedure Advance_Handshake_13
      (S      : in out Server_Session;

@@ -72,14 +72,18 @@ is
                    Record_Len <= Available (S.Input)
                    and then S.Input.Read_Pos <= N32'Last - Record_Len),
      Post =>
-       (if Ready_To_Build
-        then
-          Server_Active (S)
-          and then S.Version = TLS_1_3
-          and then S.State = Wait_Client_Hello_Retry
-          and then S.Role = Role_Server
-          and then Used (D.Reasm) = 0
-          and then Result = OK);
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then
+         (if Ready_To_Build
+          then
+            Server_Active (S)
+            and then S.Version = TLS_1_3
+            and then S.State = Wait_Client_Hello_Retry
+            and then S.Role = Role_Server
+            and then Used (D.Reasm) = 0
+            and then Result = OK);
 
    procedure Validate_Client_Hello_Retry
      (S     : in out Session;
@@ -112,12 +116,16 @@ is
       Cfg    : in Ready_Config;
       Result : out Action)
    with
-     Pre =>
+     Pre  =>
        Server_Active (S)
        and then S.Version = TLS_1_3
        and then S.State = Wait_Client_Hello_Retry
        and then S.Role = Role_Server
-       and then Used (D.Reasm) = 0;
+       and then Used (D.Reasm) = 0,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
    procedure Handle_Client_Hello_Retry
      (S      : in out Server_Session;
       D      : in out SPARKTLS.HS_Pool.HS_Data;
@@ -130,8 +138,9 @@ is
    with
      Pre  => S.Version = TLS_1_3 and then S.State = Wait_Client_Hello_Retry,
      Post =>
-       Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready);
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
 
    procedure Build_Hello_Retry_Request
      (S       : in out Session;
@@ -164,7 +173,10 @@ is
           and then S.Role = S.Role'Old
           and then S.Negotiated_Suite = S.Negotiated_Suite'Old
           and then Result = OK)
-       and then (if not Emitted then S.State = Error_State and then Result = Error_Alert);
+       and then (if not Emitted
+                 then S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result = Error_Alert);
 
    procedure Append_And_Encrypt_Server_HS_Fragmented
      (S         : in out Session;
@@ -186,7 +198,10 @@ is
           and then S.Role = S.Role'Old
           and then S.Negotiated_Suite = S.Negotiated_Suite'Old
           and then Result = OK)
-       and then (if not Emitted then S.State = Error_State and then Result = Error_Alert);
+       and then (if not Emitted
+                 then S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result = Error_Alert);
 
    --  Cfg is the Ready_Config VIEW of S.HC.Cfg, established once by
    --  Advance_Handshake's membership guard and passed BY COPY (passing
@@ -944,7 +959,11 @@ is
           S.State = S.State'Old
           and S.Role = S.Role'Old
           and S.Negotiated_Suite = S.Negotiated_Suite'Old)
-       and then (if Rejected then S.State = Error_State);
+       and then (if Rejected
+                 then
+                   S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result /= Plaintext_Ready);
 
    procedure Verify_PSK_Binder
      (S        : in out Session;
@@ -1249,7 +1268,11 @@ is
           and S.HC.Negotiated_Sig_Algo /= Scheme_None
           and Handshake.Sig_Algo_Compatible_With_Cert
                 (S.HC.Negotiated_Sig_Algo, Cfg.Local.Sign_Algo))
-       and then (if not Algo_OK then S.State = Error_State);
+       and then (if not Algo_OK
+                 then
+                   S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result /= Plaintext_Ready);
 
    procedure Negotiate_Sig_Algo
      (S       : in out Session;
@@ -1402,7 +1425,11 @@ is
         then
           Server_Active (S)
           and then S.State = S.State'Old
-          and then S.Negotiated_Suite = S.Negotiated_Suite'Old)
+          and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+        else
+          S.State = Error_State
+          and then not Has_Plaintext (S)
+          and then Result /= Plaintext_Ready)
    is
       --  Max: leaf + 8 intermediates, each up to 8 KB + 5 bytes overhead
       Cert_Buf : Byte_Seq (0 .. 9 * (Max_Cert_DER_Len + 5) + 10 + Max_OCSP_Response + 8);
@@ -1458,7 +1485,11 @@ is
         then
           Server_Active (S)
           and then S.State = S.State'Old
-          and then S.Negotiated_Suite = S.Negotiated_Suite'Old)
+          and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+        else
+          S.State = Error_State
+          and then not Has_Plaintext (S)
+          and then Result /= Plaintext_Ready)
    is
       --  Derived, not threaded: H_Len from the negotiated suite makes the
       --  width Pre of the chosen transcript hash discharge locally, as the
@@ -1526,8 +1557,12 @@ is
    --  no HRR was needed and the flight build continues.
    procedure Maybe_Send_HRR (S : in out Session; Handled : out Boolean; Result : out Action)
    with
-     Pre  => Server_Active (S),
-     Post => (if not Handled then Server_Active (S) and then S.State = S.State'Old)
+     Pre  => Server_Active (S) and then S.State not in Connected | Closing,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if not Handled then Server_Active (S) and then S.State = S.State'Old)
    is
       Need_HRR            : Boolean := False;
       HRR_Group           : Maybe_ECDHE_Group := Group_None;
@@ -1615,7 +1650,13 @@ is
       Emitted : out Boolean)
    with
      Pre  => Server_Active (S),
-     Post => (if Emitted then Server_Active (S) and then S.State = S.State'Old)
+     Post =>
+       (if Emitted
+        then Server_Active (S) and then S.State = S.State'Old
+        else
+          S.State = Error_State
+          and then not Has_Plaintext (S)
+          and then Result /= Plaintext_Ready)
    is
    begin
       case S.Negotiated_Suite is
@@ -1689,7 +1730,11 @@ is
      --  Flight_Suite snapshot and no callee's Pre reads S.Negotiated_Suite,
      --  so the equality was consumed by nothing (and was lost at
      --  Maybe_Send_HRR's boundary in the head).
-     Pre => Server_Active (S) and then Flight_Suite in TLS13_Suite
+     Pre  => Server_Active (S) and then Flight_Suite in TLS13_Suite,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
    is
    begin
       --  Build EncryptedExtensions (encrypted with server HS keys)
@@ -1818,10 +1863,14 @@ is
          Cfg    : in Ready_Config;
          Result : out Action)
       with
-        Pre =>
+        Pre  =>
           S.Role = Role_Server
           and then S.State in Wait_Client_Hello | Wait_Client_Hello_Retry
-          and then Used (D.Reasm) = 0
+          and then Used (D.Reasm) = 0,
+        Post =>
+          S.State not in Connected | Closing
+          and then (if S.State = Error_State
+                    then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
       is
          SH_Buf             : Byte_Seq (0 .. Handshake.TLS13.Max_Server_Hello - 1);
          SH_Len             : N32;
@@ -2170,7 +2219,11 @@ is
        and then Data'Last < N32'Last - 4
        and then Data'Last < Transcript_Capacity
        and then S.State = Wait_Client_Certificate,
-     Post => Used (D.Reasm) = Used (D.Reasm)'Old;
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then Used (D.Reasm) = Used (D.Reasm)'Old;
 
    procedure Handle_Client_Cert_13
      (S      : in out Session;
@@ -2236,8 +2289,13 @@ is
      Pre =>
        Data'First = 0
        and then Data'Last < Transcript_Capacity
+       and then S.State = Wait_Client_Cert_Verify
        and then X509.Spans_Valid (D.Peer_Leaf.Cert, D.Peer_Leaf.DER_Len - 1),
-     Post => Used (D.Reasm) = Used (D.Reasm)'Old;
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then Used (D.Reasm) = Used (D.Reasm)'Old;
 
    procedure Handle_Client_CertVerify_13
      (S       : in out Session;
@@ -2520,7 +2578,10 @@ is
           and then S.Role = Role_Server
           and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify | Wait_Client_Finished
           and then Used (D.Reasm) = 0,
-        Post => Used (D.Reasm) = 0
+        Post =>
+          Used (D.Reasm) = 0
+          and then Session_Security_Invariant (S)
+          and then (if S.State = Error_State then Result /= Plaintext_Ready)
       is
          Msg_Type : Maybe_HS_Msg;
          Msg_Len  : N32;
@@ -2597,6 +2658,8 @@ is
           and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify | Wait_Client_Finished,
         Post =>
           Pos <= Plain_Len
+          and then Session_Security_Invariant (S)
+          and then (if S.State = Error_State then Result /= Plaintext_Ready)
           and then (if Result = OK and then Pos < Plain_Len then Used (D.Reasm) = 0)
       is
       begin
@@ -2660,6 +2723,8 @@ is
         Post =>
           Pos > Pos'Old
           and then Pos <= Plain_Len
+          and then Session_Security_Invariant (S)
+          and then (if S.State = Error_State then Result /= Plaintext_Ready)
           and then (if Result = OK and then Pos < Plain_Len then Used (D.Reasm) = 0)
       is
       begin
@@ -2848,6 +2913,16 @@ is
                   return;
                end if;
 
+               pragma
+                 Assert_And_Cut
+                   (S.Role = Role_Server
+                    and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify
+                    and then Session_Security_Invariant (S)
+                    and then Plaintext'First = 0
+                    and then Plain_Len >= 1
+                    and then Plaintext'Last >= Plain_Len - 1
+                    and then Plain_Len <= Records.Max_Fragment + Max_Record_Overhead);
+
                declare
                   Plain_Len_Const : constant N32 := Plain_Len;
                   Pos             : N32 := 0;
@@ -2873,6 +2948,7 @@ is
                      pragma Loop_Invariant (Result = OK);
                      pragma Loop_Invariant (S.Role = Role_Server);
                      pragma Loop_Invariant (Used (D.Reasm) = 0);
+                     pragma Loop_Invariant (Session_Security_Invariant (S));
                      pragma Loop_Variant (Increases => Pos);
                      if S.State not in
                           Wait_Client_Certificate | Wait_Client_Cert_Verify | Wait_Client_Finished
@@ -3385,7 +3461,10 @@ is
           and then Len > 0
           and then Data'Last < N32'Last
           and then Len - 1 <= Data'Last,
-        Post => Used (D.Reasm) = 0
+        Post =>
+          Used (D.Reasm) = 0
+          and then Session_Security_Invariant (S)
+          and then (if S.State = Error_State then Result /= Plaintext_Ready)
       is
          Msg_Type : Maybe_HS_Msg;
          Msg_Len  : N32;
@@ -3781,7 +3860,13 @@ is
    ----------------------------------------------------------------------
 
    procedure Reset_Post_HS_Reasm (S : in out Session)
-   with Post => Post_HS_Reasm.Used (S.Post_HS) = 0;
+   with
+     Post =>
+       Post_HS_Reasm.Used (S.Post_HS) = 0
+       and then S.State = S.State'Old
+       and then Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and then Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and then Has_Plaintext (S) = Has_Plaintext (S)'Old;
 
    procedure Reset_Post_HS_Reasm (S : in out Session) is
    begin
@@ -3798,9 +3883,13 @@ is
       Suite  : in TLS13_Suite;
       Result : out Action)
    with
-     Pre =>
+     Pre  =>
        Msg'First = 0
-       and then S.App_Secret_Len in 32 | 48;
+       and then S.App_Secret_Len in 32 | 48
+       and then Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Process_Key_Update_Message
      (S      : in out Session;
@@ -3878,7 +3967,12 @@ is
 
    procedure Dispatch_Post_HS_Message
      (S : in out Session; Was_Key_Update : out Boolean; Result : out Action)
-   with Pre => Post_HS_Reasm.Has_Message (S.Post_HS), Post => Post_HS_Reasm.Used (S.Post_HS) = 0;
+   with
+     Pre  => Post_HS_Reasm.Has_Message (S.Post_HS) and then Session_Security_Invariant (S),
+     Post =>
+       Post_HS_Reasm.Used (S.Post_HS) = 0
+       and then Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Dispatch_Post_HS_Message
      (S : in out Session; Was_Key_Update : out Boolean; Result : out Action) is
@@ -3910,11 +4004,15 @@ is
    procedure Process_Post_HS_Handshake_Bytes
      (S : in out Session; Plaintext : in Byte_Seq; Plain_Len : in N32; Result : out Action)
    with
-     Pre =>
+     Pre  =>
        S.State in Connected | Closing
+       and then Session_Security_Invariant (S)
        and then Plaintext'First = 0
        and then Plaintext'Last < IO_Buffer_Capacity
-       and then Plain_Len <= N32 (Plaintext'Length);
+       and then Plain_Len <= N32 (Plaintext'Length),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Process_Post_HS_Handshake_Bytes
      (S : in out Session; Plaintext : in Byte_Seq; Plain_Len : in N32; Result : out Action)
@@ -3925,6 +4023,8 @@ is
 
       while Pos < Plain_Len loop
          pragma Loop_Invariant (Pos <= Plain_Len);
+         pragma Loop_Invariant (Result = OK);
+         pragma Loop_Invariant (Session_Security_Invariant (S));
 
          --  Same ADT idiom as the client twin: Wanted/Append derive all
          --  the old Len/Need bookkeeping; the phase flip is structural.
