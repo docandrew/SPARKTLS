@@ -54,8 +54,10 @@ is
      Post =>
        S.State = Error_State
        and then S.Last_Error = Err
+       and then not Has_Plaintext (S)
        and then Result in Has_Output | Error_Alert
        and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+       and then Used (D.Reasm) = Used (D.Reasm)'Old
    is
       A1, A2 : N32;
    begin
@@ -82,7 +84,12 @@ is
    --  of the client flight, and a duplicate would be a protocol
    --  violation per RFC 8446 D.4.
    procedure Send_App_Encrypted_Alert (S : in out Session; Err : Error_Code; Result : out Action)
-   with Post => S.State = Error_State and S.Last_Error = Err and Result in Has_Output | Error_Alert
+   with
+     Post =>
+       S.State = Error_State
+       and S.Last_Error = Err
+       and not Has_Plaintext (S)
+       and Result in Has_Output | Error_Alert
    is
       A : N32;
    begin
@@ -98,7 +105,10 @@ is
    end Send_App_Encrypted_Alert;
 
    --  Forward declarations for internal procedures
-   procedure Derive_Handshake_Keys (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data);
+   procedure Derive_Handshake_Keys (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data)
+   with
+     Pre  => Used (D.Reasm) = 0 and then S.State = Wait_Server_Hello,
+     Post => S.State = Wait_Server_Hello;
 
    --  RFC 8446 4.3.1 / RFC 7301: scan a TLS 1.3 EncryptedExtensions
    --  message for an application_layer_protocol_negotiation entry.
@@ -140,11 +150,16 @@ is
       Result  : out Action)
    with
      Post =>
-       (if Result = OK
-        then
-          S.State = S.State'Old
-          and then S.Negotiated_Suite = S.Negotiated_Suite'Old
-          and then Hash_Len (S.HC.Neg) = Hash_Len (S.HC.Neg'Old));
+       Used (D.Reasm) = Used (D.Reasm)'Old
+       and then (if S.State /= Error_State then S.Auth = S.Auth'Old)
+       and then (S.State = S.State'Old
+                 or else (S.State = Error_State and then not Has_Plaintext (S)))
+       and then
+         (if Result = OK
+          then
+            S.State = S.State'Old
+            and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+            and then Hash_Len (S.HC.Neg) = Hash_Len (S.HC.Neg'Old));
 
    procedure Derive_App_Keys_And_Send_Finished
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
@@ -152,8 +167,16 @@ is
      Pre =>
        S.State = Wait_Server_Finished
        and then S.Negotiated_Suite in TLS13_Suite
-       and then True,
-     Post => Result in Has_Output | Error_Alert;
+       and then S.Auth.Finished_Verified
+       and then Used (D.Reasm) = 0,
+     Post =>
+       Result in Has_Output | Error_Alert
+       and then S.State not in Connected | Closing
+       and then (if Result = Error_Alert then S.State = Error_State)
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if S.State = Client_Finished_Sent then S.Auth.Finished_Verified)
+       and then Used (D.Reasm) = 0;
 
    procedure Process_Handshake_Message
      (S      : in out Session;
@@ -162,13 +185,20 @@ is
       Result : out Action)
    with
      Pre =>
-       Data'First = 0
+       S.State not in Connected | Closing | Error_State
+       and then Data'First = 0
        and then Data'Length >= 4
        and then Data'Last < N32'Last - 4
        and then Data'Last < Transcript_Capacity
-       and then S.Negotiated_Suite in TLS13_Suite,
+       and then S.Negotiated_Suite in TLS13_Suite
+       and then Used (D.Reasm) = 0,
      Post =>
        Result in OK | Has_Output | Error_Alert
+       and then Used (D.Reasm) = 0
+       and then S.State not in Connected | Closing
+       and then (if Result = Error_Alert then S.State = Error_State)
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
        and then (if Result = OK
                    and then S.State in
                               Wait_Encrypted_Extensions
@@ -181,16 +211,32 @@ is
    procedure Process_Encrypted_Handshake
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
    with
-     Pre =>
-       S.Negotiated_Suite in TLS13_Suite;
+     Pre  =>
+       S.Negotiated_Suite in TLS13_Suite
+       and then S.State in
+                  Wait_Encrypted_Extensions
+                  | Wait_Certificate_Request
+                  | Wait_Certificate
+                  | Wait_Certificate_Verify
+                  | Wait_Server_Finished,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
    procedure Handle_Encrypted_App_Data
      (S      : in out Session;
       D      : in out SPARKTLS.HS_Pool.HS_Data;
       Rec    : in Records.Parse_Result;
       Result : out Action)
    with
-     Pre =>
+     Pre  =>
        S.Negotiated_Suite in TLS13_Suite
+       and then S.State in
+                  Wait_Encrypted_Extensions
+                  | Wait_Certificate_Request
+                  | Wait_Certificate
+                  | Wait_Certificate_Verify
+                  | Wait_Server_Finished
        and then Rec.OK
        and then Rec.Content = Records.Content_Application_Data
        and then Rec.Fragment_Pos = Records.Record_Header_Size
@@ -199,7 +245,11 @@ is
        and then Rec.Record_Len = Rec.Fragment_Pos + Rec.Fragment_Len
        and then S.Input.Read_Pos <= N32'Last - Rec.Record_Len
        and then S.Input.Read_Pos + Rec.Record_Len <= S.Input.Write_Pos
-       and then S.Input.Read_Pos + Rec.Record_Len <= IO_Buffer_Capacity;
+       and then S.Input.Read_Pos + Rec.Record_Len <= IO_Buffer_Capacity,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
    procedure Process_Decrypted_Handshake_Bytes
      (S         : in out Session;
       D         : in out SPARKTLS.HS_Pool.HS_Data;
@@ -207,11 +257,22 @@ is
       Plain_Len : in N32;
       Result    : out Action)
    with
-     Pre =>
+     Pre  =>
        S.Negotiated_Suite in TLS13_Suite
+       and then S.State in
+                  Wait_Encrypted_Extensions
+                  | Wait_Certificate_Request
+                  | Wait_Certificate
+                  | Wait_Certificate_Verify
+                  | Wait_Server_Finished
        and then Plaintext'First = 0
        and then Plaintext'Last < IO_Buffer_Capacity
-       and then Plain_Len <= N32 (Plaintext'Length);
+       and then Plain_Len <= N32 (Plaintext'Length),
+     Post =>
+       (if S.State = Client_Finished_Sent then Used (D.Reasm) = 0)
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
 
    procedure Dispatch_Decrypted_HS_Message
      (S      : in out Session;
@@ -220,20 +281,27 @@ is
       Result : out Action)
    with
      Pre =>
-       Msg'First = 0
+       S.State not in Connected | Closing | Error_State
+       and then Msg'First = 0
        and then Msg'Length >= 4
        and then Msg'Last < N32'Last - 4
        and then Msg'Last < Transcript_Capacity
-       and then S.Negotiated_Suite in TLS13_Suite,
+       and then S.Negotiated_Suite in TLS13_Suite
+       and then Used (D.Reasm) = 0,
      Post =>
-       (if Result = OK
-          and then S.State in
-                     Wait_Encrypted_Extensions
-                     | Wait_Certificate_Request
-                     | Wait_Certificate
-                     | Wait_Certificate_Verify
-                     | Wait_Server_Finished
-        then S.Negotiated_Suite in TLS13_Suite)
+       Used (D.Reasm) = 0
+       and then S.State not in Connected | Closing
+       and then (if Result = Error_Alert then S.State = Error_State)
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if Result = OK
+                   and then S.State in
+                              Wait_Encrypted_Extensions
+                              | Wait_Certificate_Request
+                              | Wait_Certificate
+                              | Wait_Certificate_Verify
+                              | Wait_Server_Finished
+                 then S.Negotiated_Suite in TLS13_Suite)
        and then Result in OK | Has_Output | Error_Alert;
 
    procedure Continue_Decrypted_HS_Reassembly
@@ -246,11 +314,22 @@ is
    with
      Pre =>
        S.Negotiated_Suite in TLS13_Suite
+       and then S.State in
+                  Wait_Encrypted_Extensions
+                  | Wait_Certificate_Request
+                  | Wait_Certificate
+                  | Wait_Certificate_Verify
+                  | Wait_Server_Finished
        and then Plaintext'First = 0
        and then Plaintext'Last < IO_Buffer_Capacity
        and then Plain_Len <= N32 (Plaintext'Length),
      Post =>
        Pos <= Plain_Len
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if S.State = Client_Finished_Sent then Used (D.Reasm) = 0)
+       and then (if Result = OK and then Pos < Plain_Len then Used (D.Reasm) = 0)
        and then (if Result = OK
                    and then S.State in
                               Wait_Encrypted_Extensions
@@ -282,12 +361,17 @@ is
       Result    : out Action)
    with
      Pre =>
-       S.Negotiated_Suite in TLS13_Suite
+       S.State not in Connected | Closing | Error_State
+       and then S.Negotiated_Suite in TLS13_Suite
        and then Plain_Len <= N32'Last
        and then Pos <= Plain_Len
        and then Has_Message (D.Reasm),
      Post =>
        Pos <= Plain_Len
+       and then Used (D.Reasm) = 0
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
        and then (if Result = OK
                    and then S.State in
                               Wait_Encrypted_Extensions
@@ -307,12 +391,24 @@ is
    with
      Pre =>
        S.Negotiated_Suite in TLS13_Suite
+       and then S.State in
+                  Wait_Encrypted_Extensions
+                  | Wait_Certificate_Request
+                  | Wait_Certificate
+                  | Wait_Certificate_Verify
+                  | Wait_Server_Finished
        and then Plaintext'First = 0
        and then Plaintext'Last < IO_Buffer_Capacity
        and then Plain_Len <= N32 (Plaintext'Length)
-       and then Pos <= Plain_Len,
+       and then Pos <= Plain_Len
+       and then (if Pos < Plain_Len then Used (D.Reasm) = 0),
      Post =>
        Pos <= Plain_Len
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if S.State = Client_Finished_Sent
+                 then Pos = Plain_Len and then Used (D.Reasm) = 0)
        and then (if Result = OK
                    and then S.State in
                               Wait_Encrypted_Extensions
@@ -339,6 +435,7 @@ is
                   | Wait_Certificate_Verify
                   | Wait_Server_Finished
        and then S.Negotiated_Suite in TLS13_Suite
+       and then Used (D.Reasm) = 0
        and then Plaintext'First = 0
        and then Plaintext'Last < IO_Buffer_Capacity
        and then Plain_Len <= N32 (Plaintext'Length)
@@ -346,6 +443,12 @@ is
        and then Pos + 4 <= Plain_Len,
      Post =>
        Pos <= Plain_Len
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if S.State = Client_Finished_Sent
+                 then Pos = Plain_Len and then Used (D.Reasm) = 0)
+       and then (if Result = OK and then Pos < Plain_Len then Used (D.Reasm) = 0)
        and then (if Result = OK
                    and then S.State in
                               Wait_Encrypted_Extensions
@@ -360,8 +463,11 @@ is
    procedure Handle_Connected_App_Record
      (S : in out Session; Rec : in Records.Parse_Result; Result : out Action)
    with
-     Pre =>
-       S.App_Data_Len <= Max_Record_Plaintext
+     Pre  =>
+       S.State in Connected | Closing
+       and then Auth_Invariant (S)
+       and then Policy_Invariant (S)
+       and then S.App_Data_Len <= Max_Record_Plaintext
        and then S.Warning_Alerts_Recvd <= Max_Warning_Alerts
        and then S.Empty_Records_Recvd <= Max_Empty_Records
        and then Rec.OK
@@ -371,7 +477,10 @@ is
        and then Rec.Fragment_Pos = Records.Record_Header_Size
        and then Rec.Record_Len >= Rec.Fragment_Pos
        and then Rec.Fragment_Len = Rec.Record_Len - Rec.Fragment_Pos
-       and then Rec.Record_Len <= Available (S.Input);
+       and then Rec.Record_Len <= Available (S.Input),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
    procedure Set_Traffic_Keys
      (TK : out Traffic_Keys; Secret : in Bytes_48; Suite : in Supported_Suite)
    with Post => TK.Counter = 0 and then TK.Suite = Suite;
@@ -608,7 +717,14 @@ is
        and then S.Negotiated_Suite in TLS13_Suite,
      Post =>
        (if Result = OK then S.Negotiated_Suite in TLS13_Suite)
-       and then Result in OK | Has_Output | Error_Alert;
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if Result = OK and then S.State = Wait_Server_Finished
+                 then S.Auth.PSK_Resumed)
+       and then (if Result = Error_Alert then S.State = Error_State)
+       and then Result in OK | Has_Output | Error_Alert
+       and then Used (D.Reasm) = Used (D.Reasm)'Old;
 
    procedure Handle_EE_13
      (S      : in out Session;
@@ -650,6 +766,7 @@ is
       end;
 
       if S.HC.Using_PSK then
+         S.Auth.PSK_Resumed := True;
          Set_State (S, Wait_Server_Finished);
       else
          Set_State (S, Wait_Certificate);
@@ -670,7 +787,8 @@ is
      --  establishes them for every arm. They bound Body_Len for Borrow_Read and
      --  Initialize (Written_Last) and keep Data'First + 4 in range.
      Pre =>
-       Data'First = 0
+       S.State not in Connected | Closing | Error_State
+       and then Data'First = 0
        and then Data'Length >= 4
        and then Data'Last < N32'Last - 4
        and then Data'Length <= Transcript_Capacity,
@@ -678,9 +796,14 @@ is
      --  alert (Send_HS_Encrypted_Alert publishes Has_Output | Error_Alert).
      Post =>
        Result in OK | Has_Output | Error_Alert
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if Result = Error_Alert then S.State = Error_State)
        --  Frame: the suite is never written here (the alert helper pins it), so
        --  the dispatcher keeps its TLS13_Suite fact across this arm.
        and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+       and then Used (D.Reasm) = Used (D.Reasm)'Old
    is
       package CR_M   renames RFLX.TLS_Handshake.Certificate_Request;
       package CR_Seq renames RFLX.TLS_Handshake.CR_Extensions;
@@ -1032,7 +1155,13 @@ is
      Post =>
        S.Negotiated_Suite = S.Negotiated_Suite'Old
        and then Result in OK | Error_Alert
-       and then (if Result = OK then S.State = S.State'Old and S.Client_App = S.Client_App'Old
+       and then (if Result = OK
+                 then
+                   S.State = S.State'Old
+                   and then S.Client_App = S.Client_App'Old
+                   and then S.HC.Cfg.Trust /= null
+                   and then Verdict.Anchor_Index < S.HC.Cfg.Trust.Root_Count
+                   and then S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).Present
                  else S.State = Error_State);
 
    procedure Check_Revocation_13
@@ -1104,13 +1233,23 @@ is
         then
           S.Client_App = S.Client_App'Old
           and then S.Negotiated_Suite in TLS13_Suite)
-       and then Result in OK | Has_Output | Error_Alert;
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if Result = Error_Alert then S.State = Error_State)
+       and then Result in OK | Has_Output | Error_Alert
+       and then Used (D.Reasm) = Used (D.Reasm)'Old;
 
    procedure Handle_Cert_13
      (S      : in out Session;
       D      : in out SPARKTLS.HS_Pool.HS_Data;
       Data   : in Byte_Seq;
-      Result : out Action) is
+      Result : out Action)
+   is
+      Saved_Client_App : constant Traffic_Keys := S.Client_App
+      with Ghost;
+      Saved_Reasm_Used : constant HS_Msg_Len := Used (D.Reasm)
+      with Ghost;
    begin
       Result := OK;
       if S.HC.Using_PSK then
@@ -1242,6 +1381,13 @@ is
          S.HC.Peer_PQ_Auth := PQ_Auth_None;
       end if;
 
+      pragma Assert_And_Cut
+        (Result = OK
+         and then S.Client_App = Saved_Client_App
+         and then S.Negotiated_Suite in TLS13_Suite
+         and then S.State = Wait_Certificate
+         and then Used (D.Reasm) = Saved_Reasm_Used);
+
       if not S.HC.Cfg.Skip_Verify and then D.Peer_Leaf.Present then
          if S.HC.Cfg.Trust = null or else S.HC.Cfg.Get_Time = null then
             Send_HS_Encrypted_Alert (S, D, Bad_Certificate, Result);
@@ -1339,9 +1485,16 @@ is
             else
                S.HC.Peer_PQ_Auth := PQ_Auth_None;
             end if;
+            S.Auth.Cert_Chain_Verified := True;
          end;
       end if;
 
+      pragma Assert_And_Cut
+        (Result = OK
+         and then S.Client_App = Saved_Client_App
+         and then S.Negotiated_Suite in TLS13_Suite
+         and then S.State = Wait_Certificate
+         and then Used (D.Reasm) = Saved_Reasm_Used);
       Set_State (S, Wait_Certificate_Verify);
    end Handle_Cert_13;
 
@@ -1377,7 +1530,15 @@ is
                      Suite_AES_128_GCM_SHA256
                      | Suite_AES_256_GCM_SHA384
                      | Suite_CHACHA20_POLY1305_SHA256)
-       and then Result in OK | Has_Output | Error_Alert;
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if Result = OK and then S.State = Wait_Server_Finished
+                 then S.Auth.Cert_Verify_Valid
+                   and then S.Negotiated_Sig_Scheme /= Scheme_None)
+       and then (if Result = Error_Alert then S.State = Error_State)
+       and then Result in OK | Has_Output | Error_Alert
+       and then Used (D.Reasm) = Used (D.Reasm)'Old;
 
    procedure Handle_CV_13
      (S       : in out Session;
@@ -1496,6 +1657,7 @@ is
                            return;
                         end if;
                         S.Negotiated_Sig_Scheme := Sig_Scheme;
+                        S.Auth.Cert_Verify_Valid := True;
                         if not Is_PQ_Sig_Scheme (Sig_Scheme) then
                            S.HC.Peer_PQ_Auth := PQ_Auth_None;
                         end if;
@@ -1534,12 +1696,19 @@ is
                   Suite_AES_128_GCM_SHA256
                   | Suite_AES_256_GCM_SHA384
                   | Suite_CHACHA20_POLY1305_SHA256
-       and then True,
+       and then Used (D.Reasm) = 0,
      --  Handle_Finished installs the app traffic secret via
      --  Derive_App_Keys_And_Send_Finished, so S.Client_App is
      --  replaced (not pinned to 'Old). Nonce headroom is guaranteed
      --  because the new key starts with Counter = 0.
-     Post => Result in Has_Output | Error_Alert and then Result in Has_Output | Error_Alert;
+     Post =>
+       Result in Has_Output | Error_Alert
+       and then S.State not in Connected | Closing
+       and then (if Result = Error_Alert then S.State = Error_State)
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if S.State = Client_Finished_Sent then S.Auth.Finished_Verified)
+       and then Used (D.Reasm) = 0;
 
    procedure Handle_Finished_13
      (S       : in out Session;
@@ -1606,6 +1775,7 @@ is
          end if;
       end;
 
+      S.Auth.Finished_Verified := True;
       Derive_App_Keys_And_Send_Finished (S, D, Result);
    end Handle_Finished_13;
 
@@ -1893,7 +2063,13 @@ is
       Result          : out Action)
    with
      Pre => S.Negotiated_Suite = Suite_AES_256_GCM_SHA384,
-     Post => Result in OK | Error_Alert;
+     Post =>
+       Result in OK | Error_Alert
+       and then (if S.State /= Error_State then S.Auth = S.Auth'Old)
+       and then (if Result = Error_Alert
+                 then S.State = Error_State and then not Has_Plaintext (S)
+                 else S.State = S.State'Old)
+       and then Used (D.Reasm) = Used (D.Reasm)'Old;
 
    procedure Build_Client_Finished_384
      (S               : in out Session;
@@ -1973,7 +2149,13 @@ is
       Result          : out Action)
    with
      Pre => S.Negotiated_Suite in Suite_AES_128_GCM_SHA256 | Suite_CHACHA20_POLY1305_SHA256,
-     Post => Result in OK | Error_Alert;
+     Post =>
+       Result in OK | Error_Alert
+       and then (if S.State /= Error_State then S.Auth = S.Auth'Old)
+       and then (if Result = Error_Alert
+                 then S.State = Error_State and then not Has_Plaintext (S)
+                 else S.State = S.State'Old)
+       and then Used (D.Reasm) = Used (D.Reasm)'Old;
 
    procedure Build_Client_Finished_256
      (S               : in out Session;
@@ -2057,8 +2239,18 @@ is
       procedure Flight
         (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
       with
-        Pre  => S.Negotiated_Suite in TLS13_Suite,
-        Post => Result in Has_Output | Error_Alert
+        Pre  =>
+          S.State = Wait_Server_Finished
+          and then S.Negotiated_Suite in TLS13_Suite
+          and then Used (D.Reasm) = 0,
+        Post =>
+          Result in Has_Output | Error_Alert
+          and then S.State not in Connected | Closing
+          and then (if Result = Error_Alert then S.State = Error_State)
+          and then (if S.State = Error_State
+                    then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+          and then (if S.State /= Error_State then S.Auth = S.Auth'Old)
+          and then Used (D.Reasm) = 0
       is
          Cert_Result     : Action;
          --  Atomic flight assembly: client mTLS flight is
@@ -2587,6 +2779,7 @@ is
              (Pos >= 0
                 and then Pos + 4 <= Plain_Len
                 and then Result = OK
+                and then Used (D.Reasm) = 0
                 and then Plain_Len <= N32 (Plaintext'Length)
                 and then Plaintext'First = 0
                 and then Plaintext'Last < IO_Buffer_Capacity
@@ -2623,6 +2816,15 @@ is
             return;
          end if;
 
+         --  RFC 8446 5.1: if a fragmented Server Finished completed inside
+         --  Continue_Decrypted_HS_Reassembly and moved us to Client_Finished_Sent
+         --  (switching to app keys), any trailing bytes in this record span the
+         --  key change and MUST be rejected with unexpected_message.
+         if S.State = Client_Finished_Sent and then Pos < Plain_Len then
+            Send_App_Encrypted_Alert (S, Unexpected_Message, Result);
+            return;
+         end if;
+
          if Result = OK
            and then S.State in
                       Wait_Encrypted_Extensions
@@ -2648,6 +2850,13 @@ is
             Reset (D.Reasm);
             Append (D.Reasm, Plaintext (Pos .. Plain_Len - 1));
          end if;
+
+         --  RFC 8446 5.1: transitioning to Client_Finished_Sent (app keys)
+         --  must leave zero trailing bytes in the record and zero buffered
+         --  bytes in D.Reasm.
+         pragma Assert
+           (if S.State = Client_Finished_Sent
+            then Pos = Plain_Len and then Used (D.Reasm) = 0);
       end;
    end Process_Decrypted_Handshake_Bytes;
 
@@ -2718,7 +2927,13 @@ is
          --  handshake messages, or a single message may span
          --  multiple records; the reassembly buffer handles both.
          if Inner_Type = 16#16# then
-            Process_Decrypted_Handshake_Bytes (S, D, Plaintext, Plain_Len, Result);
+            if Plain_Len = 0 then
+               --  RFC 8446 5.1 / 5.4: zero-length Handshake fragment MUST be
+               --  rejected with unexpected_message.
+               Send_HS_Encrypted_Alert (S, D, Unexpected_Message, Result);
+            else
+               Process_Decrypted_Handshake_Bytes (S, D, Plaintext, Plain_Len, Result);
+            end if;
          elsif Inner_Type = 16#15# then
             --  Alert
             Enter_Error_State (S, Unexpected_Message);
@@ -2802,10 +3017,14 @@ is
                  Rec.Fragment_Len = 1 and then S.Input.Storage (Ix (CCS_Pos)) = 16#01#;
             begin
                S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-               if CCS_OK and then not S.HC.CCS_Received then
+               if CCS_OK
+                 and then not S.HC.CCS_Received
+                 and then Used (D.Reasm) = 0
+               then
                   S.HC.CCS_Received := True;
                   Result := OK;
                else
+                  Reset (D.Reasm);
                   Send_HS_Encrypted_Alert (S, D, Unexpected_Message, Result);
                end if;
             end;
@@ -2838,10 +3057,13 @@ is
        and then Plain_Len <= Max_Record_Plaintext
        and then Plain_Len <= N32 (Plaintext'Length)
        --  Header present: Message_Length's Post gives the caller >= 4.
-       and then Plain_Len >= 4,
+       and then Plain_Len >= 4
+       and then Session_Security_Invariant (S),
      Post =>
-       (if Result = OK
-        then S.State = S.State'Old and then Post_HS_Reasm."=" (S.Post_HS, S.Post_HS'Old));
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       and then (if Result = OK
+                 then S.State = S.State'Old and then Post_HS_Reasm."=" (S.Post_HS, S.Post_HS'Old));
 
    procedure Process_NST_Message
      (S : in out Session; Plaintext : in Byte_Seq; Plain_Len : in N32; Result : out Action)
@@ -3080,7 +3302,10 @@ is
      Post =>
        Post_HS_Reasm.Used (S.Post_HS) = 0
        and then S.State = S.State'Old
-       and then S.Client_App = S.Client_App'Old;
+       and then S.Client_App = S.Client_App'Old
+       and then Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and then Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and then Has_Plaintext (S) = Has_Plaintext (S)'Old;
 
    procedure Reset_Post_HS_Reasm (S : in out Session) is
    begin
@@ -3089,7 +3314,12 @@ is
 
    procedure Dispatch_Post_HS_Message
      (S : in out Session; Was_Key_Update : out Boolean; Result : out Action)
-   with Pre => Post_HS_Reasm.Has_Message (S.Post_HS), Post => Post_HS_Reasm.Used (S.Post_HS) = 0;
+   with
+     Pre  => Post_HS_Reasm.Has_Message (S.Post_HS) and then Session_Security_Invariant (S),
+     Post =>
+       Post_HS_Reasm.Used (S.Post_HS) = 0
+       and then Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    --  RFC 8446 4.6.3. A KeyUpdate from the peer rotates the peer's WRITE
    --  key, which is our READ key -- for a client that is S.Server_App. If
@@ -3098,13 +3328,17 @@ is
    --  record.
    procedure Process_Key_Update_Message (S : in out Session; Msg : in Byte_Seq; Result : out Action)
    with
-     Pre =>
+     Pre  =>
        Msg'First = 0
        and then S.App_Secret_Len in 32 | 48
+       and then Session_Security_Invariant (S)
        and then S.Negotiated_Suite in
                   Suite_AES_128_GCM_SHA256
                   | Suite_AES_256_GCM_SHA384
-                  | Suite_CHACHA20_POLY1305_SHA256;
+                  | Suite_CHACHA20_POLY1305_SHA256,
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Process_Key_Update_Message (S : in out Session; Msg : in Byte_Seq; Result : out Action)
    is
@@ -3220,11 +3454,15 @@ is
    procedure Process_Post_HS_Handshake_Bytes
      (S : in out Session; Plaintext : in Byte_Seq; Plain_Len : in N32; Result : out Action)
    with
-     Pre =>
+     Pre  =>
        Plaintext'First = 0
        and then Plaintext'Last < IO_Buffer_Capacity
        and then Plain_Len <= Max_Record_Plaintext
-       and then Plain_Len <= N32 (Plaintext'Length);
+       and then Plain_Len <= N32 (Plaintext'Length)
+       and then Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
    --  No Post_HS conjuncts: the Len/Need relation is
    --  STRUCTURAL inside Post_HS_Reasm.Buffer (#90 carve).
 
@@ -3237,7 +3475,9 @@ is
 
       while Pos < Plain_Len loop
          pragma Loop_Invariant (Pos <= Plain_Len);
+         pragma Loop_Invariant (Result = OK);
          pragma Loop_Invariant (Plain_Len <= Max_Record_Plaintext);
+         pragma Loop_Invariant (Session_Security_Invariant (S));
 
          --  The ADT derives everything the old Len/Need bookkeeping
          --  tracked: Wanted is header-remainder or body-remainder, and
@@ -3467,13 +3707,11 @@ is
                   --  user_canceled, fatal-decode_error every other
                   --  warning, and fatal too-many-warnings on the 5th.
                   if Plaintext (1) = 90 then
-                     --  user_canceled  tolerate, with cap.
-                     --  Check BEFORE incrementing: the counter then never exceeds the
-                     --  cap, so the bound holds BY CONSTRUCTION rather than being
-                     --  asserted. Behaviour is identical (the same alert/record
-                     --  triggers the error either way) and it is what makes the
-                     --  narrowed field subtype and its AoRTE check provable.
-                     if S.Warning_Alerts_Recvd >= Max_Warning_Alerts then
+                     --  RFC 8446 5.1: alerts must not interleave a fragmented
+                     --  post-handshake message.
+                     if Post_HS_Reasm.Used (S.Post_HS) > 0 then
+                        Send_App_Encrypted_Alert (S, Unexpected_Message, Result);
+                     elsif S.Warning_Alerts_Recvd >= Max_Warning_Alerts then
                         Send_App_Encrypted_Alert (S, Decode_Error, Result);
                      else
                         S.Warning_Alerts_Recvd := S.Warning_Alerts_Recvd + 1;
@@ -3616,7 +3854,14 @@ is
          when Client_Finished_Sent =>
             if Output_Pending (S) > 0 then
                Result := Has_Output;
+            elsif Used (D.Reasm) /= 0 then
+               --  Defensive epoch-boundary guard: Connected requires empty
+               --  handshake reassembly buffer (RFC 8446 5.1).
+               Reset (D.Reasm);
+               Enter_Error_State (S, Internal_Error);
+               Result := Error_Alert;
             else
+               pragma Assert (Used (D.Reasm) = 0);
                --  Derive the resumption master secret before HC is freed.
                case S.Negotiated_Suite is
                   when Suite_AES_256_GCM_SHA384 =>
@@ -3649,8 +3894,19 @@ is
                      pragma Assert (False);
                end case;
 
-               Set_State (S, Connected);
-               Result := Handshake_Done;
+               S.Use_EMS := False;
+               S.Negotiated_Group :=
+                 (if S.HC.KE.Negotiated then S.HC.KE.Curve else Group_None);
+               declare
+                  Connected_OK : Boolean;
+               begin
+                  Commit_Connected_State (S, Connected_OK);
+                  if Connected_OK then
+                     Result := Handshake_Done;
+                  else
+                     Result := Error_Alert;
+                  end if;
+               end;
             end if;
 
          when others =>

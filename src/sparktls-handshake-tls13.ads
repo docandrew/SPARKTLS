@@ -5,6 +5,7 @@ with SPARKTLS.HS_Pool;
 with SPARKTLS.Records;
 with SPARKTLS.Handshake.Server_Msgs;
 with SPARKTLS.Handshake.Certs;
+with SPARKTLS_Reassembly;
 
 --  TLS 1.3-specific handshake messages (RFC 8446 Section 4).
 package SPARKTLS.Handshake.TLS13
@@ -131,7 +132,8 @@ is
                    and then SPARKTLS.Handshake.Server_Msgs.Local_Config_Valid (HC.Cfg.Local'Old)
                  then
                    HC.Cfg.Local /= null
-                   and then SPARKTLS.Handshake.Server_Msgs.Local_Config_Valid (HC.Cfg.Local));
+                   and then SPARKTLS.Handshake.Server_Msgs.Local_Config_Valid (HC.Cfg.Local))
+       and then SPARKTLS_Reassembly.Used (D.Reasm) = SPARKTLS_Reassembly.Used (D.Reasm)'Old;
    --  RFC 8446 Section 4.1.3: ServerHello with key_share and
    --  supported_versions extensions. The suite type makes the TLS 1.3
    --  ownership explicit without a separate membership precondition.

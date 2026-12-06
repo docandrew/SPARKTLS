@@ -52,7 +52,9 @@ is
      --  than stated as a Post: the conjunct sits at the prover budget edge
      --  (proved in one full run, failed in the next) and contracts do not
      --  execute in shipped builds. Same treatment as the client twin.
-     Post => Configure'Result.Role = Role_Server;
+     Post =>
+       Configure'Result.Role = Role_Server
+       and Session_Security_Invariant (Configure'Result);
 
    --  Select_Identity: optional SNI-based identity selector
    --  (RFC 6066 3 / RFC 8446 4.4.2.4). When non-null and the client
@@ -94,7 +96,11 @@ is
      --  Role (S) = Role_Server was deleted from this Pre 2026-08-20: the
      --  Server_Session subtype constrains the discriminant, so it is now
      --  UNSTATEABLE rather than merely required.
-   with Pre => State (S) /= Idle;
+   with
+     Pre  => State (S) /= Idle and Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and (if State (S) = Error_State then Result /= Plaintext_Ready);
 
    --  RFC 8446 6.1: Send a close_notify alert.
    --  Transitions to Closing state.
@@ -113,7 +119,8 @@ is
        --  conjunct would wrongly reject a TLS 1.3 session sitting
        --  at the cap awaiting rotation, now that the counter is
        --  the shared channel counter.
-       and not Write_Limit_Reached (S),
+       and not Write_Limit_Reached (S)
+       and Session_Security_Invariant (S),
      --  RFC 8446 6.1: from Connected or Closing, Close_Notify leaves the
      --  session Closing. Documented rather than stated as a Post: the
      --  conjunct exhausts the provers and no SPARK caller consumes it.
@@ -124,7 +131,8 @@ is
          --  'Old in such a position. S'Old is not the escape hatch:
          --  Session is a deep type, so it introduces aliasing and SPARK
          --  RM 3.10(13) rejects it -- which aborted proof round 26.
-         (State (S)'Old in Connected | Closing or State (S) = State (S)'Old);
+         (State (S)'Old in Connected | Closing or State (S) = State (S)'Old)
+         and Session_Security_Invariant (S);
 
    --  True if a client certificate was received (mutual TLS).
    --

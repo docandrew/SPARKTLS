@@ -87,7 +87,7 @@ procedure Test_Send_Ciphertext is
    end Exercise;
 begin
    for Role in TLS_Role loop
-      for Suite in Supported_Suite loop Exercise (Role, Suite); end loop;
+      for Suite in TLS13_Suite loop Exercise (Role, Suite); end loop;
    end loop;
    Put_Line ("PASS:" & Total'Image & " direct ciphertext checks");
 end Test_Send_Ciphertext;

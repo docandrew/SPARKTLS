@@ -2144,6 +2144,9 @@ is
       Ext_Malformed           : Boolean := False;
       Saved_Client_HS_Counter : constant Unsigned_64 := HC.Client_HS.Counter
       with Ghost;
+      Saved_Reasm_Used        : constant SPARKTLS_Reassembly.HS_Msg_Len :=
+        SPARKTLS_Reassembly.Used (D.Reasm)
+      with Ghost;
    begin
       D.Peer_Leaf.Present := False;
       D.Peer_Leaf.DER_Len := 0;
@@ -2221,6 +2224,7 @@ is
                   pragma Loop_Invariant (C13_Entries.Has_Buffer (Entries_Ctx));
                   pragma Loop_Invariant (C13_Entries.Valid (Entries_Ctx));
                   pragma Loop_Invariant (HC.Client_HS.Counter = Saved_Client_HS_Counter);
+                  pragma Loop_Invariant (SPARKTLS_Reassembly.Used (D.Reasm) = Saved_Reasm_Used);
                   pragma Loop_Invariant (Hash_Len (HC.Neg) = Hash_Len (HC.Neg)'Loop_Entry);
                   pragma
                     Loop_Invariant (if HC.Cfg.Local'Loop_Entry /= null then HC.Cfg.Local /= null);

@@ -55,7 +55,14 @@ is
      (S      : in out Server_Session;
       D      : in out SPARKTLS.HS_Pool.HS_Data;
       Result : out Action)
-   with Pre => S.Version = TLS_1_2;
+   with
+     Pre  =>
+       S.Version = TLS_1_2
+       and then S.State not in Connected | Closing | Closed | Error_State | Idle
+       and then Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    --  Build the TLS 1.2 server flight:
    --  ServerHello + Certificate + ServerKeyExchange + ServerHelloDone
@@ -66,7 +73,7 @@ is
    procedure Build_Server_Flight_12
      (S : in out Server_Session; Cfg : in Ready_Config; Result : out Action)
    with
-     Pre =>
+     Pre  =>
        S.Version
        = TLS_1_2
          --  Server-side state on entry. Client_Hello_Sent (the
@@ -75,12 +82,22 @@ is
          --  Client_Hello_Sent is Wait_Server_Hello, which would
          --  conflict with the final Set_State (Server_Hello_Sent).
        and then S.State = Wait_Client_Hello
-       and then S.Role = Role_Server;
+       and then S.Role = Role_Server,
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    --  Process records in Connected state for TLS 1.2.
    --  Decrypts incoming records using TLS 1.2 GCM (explicit nonce).
    --  Dispatches on inner content type (0x17=app data, 0x15=alert).
    procedure Process_Connected_12 (S : in out Session; Result : out Action)
-   with Pre => S.State in Connected | Closing;
+   with
+     Pre  =>
+       S.State in Connected | Closing
+       and then Auth_Invariant (S)
+       and then Policy_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
 end SPARKTLS.Server.TLS12;

@@ -295,8 +295,16 @@ is
       Data : in Byte_Seq;
       OK   : out Boolean)
    with
-     Pre => Data'First = 0 and then Data'Last in 9 .. Max_Server_Key_Exchange - 1,
-     Post => (if OK then HC.KE.Negotiated);
+     Pre  => Data'First = 0 and then Data'Last in 9 .. Max_Server_Key_Exchange - 1,
+     Post =>
+       (if OK
+        then HC.KE.Negotiated
+          and then HC.Negotiated_Sig_Algo /= Scheme_None
+          and then (if HC.Cfg.Verify_Sig_Algo_Count > 0
+                    then Sig_Scheme_In_List
+                           (HC.Negotiated_Sig_Algo,
+                            HC.Cfg.Verify_Sig_Algos,
+                            HC.Cfg.Verify_Sig_Algo_Count)));
 
    --  RFC 8422 5.7: Parse ClientKeyExchange.
    --

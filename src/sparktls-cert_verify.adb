@@ -22,9 +22,6 @@ is
    use type X509.N32;
    use type X509.Algorithm_ID;
 
-   function Is_PQ_X509_Algo (A : X509.Algorithm_ID) return Boolean
-   is (A in X509.Algo_ML_DSA_44 | X509.Algo_ML_DSA_65 | X509.Algo_ML_DSA_87);
-
    Max_Stack_Ed25519_Bytes : constant := 512 * 1024;
    Max_Stack_MLDSA_Bytes   : constant := 1_048_576;
 
@@ -1107,13 +1104,6 @@ is
    --  Validate one link in the chain
    ----------------------------------------------------------------------------
 
-   --  Validation_Purpose as the X509 EKU check wants it.
-   function EKU_Purpose_Of (P : Validation_Purpose) return X509.EKU_Purpose is
-     (case P is
-        when Purpose_Server => X509.EKU_Server_Auth,
-        when Purpose_Client => X509.EKU_Client_Auth,
-        when Purpose_Any    => X509.EKU_Any_Purpose);
-
    function Validate_Link
      (Cert_DER         : X509.Byte_Seq;
       Cert             : X509.Certificate;
@@ -2062,6 +2052,96 @@ is
    --  Chain building and validation
    ----------------------------------------------------------------------------
 
+   function Valid_Anchor_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy) return Boolean
+   is (E.Present
+       and then X509.Is_Valid (E.Cert)
+       and then X509.Is_Date_Valid (E.Cert, Now)
+       and then X509.Is_CA (E.Cert)
+       and then X509.Is_Basic_Constraints_Critical (E.Cert)
+       and then not X509.Has_Unknown_Critical_Extension (E.Cert)
+       and then not X509.CA_Missing_Subject_Key_ID (E.Cert)
+       and then X509.Issuer_May_Sign (E.Cert)
+       and then X509.Issuer_EKU_Allows_Signing (E.Cert, EKU_Purpose_Of (Purpose))
+       and then RSA_Key_Acceptable (E.Cert, Mode, Min_RSA_Bits)
+       and then (if PQ_Policy = PQ_Pure_Only
+                 then
+                   Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert))
+                   and then Is_PQ_X509_Algo (X509.Sig_Algorithm (E.Cert))));
+
+   procedure Lemma_Valid_Anchor_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy)
+   is
+   begin
+      null;
+   end Lemma_Valid_Anchor_Entry;
+
+   function Valid_Intermediate_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy) return Boolean
+   is (E.Present
+       and then X509.Is_Structurally_Valid (E.Cert, Now)
+       and then X509.Is_Date_Valid (E.Cert, Now)
+       and then X509.Is_CA (E.Cert)
+       and then X509.Authority_Key_ID (E.Cert).Present
+       and then X509.Issuer_May_Sign (E.Cert)
+       and then X509.Issuer_EKU_Allows_Signing (E.Cert, EKU_Purpose_Of (Purpose))
+       and then (if Mode = Mode_RFC5280
+                 then not X509.Has_NC_Noncritical (E.Cert))
+       and then RSA_Key_Acceptable (E.Cert, Mode, Min_RSA_Bits)
+       and then (if PQ_Policy = PQ_Pure_Only
+                 then
+                   Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert))
+                   and then Is_PQ_X509_Algo (X509.Sig_Algorithm (E.Cert)))
+       and then (if PQ_Policy = PQ_Required
+                 then Is_PQ_X509_Algo (X509.PK_Algorithm (E.Cert))));
+
+   procedure Lemma_Valid_Intermediate_Entry
+     (E            : Pool_Entry;
+      Now          : X509.Date_Time;
+      Mode         : Validation_Mode;
+      Purpose      : Validation_Purpose;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy)
+   is
+   begin
+      null;
+   end Lemma_Valid_Intermediate_Entry;
+
+   function Leaf_Satisfies_Entry_NC
+     (Leaf     : X509.Certificate;
+      Leaf_DER : X509.Byte_Seq;
+      Issuer   : Pool_Entry) return Boolean
+   is (X509.Satisfies_Name_Constraints
+         (Leaf, Leaf_DER, Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)));
+
+   function Leaf_Issuer_Matches_Entry
+     (Leaf     : X509.Certificate;
+      Leaf_DER : X509.Byte_Seq;
+      Issuer   : Pool_Entry) return Boolean
+   is (X509.Issuer_Matches
+         (Leaf, Leaf_DER, Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)));
+
+   function Entry_Issuer_Matches
+     (Child : Pool_Entry; Issuer : Pool_Entry) return Boolean
+   is (X509.Issuer_Matches
+         (Child.Cert, Child.DER (0 .. Child.DER_Len - 1),
+          Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)));
+
    function Validate_Chain_Anchored
      (Leaf_DER     : X509.Byte_Seq;
       Leaf         : X509.Certificate;
@@ -2092,14 +2172,17 @@ is
          Issuer     : X509.Certificate;
          Used       : Used_Set) return Boolean
       with
-        Pre =>
+        Pre  =>
           Issuer_DER'First = 0
           and Issuer_DER'Last < X509.N32 (Max_Cert_DER)
           and X509.Spans_Valid (Issuer, Issuer_DER'Last)
           and Leaf_DER'First = 0
           and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
           and X509.Spans_Valid (Leaf, Leaf_DER'Last)
-          and Int_Count <= Max_Pool_Size;
+          and Int_Count <= Max_Pool_Size,
+        Post =>
+          (if Below_Satisfies_NC'Result
+           then X509.Satisfies_Name_Constraints (Leaf, Leaf_DER, Issuer, Issuer_DER));
 
       function Below_Satisfies_NC
         (Issuer_DER : X509.Byte_Seq;
@@ -2159,13 +2242,43 @@ is
           --  cannot see the enclosing Pre that bounds Root_Count.
           and then (if Result = Valid
                     then
-                      Anchor < Root_Count
+                      X509.Is_Structurally_Valid (Cert, Now)
+                      and then X509.Is_Date_Valid (Cert, Now)
+                      and then (if Depth > 0 then X509.Is_CA (Cert))
+                      and then X509.Authority_Key_ID (Cert).Present
+                      and then RSA_Key_Acceptable (Cert, Mode, Min_RSA_Bits)
+                      and then (if PQ_Policy = PQ_Pure_Only
+                                then
+                                  Is_PQ_X509_Algo (X509.PK_Algorithm (Cert))
+                                  and then Is_PQ_X509_Algo (X509.Sig_Algorithm (Cert)))
+                      and then (if PQ_Policy = PQ_Required
+                                then Is_PQ_X509_Algo (X509.PK_Algorithm (Cert)))
+                      and then Anchor < Root_Count
                       and then Anchor <= Roots'Last
-                      and then Roots (Anchor).Present
+                      and then Valid_Anchor_Entry
+                                 (Roots (Anchor), Now, Mode, Purpose, Min_RSA_Bits, PQ_Policy)
+                      and then Leaf_Satisfies_Entry_NC (Leaf, Leaf_DER, Roots (Anchor))
                       and then (for all K in 0 .. Path_Len - 1 =>
                                   Path (K) < Int_Count
                                   and then Path (K) <= Ints'Last
-                                  and then Ints (Path (K)).Present))
+                                  and then Valid_Intermediate_Entry
+                                             (Ints (Path (K)),
+                                              Now, Mode, Purpose, Min_RSA_Bits, PQ_Policy)
+                                  and then Leaf_Satisfies_Entry_NC
+                                             (Leaf, Leaf_DER, Ints (Path (K))))
+                      and then
+                        (if Path_Len = 0
+                         then
+                           Leaf_Issuer_Matches_Entry (Cert, Cert_DER, Roots (Anchor))
+                         else
+                           Leaf_Issuer_Matches_Entry (Cert, Cert_DER, Ints (Path (0)))
+                           and then
+                             (for all K in 0 .. Path_Len - 2 =>
+                                Entry_Issuer_Matches
+                                  (Ints (Path (K)), Ints (Path (K + 1))))
+                           and then
+                             Entry_Issuer_Matches
+                               (Ints (Path (Path_Len - 1)), Roots (Anchor))))
       is
          R            : Validation_Result;
          Saved_Budget : Natural
@@ -2309,14 +2422,17 @@ is
                         Path := (others => 0);
                         Path (0) := Ii;
                         for K in 0 .. Sub_Path_Len - 1 loop
-                           pragma Loop_Invariant
-                             (for all M in 0 .. K =>
-                                Path (M) < Int_Count
-                                and then Path (M) <= Ints'Last
-                                and then Ints (Path (M)).Present);
                            Path (K + 1) := Sub_Path (K);
+                           pragma Loop_Invariant (Path (0) = Ii);
+                           pragma Loop_Invariant
+                             (for all M in 1 .. K + 1 => Path (M) = Sub_Path (M - 1));
                         end loop;
                         Path_Len := Sub_Path_Len + 1;
+                        pragma Assert
+                          (Path (0) = Ii
+                           and then
+                             (for all M in 1 .. Path_Len - 1 =>
+                                Path (M) = Sub_Path (M - 1)));
                         return;
                      end if;
                      --  Backtrack: try next intermediate

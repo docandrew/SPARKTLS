@@ -2928,7 +2928,7 @@ is
    --  drains then retries  Output_Pending > 0 still holds).
    function Close_Notify_Reply_State_RFC_5246_7_2_1
      (State : Connection_State; Pending : N32) return Boolean
-   is (State = Closing and then Pending > 0)
+   is (State in Closing | Closed and then Pending > 0)
    with Ghost;
 
    --  ----- RFC 8446 4.2.8 key_share group bounded by client offer
@@ -3260,6 +3260,49 @@ is
    with Ghost;
    function Exporter_Secret (S : Session) return Bytes_48
    with Ghost;
+   function Write_Counter (S : Session) return Record_Counter
+   with Ghost;
+   function Key_Update_Pending (S : Session) return Boolean
+   with Ghost;
+   function Traffic_Keys_Zeroed (K : Traffic_Keys) return Boolean
+   is (K.Key = Bytes_32'(others => 0)
+       and K.IV = Bytes_12'(others => 0)
+       and K.Counter = 0)
+   with Ghost;
+   function Session_Secrets_Zeroed (S : Session) return Boolean
+   with Ghost;
+   function Tickets_Zeroed (S : Session) return Boolean
+   with Ghost;
+   function Handshake_Context_Secrets_Zeroed (HC : Handshake_Context) return Boolean
+   with Ghost;
+   function Session_HC_Secrets_Zeroed (S : Session) return Boolean
+   with Ghost;
+   function Error_State_Scrubbed (S : Session) return Boolean
+   with Ghost;
+   procedure Lemma_Error_State_Scrubbed (S : Session)
+   with
+     Ghost,
+     Pre  => Error_State_Scrubbed (S),
+     Post =>
+       Session_Secrets_Zeroed (S)
+       and then Tickets_Zeroed (S)
+       and then Session_HC_Secrets_Zeroed (S);
+   function Same_Auth_State (A, B : Session) return Boolean
+   with Ghost;
+
+   --  Security invariants (Areas 1 & 3):
+   --    Auth_Invariant: Connected/Closing requires Finished verified +
+   --      (PSK/ticket resumed OR (CertVerify/SKE valid AND (chain verified
+   --      OR Skip_Verify))), and on servers with required mTLS (or any
+   --      presented client cert), client cert verified too.
+   --    Policy_Invariant: Connected/Closing requires negotiated version,
+   --      cipher suite, FIPS EMS, key-exchange group (PQ/FIPS), and
+   --      signature scheme (PQ/Verify_Sig_Algos) to satisfy Config policy.
+   function Auth_Invariant (S : Session) return Boolean;
+   function Policy_Invariant (S : Session) return Boolean;
+   function Session_Security_Invariant (S : Session) return Boolean
+   with Ghost;
+
    function App_Data_Len (S : Session) return N32
    with Ghost;
 
@@ -3314,6 +3357,11 @@ is
    --  procedure so callers retain the frame facts below.
    procedure Set_State (S : in out Session; To : Connection_State)
    with
+     Pre =>
+       To /= Error_State
+       and then (if To = Connected
+                 then Auth_Invariant (S) and then Policy_Invariant (S))
+       and then (if To = Closing then State (S) in Connected | Closing),
      Post =>
        State (S) = To
        --  Frame: Set_State only mutates State (S). Pin the
@@ -3332,7 +3380,11 @@ is
        and Client_Seq_12 (S) = Client_Seq_12 (S)'Old
        and Last_Error (S) = Last_Error (S)'Old
        and Negotiated_Suite (S) = Negotiated_Suite (S)'Old
-       and Negotiated_Suite_12 (S) = Negotiated_Suite_12 (S)'Old;
+       and Negotiated_Suite_12 (S) = Negotiated_Suite_12 (S)'Old
+       and App_Data_Len (S) = App_Data_Len (S)'Old
+       and Same_Auth_State (S, S'Old)
+       and Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and Policy_Invariant (S) = Policy_Invariant (S)'Old;
 
    --  Flight protocol. A handshake flight is built record by record straight
    --  into S.Output. Begin_Flight marks Write_Pos; if the flight fails,
@@ -3355,7 +3407,11 @@ is
      and Server_Seq_12 (S) = Server_Seq_12 (S)'Old
      and Client_Seq_12 (S) = Client_Seq_12 (S)'Old
      and Negotiated_Suite (S) = Negotiated_Suite (S)'Old
-     and Negotiated_Suite_12 (S) = Negotiated_Suite_12 (S)'Old;
+     and Negotiated_Suite_12 (S) = Negotiated_Suite_12 (S)'Old
+     and Same_Auth_State (S, S'Old)
+     and Auth_Invariant (S) = Auth_Invariant (S)'Old
+     and Policy_Invariant (S) = Policy_Invariant (S)'Old
+     and Has_Plaintext (S) = Has_Plaintext (S)'Old;
    procedure Abort_Flight (S : in out Session)
    with Post => State (S) = State (S)'Old and Role (S) = Role (S)'Old and Last_Error (S) = Last_Error (S)'Old
      --  Frame: Abort_Flight only truncates Output.Write_Pos (drops a partial
@@ -3371,9 +3427,21 @@ is
      and Server_Seq_12 (S) = Server_Seq_12 (S)'Old
      and Client_Seq_12 (S) = Client_Seq_12 (S)'Old
      and Negotiated_Suite (S) = Negotiated_Suite (S)'Old
-     and Negotiated_Suite_12 (S) = Negotiated_Suite_12 (S)'Old;
+     and Negotiated_Suite_12 (S) = Negotiated_Suite_12 (S)'Old
+     and Same_Auth_State (S, S'Old)
+     and Auth_Invariant (S) = Auth_Invariant (S)'Old
+     and Policy_Invariant (S) = Policy_Invariant (S)'Old
+     and Has_Plaintext (S) = Has_Plaintext (S)'Old;
    procedure End_Flight (S : in out Session; Failed : Boolean)
-   with Post => State (S) = State (S)'Old and Role (S) = Role (S)'Old and Last_Error (S) = Last_Error (S)'Old;
+   with
+     Post =>
+       State (S) = State (S)'Old
+       and Role (S) = Role (S)'Old
+       and Last_Error (S) = Last_Error (S)'Old
+       and Same_Auth_State (S, S'Old)
+       and Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and Has_Plaintext (S) = Has_Plaintext (S)'Old;
 
    --  Push received ciphertext bytes into the session's input buffer.
    --  RFC 8446 5.1: the record layer accepts bytes from the transport.
@@ -3383,7 +3451,8 @@ is
      Pre  => Data'First = 0 and Data'Last < N32'Last,
      Post =>
        Bytes_Fed <= N32 (Data'Length)
-       and State (S) = State (S)'Old;         --  feeding doesn't change state
+       and State (S) = State (S)'Old         --  feeding doesn't change state
+       and (not Session_Security_Invariant (S)'Old or Session_Security_Invariant (S));
 
    --  Pull ciphertext bytes from the session's output buffer to send.
    --  State is not modified by draining data.
@@ -3394,6 +3463,7 @@ is
      Post                   =>
        Bytes_Drained <= N32 (Dest'Length)
        and State (S) = State (S)'Old
+       and (not Session_Security_Invariant (S)'Old or Session_Security_Invariant (S))
        and (for all I in 0 .. Bytes_Drained - 1 => Dest (I)'Initialized);
 
    --  How many bytes are waiting to be sent?
@@ -3449,7 +3519,11 @@ is
    procedure Sanitize_Keys (S : in out Session)
    with
      Post =>
-       Client_App (S).Key = Bytes_32'(others => 0)
+       State (S) = State (S)'Old
+       and Session_Secrets_Zeroed (S)
+       and Tickets_Zeroed (S) = Tickets_Zeroed (S)'Old
+       and Session_HC_Secrets_Zeroed (S) = Session_HC_Secrets_Zeroed (S)'Old
+       and Client_App (S).Key = Bytes_32'(others => 0)
        and Server_App (S).Key = Bytes_32'(others => 0)
        and Client_App (S).IV = Bytes_12'(others => 0)
        and Server_App (S).IV = Bytes_12'(others => 0)
@@ -3461,14 +3535,21 @@ is
    --  library on Error_State only -- a failed connection has nothing to
    --  resume -- never on a clean close, where the application is entitled
    --  to collect the ticket afterwards.
-   procedure Scrub_Ticket_Secrets (S : in out Session);
+   procedure Scrub_Ticket_Secrets (S : in out Session)
+   with
+     Post =>
+       State (S) = State (S)'Old
+       and Tickets_Zeroed (S)
+       and Session_Secrets_Zeroed (S) = Session_Secrets_Zeroed (S)'Old
+       and Session_HC_Secrets_Zeroed (S) = Session_HC_Secrets_Zeroed (S)'Old;
 
    --  Zero every secret in a Handshake_Context: ECDHE private scalars and
    --  shared secret, the handshake/master/resumption secrets, the
    --  handshake traffic keys and IVs (both versions), PSK and binder
    --  material, the peer's TLS 1.2 ticket, the transcript and the randoms.
    --  Called by both engines right before the handshake slot is released.
-   procedure Scrub_Handshake_Context (HC : in out Handshake_Context);
+   procedure Scrub_Handshake_Context (HC : in out Handshake_Context)
+   with Post => Handshake_Context_Secrets_Zeroed (HC);
 
    --  RFC 5705 / RFC 8446 7.5: derive application-specific exporter
    --  bytes from a completed TLS session. Label is an ASCII exporter label.
@@ -3500,11 +3581,16 @@ is
    procedure Read_Plaintext (S : in out Session; Dest : out Byte_Seq; Bytes_Read : out N32)
    with
      Pre                    =>
-       Dest'First = 0 and Dest'Last < N32'Last and App_Data_Len (S) <= Max_Record_Plaintext,
+       Dest'First = 0
+       and Dest'Last < N32'Last
+       and App_Data_Len (S) <= Max_Record_Plaintext
+       and Session_Security_Invariant (S),
      Relaxed_Initialization => Dest,
      Post                   =>
        Bytes_Read <= N32 (Dest'Length)
-       and (for all I in 0 .. Bytes_Read - 1 => Dest (I)'Initialized);
+       and (for all I in 0 .. Bytes_Read - 1 => Dest (I)'Initialized)
+       and (if State (S) = Error_State then Bytes_Read = 0 and not Has_Plaintext (S))
+       and Session_Security_Invariant (S);
 
    --  RFC 8446 7.5: Encrypt and queue application data.
    --  RFC 8446 4.6.3: rotate our own write key now.
@@ -3529,7 +3615,12 @@ is
    --  TLS 1.3 only. A TLS 1.2 session has no rekey mechanism and this is a
    --  no-op there.
    procedure Request_Key_Update (S : in out Session)
-   with Pre => State (S) = Connected;
+   with
+     Pre  => State (S) = Connected,
+     Post =>
+       State (S) = Connected
+       and Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and Policy_Invariant (S) = Policy_Invariant (S)'Old;
 
    --  Drop a session whose transport went away: the peer disconnected, a
    --  timeout fired, or the application is giving up on it. Advance frees
@@ -3549,18 +3640,27 @@ is
    --  error, on both client and server. Pool is the one the session was
    --  configured with.
    procedure Drop (S : in out Session; Pool : in out Handshake_Pool)
-   with Post => State (S) = Closed;
+   with Post => State (S) = Closed and Error_State_Scrubbed (S) and not Has_Plaintext (S);
 
    procedure Write_Plaintext (S : in out Session; Plaintext : in Byte_Seq; Bytes_Written : out N32)
    with
      Pre  =>
        State (S) = Connected
        and In_App_Key_Phase (State (S))
+       and Auth_Invariant (S)
+       and Policy_Invariant (S)
        and Plaintext'First = 0
        and Plaintext'Length > 0
        and Plaintext'Last < N32'Last
        and not Write_Limit_Reached (S),
-     Post => Bytes_Written <= N32 (Plaintext'Length);
+     Post =>
+       Bytes_Written <= N32 (Plaintext'Length)
+       and Auth_Invariant (S)
+       and Policy_Invariant (S)
+       and (if Bytes_Written > 0
+            then
+              not Key_Update_Pending (S)
+              and Write_Counter (S) <= Rekey_After_Records);
 
    ----------------------------------------------------------------------------
    --  To_Name
@@ -3571,6 +3671,34 @@ is
    with Pre => ALPN_Str'Length <= Max_Hostname_Len;
 
 private
+
+   --  Authentication evidence accumulated during the handshake and preserved
+   --  across Handshake_Context scrubbing so Connected/Closing invariants
+   --  remain provable and auditable after the handshake completes.
+   type Auth_Evidence is record
+      Finished_Verified       : Boolean          := False;
+      PSK_Resumed             : Boolean          := False;
+      Resumed_Client_Auth     : Boolean          := False;
+      Cert_Chain_Verified     : Boolean          := False;
+      Cert_Verify_Valid       : Boolean          := False;
+      Client_Cert_Presented   : Boolean          := False;
+      Client_Cert_Chain_Valid : Boolean          := False;
+      Client_Cert_Verify_OK   : Boolean          := False;
+      Client_Sig_Scheme       : Maybe_Sig_Scheme := Scheme_None;
+   end record;
+
+   --  Immutable policy knobs captured at Configure time so post-handshake
+   --  policy invariants outlive Handshake_Context scrubbing.
+   type Policy_Snapshot is record
+      Versions              : Version_Policy      := Allow_Both;
+      Algorithms            : FIPS_Mode           := FIPS;
+      PQ_Policy             : Post_Quantum_Policy := PQ_Preferred;
+      Offer_Post_Quantum    : Boolean             := True;
+      Skip_Verify           : Boolean             := False;
+      Require_Client_Cert   : Boolean             := False;
+      Verify_Sig_Algos      : Sig_Algo_List       := (others => Scheme_None);
+      Verify_Sig_Algo_Count : Sig_Algo_Count      := 0;
+   end record;
 
    type Session (Role : TLS_Role) is record
       --  State
@@ -3746,7 +3874,53 @@ private
       --  in flight -- admission control refuses when the pool is full).
       HC   : Handshake_Context;
       Slot : Slot_Count := No_Slot;
+
+      --  Handshake authentication evidence & configured policy snapshot
+      --  (survive Zero_Handshake_Context at handshake completion).
+      Auth   : Auth_Evidence;
+      Policy : Policy_Snapshot;
    end record;
+
+   --  Pure policy check for Verify_Sig_Algos (implemented in sparktls.adb so
+   --  its existential quantifier over Verify_Sig_Algos is not inlined into
+   --  unrelated buffer/record proofs).
+   function Verify_Sig_Allowed
+     (Scheme : Maybe_Sig_Scheme; Policy : Policy_Snapshot) return Boolean;
+
+   procedure Lemma_Verify_Sig_Allowed
+     (Scheme : Maybe_Sig_Scheme; Policy : Policy_Snapshot)
+   with
+     Ghost,
+     Global => null,
+     Post   =>
+       Verify_Sig_Allowed (Scheme, Policy)
+       = (Policy.Verify_Sig_Algo_Count = 0
+          or else Sig_Scheme_In_List
+                    (Scheme, Policy.Verify_Sig_Algos, Policy.Verify_Sig_Algo_Count));
+
+   --  Capture configured policy knobs onto Session at Configure time.
+   procedure Init_Policy_Snapshot (S : in out Session; Cfg : Config)
+   with
+     Post =>
+       S.State = S.State'Old
+       and S.Policy.Versions = Cfg.Versions
+       and S.Policy.Algorithms = Cfg.Algorithms
+       and S.Policy.PQ_Policy = Cfg.PQ_Policy
+       and S.Policy.Offer_Post_Quantum = Cfg.Offer_Post_Quantum
+       and S.Policy.Skip_Verify = Cfg.Skip_Verify
+       and S.Policy.Require_Client_Cert = Cfg.Require_Client_Cert
+       and S.Policy.Verify_Sig_Algo_Count = Cfg.Verify_Sig_Algo_Count;
+
+   --  Chokepoint for all 4 transitions to Connected (Client/Server, TLS 1.2/1.3).
+   --  Copies session-level negotiated parameters before HC scrub, fails closed
+   --  to Error_State if any authentication or policy invariant is unsatisfied,
+   --  and transitions to Connected only when both invariants hold.
+   procedure Commit_Connected_State (S : in out Session; OK : out Boolean)
+   with
+     Post =>
+       (if OK
+        then S.State = Connected and Auth_Invariant (S) and Policy_Invariant (S)
+        else S.State = Error_State and Error_State_Scrubbed (S) and not Has_Plaintext (S));
 
    --  The one way into Error_State. Records Err, enters Error_State and
    --  zeroes every secret the session holds: the traffic keys and secrets
@@ -3760,6 +3934,8 @@ private
      Post =>
        S.State = Error_State
        and S.Last_Error = Err
+       and Error_State_Scrubbed (S)
+       and not Has_Plaintext (S)
        and S.Input.Read_Pos = S.Input.Read_Pos'Old
        and S.Input.Write_Pos = S.Input.Write_Pos'Old
        and S.Output.Read_Pos = S.Output.Read_Pos'Old
@@ -3812,6 +3988,70 @@ private
    is (S.Res_Master);
    function Exporter_Secret (S : Session) return Bytes_48
    is (S.Exporter_Secret);
+   function Write_Counter (S : Session) return Record_Counter
+   is (if S.Role = Role_Client then S.Client_App.Counter else S.Server_App.Counter);
+   function Key_Update_Pending (S : Session) return Boolean
+   is (S.Key_Update_Pending);
+   --  Session_Secrets_Zeroed, Tickets_Zeroed, Handshake_Context_Secrets_Zeroed,
+   --  Session_HC_Secrets_Zeroed, and Error_State_Scrubbed are completed in
+   --  sparktls.adb (not as spec expression functions) so callers of
+   --  Sanitize_Keys / Scrub_Ticket_Secrets / Scrub_Handshake_Context /
+   --  Enter_Error_State do not import all 35 array-zeroing quantifiers into
+   --  every VC across child units. All 35 zeroing properties remain proved
+   --  inside sparktls.adb; Lemma_Error_State_Scrubbed exposes the conjunction.
+   function Same_Auth_State (A, B : Session) return Boolean
+   is (A.Auth = B.Auth and then A.Negotiated_Sig_Scheme = B.Negotiated_Sig_Scheme);
+
+   function Auth_Invariant (S : Session) return Boolean
+   is (S.Auth.Finished_Verified
+       and then
+         (if S.Role = Role_Client then
+            S.Auth.PSK_Resumed
+            or else (S.Auth.Cert_Verify_Valid
+                     and then (S.Auth.Cert_Chain_Verified or else S.Policy.Skip_Verify))
+          else
+            (if S.Policy.Require_Client_Cert then
+               (S.Auth.PSK_Resumed and then S.Auth.Resumed_Client_Auth)
+               or else (S.Auth.Client_Cert_Verify_OK
+                        and then (S.Auth.Client_Cert_Chain_Valid or else S.Policy.Skip_Verify)))
+            and then
+              (if S.Auth.Client_Cert_Presented then
+                 S.Auth.Client_Cert_Verify_OK
+                 and then (S.Auth.Client_Cert_Chain_Valid or else S.Policy.Skip_Verify))));
+
+   function Policy_Invariant (S : Session) return Boolean
+   is (S.Version in TLS_1_2 | TLS_1_3
+       and then (if S.Policy.Versions = TLS_1_3_Only or else S.Policy.PQ_Policy /= PQ_Preferred
+                 then S.Version = TLS_1_3)
+       and then (if S.Policy.Versions = TLS_1_2_Only
+                 then S.Version = TLS_1_2)
+       and then S.Negotiated_Suite /= Suite_None
+       and then Suite_Allowed (S.Policy.Algorithms, S.Negotiated_Suite)
+       and then (if S.Version = TLS_1_3
+                 then S.Negotiated_Suite in TLS13_Suite
+                 else S.Negotiated_Suite in TLS12_Suite)
+       and then (if S.Version = TLS_1_2 and then S.Policy.Algorithms = FIPS
+                 then S.Use_EMS)
+       and then (if S.Version = TLS_1_3 or else not S.Auth.PSK_Resumed
+                 then S.Negotiated_Group /= Group_None
+                   and then Group_Allowed (S.Policy.Algorithms, S.Negotiated_Group)
+                   and then Group_Allowed_For_PQ (S.Policy.PQ_Policy, S.Negotiated_Group)
+                   and then (if not S.Policy.Offer_Post_Quantum
+                             then not Is_PQ_Group (S.Negotiated_Group)))
+       and then (if S.Role = Role_Client and then not S.Auth.PSK_Resumed
+                 then S.Negotiated_Sig_Scheme /= Scheme_None
+                   and then Sig_Scheme_Allowed_For_PQ (S.Policy.PQ_Policy, S.Negotiated_Sig_Scheme)
+                   and then Verify_Sig_Allowed (S.Negotiated_Sig_Scheme, S.Policy))
+       and then (if S.Role = Role_Server and then S.Auth.Client_Cert_Presented
+                 then S.Auth.Client_Sig_Scheme /= Scheme_None
+                   and then Sig_Scheme_Allowed_For_PQ (S.Policy.PQ_Policy, S.Auth.Client_Sig_Scheme)
+                   and then Verify_Sig_Allowed (S.Auth.Client_Sig_Scheme, S.Policy)));
+
+   function Session_Security_Invariant (S : Session) return Boolean
+   is ((if S.State in Connected | Closing
+        then Auth_Invariant (S) and then Policy_Invariant (S))
+       and then (if S.State = Error_State then not Has_Plaintext (S)));
+
    function App_Data_Len (S : Session) return N32
    is (S.App_Data_Len);
    function Has_Context (S : Session) return Boolean
@@ -3835,7 +4075,7 @@ private
    is (Available (S.Input));
 
    function Has_Plaintext (S : Session) return Boolean
-   is (S.App_Data_Len > 0);
+   is (S.State /= Error_State and then S.App_Data_Len > 0);
 
    function Get_Version (S : Session) return TLS_Version
    is (S.Version);

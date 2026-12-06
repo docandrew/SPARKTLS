@@ -71,43 +71,110 @@ is
       end;
    end Write_To_Output;
 
+   procedure Scrub_Local_12 (R : out Byte_Seq)
+   with
+     Global => null,
+     No_Inline,
+     Post   => (for all I in R'Range => R (I) = 0);
+
+   procedure Scrub_Local_12 (R : out Byte_Seq) is
+   begin
+      R := (others => 0);
+      pragma Inspection_Point (R);
+   end Scrub_Local_12;
+
    --  RFC 5288 3: Construct 12-byte GCM nonce from 4-byte implicit IV
    --  and 8-byte sequence number (big-endian).
    --  nonce = implicit_IV[4] || seq_num[8]
-   function Make_Nonce_12 (Implicit_IV : Byte_Seq; Seq_Num : Record_Counter) return Bytes_12 is
-      Nonce : Bytes_12 := (others => 0);
-   begin
-      --  First 4 bytes: implicit IV (from key expansion)
-      Nonce (0) := Implicit_IV (Implicit_IV'First);
-      Nonce (1) := Implicit_IV (Implicit_IV'First + 1);
-      Nonce (2) := Implicit_IV (Implicit_IV'First + 2);
-      Nonce (3) := Implicit_IV (Implicit_IV'First + 3);
-
-      --  Last 8 bytes: sequence number (big-endian)
-      for I in 0 .. 7 loop
-         Nonce (N32 (4 + I)) := Byte (Shift_Right (Seq_Num, (7 - I) * 8) and 16#FF#);
-      end loop;
-
-      return Nonce;
-   end Make_Nonce_12;
+   function Make_Nonce_12 (Implicit_IV : Byte_Seq; Seq_Num : Record_Counter) return Bytes_12
+   is
+     (0  => Implicit_IV (Implicit_IV'First),
+      1  => Implicit_IV (Implicit_IV'First + 1),
+      2  => Implicit_IV (Implicit_IV'First + 2),
+      3  => Implicit_IV (Implicit_IV'First + 3),
+      4  => Byte (Shift_Right (Seq_Num, 56) and 16#FF#),
+      5  => Byte (Shift_Right (Seq_Num, 48) and 16#FF#),
+      6  => Byte (Shift_Right (Seq_Num, 40) and 16#FF#),
+      7  => Byte (Shift_Right (Seq_Num, 32) and 16#FF#),
+      8  => Byte (Shift_Right (Seq_Num, 24) and 16#FF#),
+      9  => Byte (Shift_Right (Seq_Num, 16) and 16#FF#),
+      10 => Byte (Shift_Right (Seq_Num, 8) and 16#FF#),
+      11 => Byte (Seq_Num and 16#FF#))
+   with Pre => Implicit_IV'Length >= 4 and then Implicit_IV'First <= N32'Last - 3;
 
    --  RFC 7905 2 (ChaCha20-Poly1305 in TLS 1.2):
    --    pad seq_num to 96 bits on the left, XOR with the 12-byte
    --    implicit IV. No on-wire `explicit_nonce` field.
    function Make_Nonce_ChaCha20 (Implicit_IV : Byte_Seq; Seq_Num : Record_Counter) return Bytes_12
    is
-      Nonce : Bytes_12 := (others => 0);
+     (0  => Implicit_IV (Implicit_IV'First),
+      1  => Implicit_IV (Implicit_IV'First + 1),
+      2  => Implicit_IV (Implicit_IV'First + 2),
+      3  => Implicit_IV (Implicit_IV'First + 3),
+      4  => Implicit_IV (Implicit_IV'First + 4) xor Byte (Shift_Right (Seq_Num, 56) and 16#FF#),
+      5  => Implicit_IV (Implicit_IV'First + 5) xor Byte (Shift_Right (Seq_Num, 48) and 16#FF#),
+      6  => Implicit_IV (Implicit_IV'First + 6) xor Byte (Shift_Right (Seq_Num, 40) and 16#FF#),
+      7  => Implicit_IV (Implicit_IV'First + 7) xor Byte (Shift_Right (Seq_Num, 32) and 16#FF#),
+      8  => Implicit_IV (Implicit_IV'First + 8) xor Byte (Shift_Right (Seq_Num, 24) and 16#FF#),
+      9  => Implicit_IV (Implicit_IV'First + 9) xor Byte (Shift_Right (Seq_Num, 16) and 16#FF#),
+      10 => Implicit_IV (Implicit_IV'First + 10) xor Byte (Shift_Right (Seq_Num, 8) and 16#FF#),
+      11 => Implicit_IV (Implicit_IV'First + 11) xor Byte (Seq_Num and 16#FF#))
+   with Pre => Implicit_IV'Length >= 12 and then Implicit_IV'First <= N32'Last - 11;
+
+   --  Formal injectivity lemmas (RFC 5288 3 / RFC 7905 2): distinct sequence
+   --  numbers yield distinct AEAD nonces for a fixed implicit IV.
+   procedure Lemma_Nonce_12_Injective
+     (Implicit_IV : Byte_Seq; C1, C2 : Record_Counter)
+   with
+     Ghost,
+     Pre  => Implicit_IV'Length >= 4 and then Implicit_IV'First <= N32'Last - 3 and then C1 /= C2,
+     Post => Make_Nonce_12 (Implicit_IV, C1) /= Make_Nonce_12 (Implicit_IV, C2);
+
+   procedure Lemma_Nonce_12_Injective
+     (Implicit_IV : Byte_Seq; C1, C2 : Record_Counter) is
    begin
-      --  Padded seq starts at byte 4 (bytes 0..3 stay 0).
-      for I in 0 .. 7 loop
-         Nonce (N32 (4 + I)) := Byte (Shift_Right (Seq_Num, (7 - I) * 8) and 16#FF#);
-      end loop;
-      --  XOR with the 12-byte IV.
-      for I in N32 range 0 .. 11 loop
-         Nonce (I) := Nonce (I) xor Implicit_IV (Implicit_IV'First + I);
-      end loop;
-      return Nonce;
-   end Make_Nonce_ChaCha20;
+      null;
+   end Lemma_Nonce_12_Injective;
+
+   procedure Lemma_Nonce_ChaCha20_Injective
+     (Implicit_IV : Byte_Seq; C1, C2 : Record_Counter)
+   with
+     Ghost,
+     Pre  => Implicit_IV'Length >= 12 and then Implicit_IV'First <= N32'Last - 11 and then C1 /= C2,
+     Post => Make_Nonce_ChaCha20 (Implicit_IV, C1) /= Make_Nonce_ChaCha20 (Implicit_IV, C2);
+
+   procedure Lemma_Nonce_ChaCha20_Injective
+     (Implicit_IV : Byte_Seq; C1, C2 : Record_Counter)
+   is
+      F  : constant N32 := Implicit_IV'First;
+      N1 : constant Bytes_12 := Make_Nonce_ChaCha20 (Implicit_IV, C1);
+      N2 : constant Bytes_12 := Make_Nonce_ChaCha20 (Implicit_IV, C2);
+   begin
+      pragma Assert
+        ((N1 (4) xor Implicit_IV (F + 4)) = Byte (Shift_Right (C1, 56) and 16#FF#)
+         and (N2 (4) xor Implicit_IV (F + 4)) = Byte (Shift_Right (C2, 56) and 16#FF#));
+      pragma Assert
+        ((N1 (5) xor Implicit_IV (F + 5)) = Byte (Shift_Right (C1, 48) and 16#FF#)
+         and (N2 (5) xor Implicit_IV (F + 5)) = Byte (Shift_Right (C2, 48) and 16#FF#));
+      pragma Assert
+        ((N1 (6) xor Implicit_IV (F + 6)) = Byte (Shift_Right (C1, 40) and 16#FF#)
+         and (N2 (6) xor Implicit_IV (F + 6)) = Byte (Shift_Right (C2, 40) and 16#FF#));
+      pragma Assert
+        ((N1 (7) xor Implicit_IV (F + 7)) = Byte (Shift_Right (C1, 32) and 16#FF#)
+         and (N2 (7) xor Implicit_IV (F + 7)) = Byte (Shift_Right (C2, 32) and 16#FF#));
+      pragma Assert
+        ((N1 (8) xor Implicit_IV (F + 8)) = Byte (Shift_Right (C1, 24) and 16#FF#)
+         and (N2 (8) xor Implicit_IV (F + 8)) = Byte (Shift_Right (C2, 24) and 16#FF#));
+      pragma Assert
+        ((N1 (9) xor Implicit_IV (F + 9)) = Byte (Shift_Right (C1, 16) and 16#FF#)
+         and (N2 (9) xor Implicit_IV (F + 9)) = Byte (Shift_Right (C2, 16) and 16#FF#));
+      pragma Assert
+        ((N1 (10) xor Implicit_IV (F + 10)) = Byte (Shift_Right (C1, 8) and 16#FF#)
+         and (N2 (10) xor Implicit_IV (F + 10)) = Byte (Shift_Right (C2, 8) and 16#FF#));
+      pragma Assert
+        ((N1 (11) xor Implicit_IV (F + 11)) = Byte (C1 and 16#FF#)
+         and (N2 (11) xor Implicit_IV (F + 11)) = Byte (C2 and 16#FF#));
+   end Lemma_Nonce_ChaCha20_Injective;
 
    --  RFC 5246 6.2.3.3: Build the 13-byte AAD for AEAD.
    --  additional_data = seq_num[8] || type[1] || version[2] || length[2]
@@ -502,6 +569,7 @@ is
             end case;
 
             if not Valid then
+               Scrub_Local_12 (Decrypted);
                return;
             end if;
 
@@ -509,6 +577,7 @@ is
             --  The decrypted data IS the plaintext directly.
             Plain_Len := CT_Len;
             Plaintext (0 .. CT_Len - 1) := Decrypted;
+            Scrub_Local_12 (Decrypted);
          end;
       end;
    end Decrypt_Record_12;

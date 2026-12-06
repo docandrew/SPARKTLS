@@ -72,13 +72,18 @@ is
                    Record_Len <= Available (S.Input)
                    and then S.Input.Read_Pos <= N32'Last - Record_Len),
      Post =>
-       (if Ready_To_Build
-        then
-          Server_Active (S)
-          and then S.Version = TLS_1_3
-          and then S.State = Wait_Client_Hello_Retry
-          and then S.Role = Role_Server
-          and then Result = OK);
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then
+         (if Ready_To_Build
+          then
+            Server_Active (S)
+            and then S.Version = TLS_1_3
+            and then S.State = Wait_Client_Hello_Retry
+            and then S.Role = Role_Server
+            and then Used (D.Reasm) = 0
+            and then Result = OK);
 
    procedure Validate_Client_Hello_Retry
      (S     : in out Session;
@@ -111,11 +116,16 @@ is
       Cfg    : in Ready_Config;
       Result : out Action)
    with
-     Pre =>
+     Pre  =>
        Server_Active (S)
        and then S.Version = TLS_1_3
        and then S.State = Wait_Client_Hello_Retry
-       and then S.Role = Role_Server;
+       and then S.Role = Role_Server
+       and then Used (D.Reasm) = 0,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
    procedure Handle_Client_Hello_Retry
      (S      : in out Server_Session;
       D      : in out SPARKTLS.HS_Pool.HS_Data;
@@ -125,7 +135,12 @@ is
       --  Send_Alert_And_Error (S, ...) calls in the body cannot discharge
       --  that callee's one-line state precondition. Discharged by the
       --  "when Wait_Client_Hello_Retry =>" arm of Advance_Handshake.
-   with Pre => S.Version = TLS_1_3 and then S.State = Wait_Client_Hello_Retry;
+   with
+     Pre  => S.Version = TLS_1_3 and then S.State = Wait_Client_Hello_Retry,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
 
    procedure Build_Hello_Retry_Request
      (S       : in out Session;
@@ -158,7 +173,10 @@ is
           and then S.Role = S.Role'Old
           and then S.Negotiated_Suite = S.Negotiated_Suite'Old
           and then Result = OK)
-       and then (if not Emitted then S.State = Error_State and then Result = Error_Alert);
+       and then (if not Emitted
+                 then S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result = Error_Alert);
 
    procedure Append_And_Encrypt_Server_HS_Fragmented
      (S         : in out Session;
@@ -180,7 +198,10 @@ is
           and then S.Role = S.Role'Old
           and then S.Negotiated_Suite = S.Negotiated_Suite'Old
           and then Result = OK)
-       and then (if not Emitted then S.State = Error_State and then Result = Error_Alert);
+       and then (if not Emitted
+                 then S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result = Error_Alert);
 
    --  Cfg is the Ready_Config VIEW of S.HC.Cfg, established once by
    --  Advance_Handshake's membership guard and passed BY COPY (passing
@@ -190,7 +211,12 @@ is
    --  Forward: defined after Process_Client_Auth, used by its message pump.
    procedure Fail_With_App_Alert
      (S : in out Session; Desc : in Byte; Err : in Error_Code; Result : out Action)
-   with Pre => Desc /= 0 and then Desc /= 90;
+   with
+     Pre  => Desc /= 0 and then Desc /= 90,
+     Post =>
+       S.State = Error_State
+       and then not Has_Plaintext (S)
+       and then Result in Has_Output | Error_Alert;
 
    procedure Process_Client_Auth
      (S      : in out Session;
@@ -198,18 +224,25 @@ is
       Cfg    : in Ready_Config;
       Result : out Action)
    with
-     Pre => S.Role = Role_Server and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify;
+     Pre  => S.Role = Role_Server and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify,
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Process_Client_Finished
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
-   with Pre => S.Role = Role_Server and then S.State = Wait_Client_Finished;
+   with
+     Pre  => S.Role = Role_Server and then S.State = Wait_Client_Finished,
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
    procedure Handle_PCF_App_Data
      (S      : in out Session;
       D      : in out SPARKTLS.HS_Pool.HS_Data;
       Rec    : in Records.Parse_Result;
       Result : out Action)
    with
-     Pre =>
+     Pre  =>
        S.State = Wait_Client_Finished
        and then S.Role = Role_Server
        and then Rec.OK
@@ -220,7 +253,10 @@ is
        and then Rec.Fragment_Pos = Records.Record_Header_Size
        and then Rec.Record_Len >= Rec.Fragment_Pos
        and then Rec.Fragment_Len = Rec.Record_Len - Rec.Fragment_Pos
-       and then Rec.Record_Len <= Available (S.Input);
+       and then Rec.Record_Len <= Available (S.Input),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
    procedure Verify_Client_Finished
      (S         : in out Session;
       D         : in out SPARKTLS.HS_Pool.HS_Data;
@@ -229,13 +265,18 @@ is
       Msg_Len   : in N32;
       Result    : out Action)
    with
-     Pre =>
+     Pre  =>
        S.State = Wait_Client_Finished
        and then S.Role = Role_Server
+       and then Used (D.Reasm) = 0
        and then Plaintext'First = 0
        and then Plain_Len > 0
        and then Plaintext'Last < N32'Last
-       and then Plain_Len - 1 <= Plaintext'Last;
+       and then Plain_Len - 1 <= Plaintext'Last,
+     Post =>
+       Used (D.Reasm) = 0
+       and then Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    --  Takes the handshake context alone (the caller passes S.HC): the
    --  body writes nothing else, so S.State and S.Role are structurally
@@ -270,9 +311,9 @@ is
      Post =>
        S.State = Error_State
        and then S.Last_Error = Err
+       and then not Has_Plaintext (S)
        and then S.Role = S.Role'Old
        and then Result in Has_Output | Error_Alert
-       and then S.Role = S.Role'Old
        and then S.Input.Read_Pos = S.Input.Read_Pos'Old
        and then S.Input.Write_Pos = S.Input.Write_Pos'Old
    is
@@ -297,7 +338,10 @@ is
    with
      Pre => Alert_Desc (Err) /= 0,
      Post =>
-       S.State = Error_State and then S.Last_Error = Err and then Result in Has_Output | Error_Alert
+       S.State = Error_State
+       and then S.Last_Error = Err
+       and then not Has_Plaintext (S)
+       and then Result in Has_Output | Error_Alert
    is
       Dummy : N32;
    begin
@@ -637,15 +681,20 @@ is
             declare
                CCS_Pos : constant N32 := S.Input.Read_Pos + Rec.Fragment_Pos;
                CCS_OK  : constant Boolean :=
-                 Rec.Fragment_Len = 1 and then S.Input.Storage (Ix (CCS_Pos)) = 16#01#;
+                 Rec.Fragment_Len = 1
+                 and then S.Input.Storage (Ix (CCS_Pos)) = 16#01#
+                 and then not S.HC.CCS_Received
+                 and then Used (D.Reasm) = 0;
             begin
                S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
                if CCS_OK then
+                  S.HC.CCS_Received := True;
                   Result := OK;
                else
-                  --  RFC 5246 7.1 / RFC 8446 5: CCS payload MUST
-                  --  be the single byte 0x01 (BoGo
-                  --  BadChangeCipherSpec-*).
+                  --  RFC 5246 7.1 / RFC 8446 5: CCS payload MUST be 0x01,
+                  --  at most once per connection, and never interleaved
+                  --  with a fragmented ClientHello2.
+                  Reset (D.Reasm);
                   Send_Alert_And_Error (S, Unexpected_Message, Result);
                end if;
             end;
@@ -694,20 +743,46 @@ is
                end if;
 
                declare
-                  Take : constant HS_Msg_Len :=
+                  Take  : constant HS_Msg_Len :=
                     N32'Min (N32'Min (Wanted (D.Reasm), Frag_Len), Free_Space (D.Reasm));
+                  Extra : HS_Msg_Len := 0;
                begin
                   if Take > 0 then
                      Append (D.Reasm, Byte_Seq (S.Input.Storage (Ix (Frag_Start) .. Ix (Frag_Start + Take - 1))));
                   end if;
-               end;
-               Consume_Record;
+                  if Take < Frag_Len
+                    and then Header_Ready (D.Reasm)
+                    and then not Message_Too_Large (D.Reasm)
+                  then
+                     declare
+                        More : constant HS_Msg_Len :=
+                          N32'Min
+                            (N32'Min (Wanted (D.Reasm), Frag_Len - Take), Free_Space (D.Reasm));
+                     begin
+                        if More > 0 then
+                           Append
+                             (D.Reasm,
+                              Byte_Seq
+                                (S.Input.Storage
+                                   (Ix (Frag_Start + Take) .. Ix (Frag_Start + Take + More - 1))));
+                           Extra := More;
+                        end if;
+                     end;
+                  end if;
+                  Consume_Record;
 
-               if Message_Too_Large (D.Reasm) then
-                  Free_CH2_Reasm;
-                  Send_Alert_And_Error (S, Decode_Error, Result);
-                  return;
-               end if;
+                  if Message_Too_Large (D.Reasm) then
+                     Free_CH2_Reasm;
+                     Send_Alert_And_Error (S, Decode_Error, Result);
+                     return;
+                  end if;
+
+                  if Has_Message (D.Reasm) and then Take + Extra < Frag_Len then
+                     Free_CH2_Reasm;
+                     Send_Alert_And_Error (S, Unexpected_Message, Result);
+                     return;
+                  end if;
+               end;
 
                if not Has_Message (D.Reasm) then
                   Result := OK;
@@ -884,7 +959,11 @@ is
           S.State = S.State'Old
           and S.Role = S.Role'Old
           and S.Negotiated_Suite = S.Negotiated_Suite'Old)
-       and then (if Rejected then S.State = Error_State);
+       and then (if Rejected
+                 then
+                   S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result /= Plaintext_Ready);
 
    procedure Verify_PSK_Binder
      (S        : in out Session;
@@ -1117,6 +1196,8 @@ is
          if Binder_OK then
             pragma Assert (PSK_Binder_Validated_RFC_8446_4_2_11_2 (Binder_OK));
             S.HC.Using_PSK := True;
+            S.Auth.PSK_Resumed := True;
+            S.Auth.Resumed_Client_Auth := Client_Auth;
             S.HC.PSK.Value := PSK;
             S.HC.PSK.Value_Len := PSK_Len;
             S.HC.Negotiated_Sig_Algo := Ticket_Sig;
@@ -1187,7 +1268,11 @@ is
           and S.HC.Negotiated_Sig_Algo /= Scheme_None
           and Handshake.Sig_Algo_Compatible_With_Cert
                 (S.HC.Negotiated_Sig_Algo, Cfg.Local.Sign_Algo))
-       and then (if not Algo_OK then S.State = Error_State);
+       and then (if not Algo_OK
+                 then
+                   S.State = Error_State
+                   and then not Has_Plaintext (S)
+                   and then Result /= Plaintext_Ready);
 
    procedure Negotiate_Sig_Algo
      (S       : in out Session;
@@ -1340,7 +1425,11 @@ is
         then
           Server_Active (S)
           and then S.State = S.State'Old
-          and then S.Negotiated_Suite = S.Negotiated_Suite'Old)
+          and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+        else
+          S.State = Error_State
+          and then not Has_Plaintext (S)
+          and then Result /= Plaintext_Ready)
    is
       --  Max: leaf + 8 intermediates, each up to 8 KB + 5 bytes overhead
       Cert_Buf : Byte_Seq (0 .. 9 * (Max_Cert_DER_Len + 5) + 10 + Max_OCSP_Response + 8);
@@ -1396,7 +1485,11 @@ is
         then
           Server_Active (S)
           and then S.State = S.State'Old
-          and then S.Negotiated_Suite = S.Negotiated_Suite'Old)
+          and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+        else
+          S.State = Error_State
+          and then not Has_Plaintext (S)
+          and then Result /= Plaintext_Ready)
    is
       --  Derived, not threaded: H_Len from the negotiated suite makes the
       --  width Pre of the chosen transcript hash discharge locally, as the
@@ -1464,8 +1557,12 @@ is
    --  no HRR was needed and the flight build continues.
    procedure Maybe_Send_HRR (S : in out Session; Handled : out Boolean; Result : out Action)
    with
-     Pre  => Server_Active (S),
-     Post => (if not Handled then Server_Active (S) and then S.State = S.State'Old)
+     Pre  => Server_Active (S) and then S.State not in Connected | Closing,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if not Handled then Server_Active (S) and then S.State = S.State'Old)
    is
       Need_HRR            : Boolean := False;
       HRR_Group           : Maybe_ECDHE_Group := Group_None;
@@ -1553,7 +1650,13 @@ is
       Emitted : out Boolean)
    with
      Pre  => Server_Active (S),
-     Post => (if Emitted then Server_Active (S) and then S.State = S.State'Old)
+     Post =>
+       (if Emitted
+        then Server_Active (S) and then S.State = S.State'Old
+        else
+          S.State = Error_State
+          and then not Has_Plaintext (S)
+          and then Result /= Plaintext_Ready)
    is
    begin
       case S.Negotiated_Suite is
@@ -1627,7 +1730,11 @@ is
      --  Flight_Suite snapshot and no callee's Pre reads S.Negotiated_Suite,
      --  so the equality was consumed by nothing (and was lost at
      --  Maybe_Send_HRR's boundary in the head).
-     Pre => Server_Active (S) and then Flight_Suite in TLS13_Suite
+     Pre  => Server_Active (S) and then Flight_Suite in TLS13_Suite,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
    is
    begin
       --  Build EncryptedExtensions (encrypted with server HS keys)
@@ -1756,9 +1863,14 @@ is
          Cfg    : in Ready_Config;
          Result : out Action)
       with
-        Pre =>
+        Pre  =>
           S.Role = Role_Server
           and then S.State in Wait_Client_Hello | Wait_Client_Hello_Retry
+          and then Used (D.Reasm) = 0,
+        Post =>
+          S.State not in Connected | Closing
+          and then (if S.State = Error_State
+                    then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
       is
          SH_Buf             : Byte_Seq (0 .. Handshake.TLS13.Max_Server_Hello - 1);
          SH_Len             : N32;
@@ -2106,7 +2218,12 @@ is
        and then Data'Last >= 3
        and then Data'Last < N32'Last - 4
        and then Data'Last < Transcript_Capacity
-       and then S.State = Wait_Client_Certificate;
+       and then S.State = Wait_Client_Certificate,
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then Used (D.Reasm) = Used (D.Reasm)'Old;
 
    procedure Handle_Client_Cert_13
      (S      : in out Session;
@@ -2150,6 +2267,7 @@ is
          end if;
          Set_State (S, Wait_Client_Finished);
       else
+         S.Auth.Client_Cert_Presented := True;
          Set_State (S, Wait_Client_Cert_Verify);
       end if;
    end Handle_Client_Cert_13;
@@ -2171,7 +2289,13 @@ is
      Pre =>
        Data'First = 0
        and then Data'Last < Transcript_Capacity
-       and then X509.Spans_Valid (D.Peer_Leaf.Cert, D.Peer_Leaf.DER_Len - 1);
+       and then S.State = Wait_Client_Cert_Verify
+       and then X509.Spans_Valid (D.Peer_Leaf.Cert, D.Peer_Leaf.DER_Len - 1),
+     Post =>
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then Used (D.Reasm) = Used (D.Reasm)'Old;
 
    procedure Handle_Client_CertVerify_13
      (S       : in out Session;
@@ -2411,7 +2535,10 @@ is
                else
                   S.HC.Peer_PQ_Auth := PQ_Auth_None;
                end if;
+               S.Auth.Client_Cert_Chain_Valid := True;
             end if;
+            S.Auth.Client_Cert_Verify_OK := True;
+            S.Auth.Client_Sig_Scheme := Client_CV_Scheme;
          end;
       end if;
 
@@ -2450,6 +2577,11 @@ is
           and then Msg'Last < Transcript_Capacity
           and then S.Role = Role_Server
           and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify | Wait_Client_Finished
+          and then Used (D.Reasm) = 0,
+        Post =>
+          Used (D.Reasm) = 0
+          and then Session_Security_Invariant (S)
+          and then (if S.State = Error_State then Result /= Plaintext_Ready)
       is
          Msg_Type : Maybe_HS_Msg;
          Msg_Len  : N32;
@@ -2524,7 +2656,11 @@ is
           and then Used (D.Reasm) > 0
           and then S.Role = Role_Server
           and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify | Wait_Client_Finished,
-        Post => Pos <= Plain_Len
+        Post =>
+          Pos <= Plain_Len
+          and then Session_Security_Invariant (S)
+          and then (if S.State = Error_State then Result /= Plaintext_Ready)
+          and then (if Result = OK and then Pos < Plain_Len then Used (D.Reasm) = 0)
       is
       begin
          Result := OK;
@@ -2582,8 +2718,14 @@ is
           and then Plaintext'Last >= Plain_Len - 1
           and then Plain_Len <= Records.Max_Fragment + Max_Record_Overhead
           and then S.Role = Role_Server
-          and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify | Wait_Client_Finished,
-        Post => Pos > Pos'Old and then Pos <= Plain_Len
+          and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify | Wait_Client_Finished
+          and then Used (D.Reasm) = 0,
+        Post =>
+          Pos > Pos'Old
+          and then Pos <= Plain_Len
+          and then Session_Security_Invariant (S)
+          and then (if S.State = Error_State then Result /= Plaintext_Ready)
+          and then (if Result = OK and then Pos < Plain_Len then Used (D.Reasm) = 0)
       is
       begin
          Result := OK;
@@ -2657,24 +2799,34 @@ is
 
       case Rec.Content is
          when Records.Content_Change_Cipher_Spec =>
-            S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-            if Rec.Fragment_Len = 1 and then not S.HC.CCS_Received then
-               S.HC.CCS_Received := True;
-               Result := OK;
-            else
-               declare
-                  Ignored_A : N32;
-               begin
-                  Abort_Flight (S);
-                  Records.Build_Alert_Record (2, AD_Unexpected_Message, S.Server_App, S.Output, Ignored_A);
-               end;
-               Enter_Error_State (S, Unexpected_Message);
-               if Output_Pending (S) > 0 then
-                  Result := Has_Output;
+            declare
+               CCS_Pos : constant N32 := S.Input.Read_Pos + Rec.Fragment_Pos;
+               CCS_OK  : constant Boolean :=
+                 Rec.Fragment_Len = 1
+                 and then S.Input.Storage (Ix (CCS_Pos)) = 16#01#
+                 and then not S.HC.CCS_Received
+                 and then Used (D.Reasm) = 0;
+            begin
+               S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
+               if CCS_OK then
+                  S.HC.CCS_Received := True;
+                  Result := OK;
                else
-                  Result := Error_Alert;
+                  Reset (D.Reasm);
+                  declare
+                     Ignored_A : N32;
+                  begin
+                     Abort_Flight (S);
+                     Records.Build_Alert_Record (2, AD_Unexpected_Message, S.Server_App, S.Output, Ignored_A);
+                  end;
+                  Enter_Error_State (S, Unexpected_Message);
+                  if Output_Pending (S) > 0 then
+                     Result := Has_Output;
+                  else
+                     Result := Error_Alert;
+                  end if;
                end if;
-            end if;
+            end;
 
          when Records.Content_Application_Data =>
             pragma Assert (Rec.Fragment_Len >= 1);
@@ -2761,6 +2913,16 @@ is
                   return;
                end if;
 
+               pragma
+                 Assert_And_Cut
+                   (S.Role = Role_Server
+                    and then S.State in Wait_Client_Certificate | Wait_Client_Cert_Verify
+                    and then Session_Security_Invariant (S)
+                    and then Plaintext'First = 0
+                    and then Plain_Len >= 1
+                    and then Plaintext'Last >= Plain_Len - 1
+                    and then Plain_Len <= Records.Max_Fragment + Max_Record_Overhead);
+
                declare
                   Plain_Len_Const : constant N32 := Plain_Len;
                   Pos             : N32 := 0;
@@ -2768,6 +2930,14 @@ is
                   Result := OK;
                   if Used (D.Reasm) > 0 then
                      Continue_Client_Auth_Reasm (Plaintext, Plain_Len_Const, Pos, Result);
+                     --  RFC 8446 4.4.4 / 5.1: if a fragmented Client Finished
+                     --  completed inside Continue_Client_Auth_Reasm and moved
+                     --  us to Connected, trailing bytes in this record are
+                     --  excess handshake data (unexpected_message).
+                     if S.State = Connected and then Pos < Plain_Len_Const then
+                        Fail_With_App_Alert (S, AD_Unexpected_Message, Unexpected_Message, Result);
+                        return;
+                     end if;
                      if Result /= OK or else S.State = Error_State then
                         return;
                      end if;
@@ -2777,6 +2947,8 @@ is
                      pragma Loop_Invariant (Pos <= Plain_Len_Const);
                      pragma Loop_Invariant (Result = OK);
                      pragma Loop_Invariant (S.Role = Role_Server);
+                     pragma Loop_Invariant (Used (D.Reasm) = 0);
+                     pragma Loop_Invariant (Session_Security_Invariant (S));
                      pragma Loop_Variant (Increases => Pos);
                      if S.State not in
                           Wait_Client_Certificate | Wait_Client_Cert_Verify | Wait_Client_Finished
@@ -2798,9 +2970,28 @@ is
                end;
             end;
 
+         when Records.Content_Alert =>
+            --  Plaintext alert during encrypted client auth (e.g., client
+            --  aborted before deriving handshake keys): close without reply.
+            declare
+               Alert_Pos : constant N32 := S.Input.Read_Pos + Rec.Fragment_Pos;
+               Err_Code  : constant Error_Code :=
+                 (if Rec.Fragment_Len = 2
+                  then Error_From_Alert (S.Input.Storage (Ix (Alert_Pos + 1)))
+                  else Unexpected_Message);
+            begin
+               S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
+               Reset (D.Reasm);
+               Enter_Error_State (S, Err_Code);
+               Result := Error_Alert;
+            end;
+
          when others =>
+            --  RFC 8446 5.1: plaintext handshake or unknown record types
+            --  during encrypted client authentication are forbidden.
             S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-            Result := OK;
+            Reset (D.Reasm);
+            Fail_With_App_Alert (S, AD_Unexpected_Message, Unexpected_Message, Result);
       end case;
    end Process_Client_Auth;
 
@@ -3214,7 +3405,12 @@ is
             --  Derive res_master and seal the resumption PSK into a
             --  stateless ticket (Sealed_Len = 0 => no active TEK => no NST).
             Store_Resumption_Secrets
-              (S, Nonce, Age_Add, D.Peer_Leaf.Present, Sealed, Sealed_Len);
+              (S,
+               Nonce,
+               Age_Add,
+               D.Peer_Leaf.Present or else S.Auth.Resumed_Client_Auth,
+               Sealed,
+               Sealed_Len);
 
             if Sealed_Len > 0 then
                Send_New_Session_Ticket_13 (S, Nonce, Age_Add, Sealed, Sealed_Len);
@@ -3222,7 +3418,20 @@ is
             end if;
          end;
 
-         Set_State (S, Connected);
+         S.Auth.Finished_Verified := True;
+         S.Use_EMS := False;
+         S.Negotiated_Group :=
+           (if S.HC.KE.Negotiated then S.HC.KE.Curve else Group_None);
+         S.Negotiated_Sig_Scheme := S.HC.Negotiated_Sig_Algo;
+         declare
+            Connected_OK : Boolean;
+         begin
+            Commit_Connected_State (S, Connected_OK);
+            if not Connected_OK then
+               Result := Error_Alert;
+               return;
+            end if;
+         end;
          S.Handshake_Just_Done := True;
          --  If there's pending output (e.g., NewSessionTicket),
          --  return Has_Output first so the caller drains it
@@ -3247,10 +3456,15 @@ is
         Pre =>
           S.State = Wait_Client_Finished
           and then S.Role = Role_Server
+          and then Used (D.Reasm) = 0
           and then Data'First = 0
           and then Len > 0
           and then Data'Last < N32'Last
-          and then Len - 1 <= Data'Last
+          and then Len - 1 <= Data'Last,
+        Post =>
+          Used (D.Reasm) = 0
+          and then Session_Security_Invariant (S)
+          and then (if S.State = Error_State then Result /= Plaintext_Ready)
       is
          Msg_Type : Maybe_HS_Msg;
          Msg_Len  : N32;
@@ -3375,7 +3589,10 @@ is
             --  Finished (which uses Client_HS keys we do have).
             --  Bounded to defend against a buggy/malicious
             --  peer streaming garbage indefinitely.
-            if S.HC.Early_Data_Offered and then S.HC.Skipped_Early_Data_Records < 32 then
+            if S.HC.Early_Data_Offered
+              and then Used (D.Reasm) = 0
+              and then S.HC.Skipped_Early_Data_Records < 32
+            then
                S.HC.Skipped_Early_Data_Records := S.HC.Skipped_Early_Data_Records + 1;
                Result := OK;
                return;
@@ -3467,6 +3684,16 @@ is
                   return;
                end if;
 
+               --  RFC 8446 4.4.4 / 5.1: Client Finished ends the client's
+               --  handshake flight; trailing bytes coalesced behind a
+               --  fragmented Client Finished span the app-key boundary and
+               --  MUST be rejected with unexpected_message.
+               if Pos < Plain_Len then
+                  Reset (D.Reasm);
+                  Fail_With_App_Alert (S, AD_Unexpected_Message, Unexpected_Message, Result);
+                  return;
+               end if;
+
                declare
                   Full     : constant Message_Bytes := Message (D.Reasm);
                   Full_Len : constant N32 := Full'Length;
@@ -3474,6 +3701,9 @@ is
                   Reset (D.Reasm);
                   Dispatch_Finished_Message (Byte_Seq (Full), Full_Len, Result);
                end;
+               pragma Assert
+                 (if S.State = Connected
+                  then Pos = Plain_Len and then Used (D.Reasm) = 0);
                return;
             end;
          end if;
@@ -3551,27 +3781,37 @@ is
       case Rec.Content is
          when Records.Content_Change_Cipher_Spec =>
             --  CCS for middlebox compatibility.
-            --  RFC 8446 Section 5: MUST be a single byte 0x01.
-            --  Only one CCS is allowed per direction.
-            S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-            if Rec.Fragment_Len = 1 and then not S.HC.CCS_Received then
-               S.HC.CCS_Received := True;
-               Result := OK;
-            else
-               --  Invalid CCS (wrong length or duplicate)
-               declare
-                  Ignored_A : N32;
-               begin
-                  Abort_Flight (S);
-                  Records.Build_Alert_Record (2, AD_Unexpected_Message, S.Server_App, S.Output, Ignored_A);
-               end;
-               Enter_Error_State (S, Unexpected_Message);
-               if Output_Pending (S) > 0 then
-                  Result := Has_Output;
+            --  RFC 8446 Section 5: MUST be a single byte 0x01, at most once,
+            --  and never interleaved with a fragmented handshake message.
+            declare
+               CCS_Pos : constant N32 := S.Input.Read_Pos + Rec.Fragment_Pos;
+               CCS_OK  : constant Boolean :=
+                 Rec.Fragment_Len = 1
+                 and then S.Input.Storage (Ix (CCS_Pos)) = 16#01#
+                 and then not S.HC.CCS_Received
+                 and then Used (D.Reasm) = 0;
+            begin
+               S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
+               if CCS_OK then
+                  S.HC.CCS_Received := True;
+                  Result := OK;
                else
-                  Result := Error_Alert;
+                  Reset (D.Reasm);
+                  --  Invalid CCS (wrong length, bad byte, duplicate, or mid-reasm)
+                  declare
+                     Ignored_A : N32;
+                  begin
+                     Abort_Flight (S);
+                     Records.Build_Alert_Record (2, AD_Unexpected_Message, S.Server_App, S.Output, Ignored_A);
+                  end;
+                  Enter_Error_State (S, Unexpected_Message);
+                  if Output_Pending (S) > 0 then
+                     Result := Has_Output;
+                  else
+                     Result := Error_Alert;
+                  end if;
                end if;
-            end if;
+            end;
 
          when Records.Content_Application_Data =>
             --  H_PCF_App_Data may need to emit one encrypted alert. If the
@@ -3620,7 +3860,13 @@ is
    ----------------------------------------------------------------------
 
    procedure Reset_Post_HS_Reasm (S : in out Session)
-   with Post => Post_HS_Reasm.Used (S.Post_HS) = 0;
+   with
+     Post =>
+       Post_HS_Reasm.Used (S.Post_HS) = 0
+       and then S.State = S.State'Old
+       and then Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and then Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and then Has_Plaintext (S) = Has_Plaintext (S)'Old;
 
    procedure Reset_Post_HS_Reasm (S : in out Session) is
    begin
@@ -3637,9 +3883,13 @@ is
       Suite  : in TLS13_Suite;
       Result : out Action)
    with
-     Pre =>
+     Pre  =>
        Msg'First = 0
-       and then S.App_Secret_Len in 32 | 48;
+       and then S.App_Secret_Len in 32 | 48
+       and then Session_Security_Invariant (S),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Process_Key_Update_Message
      (S      : in out Session;
@@ -3717,7 +3967,12 @@ is
 
    procedure Dispatch_Post_HS_Message
      (S : in out Session; Was_Key_Update : out Boolean; Result : out Action)
-   with Pre => Post_HS_Reasm.Has_Message (S.Post_HS), Post => Post_HS_Reasm.Used (S.Post_HS) = 0;
+   with
+     Pre  => Post_HS_Reasm.Has_Message (S.Post_HS) and then Session_Security_Invariant (S),
+     Post =>
+       Post_HS_Reasm.Used (S.Post_HS) = 0
+       and then Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Dispatch_Post_HS_Message
      (S : in out Session; Was_Key_Update : out Boolean; Result : out Action) is
@@ -3749,11 +4004,15 @@ is
    procedure Process_Post_HS_Handshake_Bytes
      (S : in out Session; Plaintext : in Byte_Seq; Plain_Len : in N32; Result : out Action)
    with
-     Pre =>
+     Pre  =>
        S.State in Connected | Closing
+       and then Session_Security_Invariant (S)
        and then Plaintext'First = 0
        and then Plaintext'Last < IO_Buffer_Capacity
-       and then Plain_Len <= N32 (Plaintext'Length);
+       and then Plain_Len <= N32 (Plaintext'Length),
+     Post =>
+       Session_Security_Invariant (S)
+       and then (if S.State = Error_State then Result /= Plaintext_Ready);
 
    procedure Process_Post_HS_Handshake_Bytes
      (S : in out Session; Plaintext : in Byte_Seq; Plain_Len : in N32; Result : out Action)
@@ -3764,6 +4023,8 @@ is
 
       while Pos < Plain_Len loop
          pragma Loop_Invariant (Pos <= Plain_Len);
+         pragma Loop_Invariant (Result = OK);
+         pragma Loop_Invariant (Session_Security_Invariant (S));
 
          --  Same ADT idiom as the client twin: Wanted/Append derive all
          --  the old Len/Need bookkeeping; the phase flip is structural.
@@ -4104,12 +4365,11 @@ is
                   --  close_notify. RFC 8446 6.1 deprecates these
                   --  but keeps user_canceled for back-compat.
                   if Plaintext (1) = 90 then
-                     --  Check BEFORE incrementing: the counter then never exceeds the
-                     --  cap, so the bound holds BY CONSTRUCTION rather than being
-                     --  asserted. Behaviour is identical (the same alert/record
-                     --  triggers the error either way) and it is what makes the
-                     --  narrowed field subtype and its AoRTE check provable.
-                     if S.Warning_Alerts_Recvd >= Max_Warning_Alerts then
+                     --  RFC 8446 5.1: alerts must not interleave a fragmented
+                     --  post-handshake message.
+                     if Post_HS_Reasm.Used (S.Post_HS) > 0 then
+                        Send_Encrypted_Alert (S, Unexpected_Message, Result);
+                     elsif S.Warning_Alerts_Recvd >= Max_Warning_Alerts then
                         declare
                            Ignored_A : N32;
                         begin
