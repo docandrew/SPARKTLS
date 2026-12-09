@@ -1,0 +1,74 @@
+name: SUPERCOP
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Same ubuntu-24.04 runner pin as ci.yml (glibc 2.39 vs flake glibc 2.42).
+jobs:
+  supercop-checksums:
+    env:
+      ALR_NON_INTERACTIVE: "1"
+      NO_COLOR: "1"
+    name: SUPERCOP checksums (all 25 primitives)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: false
+
+      - name: Fetch sibling crates
+        run: bash ci/fetch-deps.sh
+
+      - uses: DeterminateSystems/nix-installer-action@e50d5f73bfe71c2dd0aa4218de8f4afa59f8f81d # v16
+
+      - name: Run SUPERCOP checksum, memory-safety & overlap tests
+        run: nix develop --command bash tests/supercop/run.sh all
+
+      - name: Upload SUPERCOP results & logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: supercop-checksum-logs
+          if-no-files-found: ignore
+          path: |
+            /tmp/spark_supercop_work/results.tsv
+            /tmp/spark_supercop_work/last_*.log
+
+  supercop-timecop:
+    env:
+      ALR_NON_INTERACTIVE: "1"
+      NO_COLOR: "1"
+    name: SUPERCOP TIMECOP (Valgrind constant-time)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: false
+
+      - name: Fetch sibling crates
+        run: bash ci/fetch-deps.sh
+
+      - uses: DeterminateSystems/nix-installer-action@e50d5f73bfe71c2dd0aa4218de8f4afa59f8f81d # v16
+
+      - name: Run SUPERCOP TIMECOP strict constant-time checks
+        run: nix develop --command bash tests/supercop/run.sh timecop
+
+      - name: Upload TIMECOP logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: supercop-timecop-logs
+          if-no-files-found: ignore
+          path: |
+            /tmp/spark_supercop_timecop/results.tsv
+            /tmp/spark_supercop_timecop/last_*.log

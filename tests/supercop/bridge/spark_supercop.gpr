@@ -1,0 +1,40 @@
+with "sparktls.gpr";
+with "sparkmldsa.gpr";
+with "sparkmlkem.gpr";
+with "sparktlscrypto.gpr";
+with "sparknacl.gpr";
+
+library project Spark_Supercop is
+   type Mode_Kind is ("native", "timecop");
+   Build_Mode : Mode_Kind := External ("SPARK_SUPERCOP_MODE", "native");
+
+   Mode_Suffix := "";
+   case Build_Mode is
+      when "native"  => Mode_Suffix := "";
+      when "timecop" => Mode_Suffix := "/timecop";
+   end case;
+
+   for Library_Name       use "spark_supercop";
+   for Library_Kind       use "static";
+   for Library_Dir        use "lib" & Mode_Suffix;
+   for Object_Dir         use "obj" & Mode_Suffix;
+   for Create_Missing_Dirs use "True";
+   for Source_Dirs        use ("src");
+   for Library_Interface  use ("Spark_Supercop");
+   for Library_Standalone use "standard";
+   for Library_Auto_Init  use "false";
+
+   Mode_Switches := ();
+   case Build_Mode is
+      when "native" =>
+         Mode_Switches := ("-O3", "-gnatn", "-fno-tree-vrp", "-march=native", "-mtune=native");
+      when "timecop" =>
+         Mode_Switches := ("-O2", "-g", "-fno-tree-vrp", "-march=x86-64-v2", "-fno-tree-vectorize");
+   end case;
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        Mode_Switches &
+        ("-gnatp", "-ffunction-sections", "-fdata-sections");
+   end Compiler;
+end Spark_Supercop;
