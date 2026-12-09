@@ -57,6 +57,40 @@ eval "$(cd "$BRIDGE" && alr exec -- sh -c '
   echo "export PATH=\"$PATH\""
 ')"
 
+# Inside `nix develop`, Alire's toolchain gcc links against the host dynamic
+# loader (/lib64/ld-linux-x86-64.so.2), which lacks libc6-dbg on GitHub's
+# ubuntu-24.04 runners and causes Nix's Valgrind (TIMECOP=1) to abort.
+# Mirror tests/ctgrind/run.sh by pointing the ELF interpreter at Nix's loader
+# via a slash-free wrapper (SUPERCOP turns compiler strings into filenames).
+SC_CC="gcc"
+SC_CXX="g++"
+if [ -n "${NIX_CC:-}" ] && [ -f "$NIX_CC/nix-support/dynamic-linker" ]; then
+  NIX_LD="$(cat "$NIX_CC/nix-support/dynamic-linker")"
+  REAL_GCC="$(command -v gcc)"
+  REAL_GXX="$(command -v g++)"
+  mkdir -p "$WORK/bin"
+  for pair in "sc-gcc:$REAL_GCC" "sc-g++:$REAL_GXX"; do
+    wname="${pair%%:*}"
+    rbin="${pair#*:}"
+    cat > "$WORK/bin/$wname" <<WRAP
+#!/usr/bin/env bash
+link=1
+for a in "\$@"; do
+  case "\$a" in -c|-S|-E|--version|-v) link=0 ;; esac
+done
+if [ "\$link" = "1" ]; then
+  exec "$rbin" "\$@" -Wl,--dynamic-linker="$NIX_LD"
+else
+  exec "$rbin" "\$@"
+fi
+WRAP
+    chmod +x "$WORK/bin/$wname"
+  done
+  export PATH="$WORK/bin:$PATH"
+  SC_CC="sc-gcc"
+  SC_CXX="sc-g++"
+fi
+
 # Resolve exact archives from alr environment
 LIBS=("$BRIDGE_LIB")
 IFS=':' read -ra GPR_DIRS <<< "$GPR_PATH"
@@ -110,12 +144,12 @@ if [ ! -d "$SC_DIR" ]; then
   tar -xJf "$TARBALL" -C "$WORK"
   if [ "${TIMECOP:-}" != "" ]; then
     # Valgrind-safe baseline ISA (avoids Zen 5 AVX-512 SIGILL under Valgrind)
-    printf 'gcc -march=x86-64-v2 -mtune=generic -O2 -g -fno-tree-vectorize -fwrapv\n' > "$SC_DIR/okcompilers/c"
-    printf 'g++ -march=x86-64-v2 -mtune=generic -O2 -g -fno-tree-vectorize -fwrapv\n' > "$SC_DIR/okcompilers/cpp"
+    printf '%s -march=x86-64-v2 -mtune=generic -O2 -g -fno-tree-vectorize -fwrapv\n' "$SC_CC" > "$SC_DIR/okcompilers/c"
+    printf '%s -march=x86-64-v2 -mtune=generic -O2 -g -fno-tree-vectorize -fwrapv\n' "$SC_CXX" > "$SC_DIR/okcompilers/cpp"
   else
     # Keep a single fast native GCC compiler in okcompilers/c so runs are snappy
-    printf 'gcc -march=native -mtune=native -O3 -fomit-frame-pointer -fwrapv\n' > "$SC_DIR/okcompilers/c"
-    printf 'g++ -march=native -mtune=native -O3 -fomit-frame-pointer -fwrapv\n' > "$SC_DIR/okcompilers/cpp"
+    printf '%s -march=native -mtune=native -O3 -fomit-frame-pointer -fwrapv\n' "$SC_CC" > "$SC_DIR/okcompilers/c"
+    printf '%s -march=native -mtune=native -O3 -fomit-frame-pointer -fwrapv\n' "$SC_CXX" > "$SC_DIR/okcompilers/cpp"
   fi
 fi
 
