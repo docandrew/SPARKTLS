@@ -427,11 +427,17 @@ is
      Pre => Id.Has_Identity and then Identity_Valid (Id)
    is
       Is_12       : constant Boolean := Version = TLS_1_2 or else HC.Cfg.Versions = TLS_1_2_Only;
-      Sig_OK      : Boolean := HC.Peer_Sig_Algo_Count = 0;
+      Sig_OK      : Boolean := False;
       Family_OK   : Boolean := True;
       Curve_OK    : Boolean := True;
    begin
       Suite := Suite_None;
+      if not Identity_Can_Sign (Id, HC.Cfg.Sign)
+        or else not Identity_Key_Allowed (Id, HC.Cfg.Algorithms, HC.Cfg.Min_RSA_Bits)
+      then
+         Fits := False;
+         return;
+      end if;
       if HC.Cfg.PQ_Policy = PQ_Required and then not Is_PQ_Signing_Algo (Id.Sign_Algo) then
          Fits := False;
          return;
@@ -440,22 +446,55 @@ is
          Fits := False;
          return;
       end if;
-      for J in 0 .. HC.Peer_Sig_Algo_Count - 1 loop
-         pragma Loop_Invariant (J < HC.Peer_Sig_Algo_Count);
-         if HC.Peer_Sig_Algos (J) /= Scheme_None
-           and then Sig_Scheme_Allowed_For_PQ (HC.Cfg.PQ_Policy, HC.Peer_Sig_Algos (J))
-           and then SPARKTLS.Handshake.Sig_Algo_Compatible_With_Cert
-                      (HC.Peer_Sig_Algos (J), Id.Sign_Algo, Allow_PKCS1_v1_5 => Is_12)
-           and then (if Id.Sign_Pref_Count > 0 then
-                       Sig_Scheme_In_List (HC.Peer_Sig_Algos (J), Id.Sign_Prefs, Id.Sign_Pref_Count)
-                     elsif HC.Cfg.Sign_Sig_Algo_Count > 0 then
-                       Sig_Scheme_In_List
-                         (HC.Peer_Sig_Algos (J), HC.Cfg.Sign_Sig_Algos, HC.Cfg.Sign_Sig_Algo_Count)
-                     else True)
-         then
+      if HC.Peer_Sig_Algo_Count = 0 then
+         --  Client omitted signature_algorithms (TLS 1.2): honour explicit
+         --  signing preferences when configured, else accept any compatible key.
+         if Id.Sign_Pref_Count > 0 then
+            for J in 0 .. Id.Sign_Pref_Count - 1 loop
+               pragma Loop_Invariant (J < Id.Sign_Pref_Count);
+               if Id.Sign_Prefs (J) /= Scheme_None
+                 and then Sig_Scheme_Allowed_For_PQ (HC.Cfg.PQ_Policy, Id.Sign_Prefs (J))
+                 and then SPARKTLS.Handshake.Sig_Algo_Compatible_With_Cert
+                            (Id.Sign_Prefs (J), Id.Sign_Algo, Allow_PKCS1_v1_5 => Is_12)
+               then
+                  Sig_OK := True;
+               end if;
+            end loop;
+         elsif HC.Cfg.Sign_Sig_Algo_Count > 0 then
+            for J in 0 .. HC.Cfg.Sign_Sig_Algo_Count - 1 loop
+               pragma Loop_Invariant (J < HC.Cfg.Sign_Sig_Algo_Count);
+               if HC.Cfg.Sign_Sig_Algos (J) /= Scheme_None
+                 and then Sig_Scheme_Allowed_For_PQ (HC.Cfg.PQ_Policy, HC.Cfg.Sign_Sig_Algos (J))
+                 and then SPARKTLS.Handshake.Sig_Algo_Compatible_With_Cert
+                            (HC.Cfg.Sign_Sig_Algos (J), Id.Sign_Algo, Allow_PKCS1_v1_5 => Is_12)
+               then
+                  Sig_OK := True;
+               end if;
+            end loop;
+         else
             Sig_OK := True;
          end if;
-      end loop;
+      else
+         for J in 0 .. HC.Peer_Sig_Algo_Count - 1 loop
+            pragma Loop_Invariant (J < HC.Peer_Sig_Algo_Count);
+            if HC.Peer_Sig_Algos (J) /= Scheme_None
+              and then Sig_Scheme_Allowed_For_PQ (HC.Cfg.PQ_Policy, HC.Peer_Sig_Algos (J))
+              and then SPARKTLS.Handshake.Sig_Algo_Compatible_With_Cert
+                         (HC.Peer_Sig_Algos (J), Id.Sign_Algo, Allow_PKCS1_v1_5 => Is_12)
+              and then (if Id.Sign_Pref_Count > 0 then
+                          Sig_Scheme_In_List
+                            (HC.Peer_Sig_Algos (J), Id.Sign_Prefs, Id.Sign_Pref_Count)
+                        elsif HC.Cfg.Sign_Sig_Algo_Count > 0 then
+                          Sig_Scheme_In_List
+                            (HC.Peer_Sig_Algos (J),
+                             HC.Cfg.Sign_Sig_Algos,
+                             HC.Cfg.Sign_Sig_Algo_Count)
+                        else True)
+            then
+               Sig_OK := True;
+            end if;
+         end loop;
+      end if;
       --  RFC 8446 4.2.4: an identity marked Must_Match_Issuer needs the
       --  client's certificate_authorities to name one of its issuers.
       if Id.Must_Match_Issuer
@@ -504,7 +543,12 @@ is
             if Picked /= null then
                --  A selector result is application data: validate it here,
                --  exactly as Configure validates the default identity.
-               if Picked.Has_Identity and then Identity_Valid (Picked.all) then
+               if Picked.Has_Identity
+                 and then Identity_Valid (Picked.all)
+                 and then Identity_Can_Sign (Picked.all, S.HC.Cfg.Sign)
+                 and then Identity_Key_Allowed
+                            (Picked.all, S.HC.Cfg.Algorithms, S.HC.Cfg.Min_RSA_Bits)
+               then
                   S.HC.Cfg.Local := Valid_Identity_Access (Picked);
                else
                   Send_Alert_And_Error (S, Handshake_Failure, Result);

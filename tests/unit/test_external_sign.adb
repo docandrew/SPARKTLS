@@ -4,14 +4,19 @@
 --
 --  Usage: test_external_sign <p256.crt> <p256.key> [<rsa.crt> <rsa.key>]
 with Det_Random_Lib;
+with Test_Pool;
 with Ada.Command_Line;
 with Ada.Text_IO;   use Ada.Text_IO;
 with Interfaces;    use Interfaces;
 with SPARKNaCl;     use SPARKNaCl;
 with SPARKTLS;      use SPARKTLS;
+with SPARKTLS.Server;
+with SPARKTLS.Client;
 with SPARKTLS.Credentials;
 with SPARKTLS.Cert_Verify;
 with SPARKTLS.External_Signing;
+with SPARKTLS.PEM;
+with SPARKTLS.Handshake;
 with SPARKTLS.Handshake.TLS13;
 with SPARKTLS.Handshake.TLS12;
 with SPARKTLSCrypto.P256.ECDSA;
@@ -312,15 +317,219 @@ begin
       end;
    end if;
 
-   --  6. ECDSA_Raw_To_DER rejects a wrong length.
+   --  6. ECDSA_Raw_To_DER rejects wrong length, zero r/s, and r/s >= n.
    declare
-      Bad  : constant Byte_Seq (0 .. 62) := (others => 1);
-      DER  : Byte_Seq (0 .. External_Signing.Max_ECDSA_DER_Len - 1);
-      DL   : N32;
-      DOK  : Boolean;
+      Bad      : constant Byte_Seq (0 .. 62) := (others => 1);
+      Zero_R   : Byte_Seq (0 .. 63) := (others => 1);
+      Zero_S   : Byte_Seq (0 .. 63) := (others => 1);
+      Over_N   : Byte_Seq (0 .. 63) := (others => 16#FF#);
+      DER      : Byte_Seq (0 .. External_Signing.Max_ECDSA_DER_Len - 1);
+      DL       : N32;
+      DOK      : Boolean;
    begin
       External_Signing.ECDSA_Raw_To_DER (Bad, 32, DER, DL, DOK);
       Check ("ECDSA_Raw_To_DER rejects 63-byte input", not DOK and DL = 0);
+
+      Zero_R (0 .. 31) := (others => 0);
+      External_Signing.ECDSA_Raw_To_DER (Zero_R, 32, DER, DL, DOK);
+      Check ("ECDSA_Raw_To_DER rejects r = 0 and zeroes output",
+             not DOK and then DL = 0 and then (for all B of DER => B = 0));
+
+      Zero_S (32 .. 63) := (others => 0);
+      External_Signing.ECDSA_Raw_To_DER (Zero_S, 32, DER, DL, DOK);
+      Check ("ECDSA_Raw_To_DER rejects s = 0 and zeroes output",
+             not DOK and then DL = 0 and then (for all B of DER => B = 0));
+
+      External_Signing.ECDSA_Raw_To_DER (Over_N, 32, DER, DL, DOK);
+      Check ("ECDSA_Raw_To_DER rejects r/s >= P-256 order n",
+             not DOK and then DL = 0 and then (for all B of DER => B = 0));
+   end;
+
+   --  7. Round 3 PEM & Invoke_Signer hardening checks.
+   declare
+      R : PEM.Decode_Result;
+      Trunc_PEM    : constant String :=
+        "-----BEGIN CERTIFICATE-----" & ASCII.LF & "AQIDBA==" & ASCII.LF;
+      Mismatch_PEM : constant String :=
+        "-----BEGIN CERTIFICATE-----" & ASCII.LF & "AQIDBA==" & ASCII.LF
+        & "-----END PRIVATE KEY-----" & ASCII.LF;
+      Stray_PEM    : constant String :=
+        "-----BEGIN CERTIFICATE-----" & ASCII.LF & "AQ!IDBA==" & ASCII.LF
+        & "-----END CERTIFICATE-----" & ASCII.LF;
+      Valid_Key_PEM : constant String :=
+        "-----BEGIN PRIVATE KEY-----" & ASCII.LF & "AQIDBA==" & ASCII.LF
+        & "-----END PRIVATE KEY-----" & ASCII.LF;
+   begin
+      PEM.Decode (Trunc_PEM, R);
+      Check ("PEM.Decode rejects truncated PEM (missing END)", not R.OK);
+      PEM.Decode (Mismatch_PEM, R);
+      Check ("PEM.Decode rejects mismatched END label", not R.OK);
+      PEM.Decode (Stray_PEM, R);
+      Check ("PEM.Decode rejects stray non-Base64 chars", not R.OK);
+      PEM.Decode (Valid_Key_PEM, R, Expected_Label => PEM.Label_Certificate);
+      Check ("PEM.Decode Expected_Label rejects PRIVATE KEY as CERTIFICATE",
+             not R.OK and then R.DER_Len = 0);
+   end;
+
+   declare
+      Signer_Called : Boolean := False;
+      procedure Spy_Signer
+        (Id      : in     Identity;
+         Scheme  : in     Maybe_Sig_Scheme;
+         Message : in     Byte_Seq;
+         Digest  : in     Byte_Seq;
+         Sig     :    out Byte_Seq;
+         Sig_Len :    out N32;
+         Status  :    out Sign_Status)
+      is
+         pragma Unreferenced (Id, Scheme, Message, Digest);
+      begin
+         Signer_Called := True;
+         Sig := (others => 0);
+         Sig_Len := 0;
+         Status := Failed;
+      end Spy_Signer;
+      Out_Sig : Byte_Seq (0 .. 511);
+      Out_Len : N32;
+      Out_OK  : Boolean;
+      Dig     : constant Byte_Seq (0 .. 63) := (others => 1);
+      Msg     : constant Byte_Seq (0 .. 15) := (others => 2);
+   begin
+      --  Cert is P-256, scheme is RSA-PSS -> must fail BEFORE calling Spy_Signer.
+      Handshake.Invoke_Signer
+        (Spy_Signer'Unrestricted_Access, Pub_Id, Sig_RSA_PSS_SHA256, True,
+         Msg, Dig, 32, Out_Sig, Out_Len, Out_OK);
+      Check ("Invoke_Signer rejects cert-incompatible scheme before calling HSM",
+             not Out_OK and then not Signer_Called);
+
+      --  Mismatched digest length (48 for P-256 SHA-256) -> rejected before HSM.
+      Handshake.Invoke_Signer
+        (Spy_Signer'Unrestricted_Access, Pub_Id, Sig_ECDSA_P256_SHA256, True,
+         Msg, Dig, 48, Out_Sig, Out_Len, Out_OK);
+      Check ("Invoke_Signer rejects mismatched digest length before calling HSM",
+             not Out_OK and then not Signer_Called);
+   end;
+
+   --  8. Set_Identity rejects corrupted RSA private exponent d.
+   if RSA_OK then
+      declare
+         Bad_Id  : Identity;
+         Bad_Key : Byte_Seq (0 .. 2047) := (others => 0);
+         Pos     : N32 := 0;
+         Set_OK  : Boolean;
+      begin
+         --  Pack valid n, CORRUPTED d (flip byte), valid e (no CRT)
+         Bad_Key (Pos)     := Byte (RSA_Id.RSA_Mod_Len / 256);
+         Bad_Key (Pos + 1) := Byte (RSA_Id.RSA_Mod_Len mod 256);
+         Pos := Pos + 2;
+         Bad_Key (Pos .. Pos + RSA_Id.RSA_Mod_Len - 1) :=
+           RSA_Id.RSA_Modulus (0 .. RSA_Id.RSA_Mod_Len - 1);
+         Pos := Pos + RSA_Id.RSA_Mod_Len;
+         Bad_Key (Pos)     := Byte (RSA_Id.RSA_Mod_Len / 256);
+         Bad_Key (Pos + 1) := Byte (RSA_Id.RSA_Mod_Len mod 256);
+         Pos := Pos + 2;
+         Bad_Key (Pos .. Pos + RSA_Id.RSA_Mod_Len - 1) :=
+           RSA_Id.RSA_Priv_Exp (0 .. RSA_Id.RSA_Mod_Len - 1);
+         Bad_Key (Pos + RSA_Id.RSA_Mod_Len - 1) :=
+           Bad_Key (Pos + RSA_Id.RSA_Mod_Len - 1) xor 16#02#;
+         Pos := Pos + RSA_Id.RSA_Mod_Len;
+         Bad_Key (Pos)     := Byte (Shift_Right (RSA_Id.RSA_Pub_Exp, 24) and 16#FF#);
+         Bad_Key (Pos + 1) := Byte (Shift_Right (RSA_Id.RSA_Pub_Exp, 16) and 16#FF#);
+         Bad_Key (Pos + 2) := Byte (Shift_Right (RSA_Id.RSA_Pub_Exp, 8) and 16#FF#);
+         Bad_Key (Pos + 3) := Byte (RSA_Id.RSA_Pub_Exp and 16#FF#);
+         Pos := Pos + 4;
+
+         Cert_Verify.Set_Identity
+           (Bad_Id,
+            RSA_Id.Cert_DER (0 .. RSA_Id.Cert_DER_Len - 1),
+            Bad_Key (0 .. Pos - 1),
+            Set_OK);
+         Check ("Set_Identity pairwise check rejects corrupted RSA private exponent d",
+                not Set_OK and then not Bad_Id.Has_Identity);
+      end;
+   end if;
+
+   --  9. Round 3 Configure checks (C3 public-only without Sign, A3 RSA key floor).
+   declare
+      Cfg : Config;
+      SS  : Server_Session;
+      CS  : Client_Session;
+   begin
+      --  C3: Server.Configure rejects public-only identity when Sign = null.
+      Cfg := (Local => Pub_Id'Unchecked_Access, Sign => null, others => <>);
+      SS := Server.Configure (Cfg, Test_Pool.Handshakes);
+      Check ("C3: Server.Configure rejects public-only identity with Sign = null",
+             State (SS) = Error_State and then Last_Error (SS) = Bad_Configuration);
+
+      --  C3 positive control: Server.Configure accepts public-only identity with Sign /= null.
+      Cfg := (Local => Pub_Id'Unchecked_Access,
+              Sign  => P256_Sign'Unrestricted_Access,
+              others => <>);
+      SS := Server.Configure (Cfg, Test_Pool.Handshakes);
+      Check ("C3: Server.Configure accepts public-only identity with external Sign",
+             State (SS) = Wait_Client_Hello);
+
+      --  C3: Client.Configure rejects public-only mTLS identity when Sign = null.
+      Cfg := (Local => Pub_Id'Unchecked_Access,
+              Sign  => null,
+              Skip_Verify => True,
+              others => <>);
+      CS := Client.Configure (Cfg, Test_Pool.Handshakes);
+      Check ("C3: Client.Configure rejects public-only mTLS identity with Sign = null",
+             State (CS) = Error_State and then Last_Error (CS) = Bad_Configuration);
+
+      --  C3 positive control: Client.Configure accepts public-only mTLS identity with Sign /= null.
+      Cfg := (Local => Pub_Id'Unchecked_Access,
+              Sign  => P256_Sign'Unrestricted_Access,
+              Skip_Verify => True,
+              others => <>);
+      CS := Client.Configure (Cfg, Test_Pool.Handshakes);
+      Check ("C3: Client.Configure accepts public-only mTLS identity with external Sign",
+             State (CS) = Client_Hello_Sent);
+
+      --  A3: FIPS mode rejects Min_RSA_Bits < 2048 at Configure.
+      Cfg := (Local        => Key_Id'Unchecked_Access,
+              Algorithms   => FIPS,
+              Min_RSA_Bits => 1024,
+              others       => <>);
+      SS := Server.Configure (Cfg, Test_Pool.Handshakes);
+      Check ("A3: Server.Configure rejects Min_RSA_Bits < 2048 in FIPS mode",
+             State (SS) = Error_State and then Last_Error (SS) = Bad_Configuration);
+
+      Cfg := (Algorithms   => FIPS,
+              Min_RSA_Bits => 1024,
+              Skip_Verify  => True,
+              others       => <>);
+      CS := Client.Configure (Cfg, Test_Pool.Handshakes);
+      Check ("A3: Client.Configure rejects Min_RSA_Bits < 2048 in FIPS mode",
+             State (CS) = Error_State and then Last_Error (CS) = Bad_Configuration);
+
+      if RSA_OK then
+         --  A3: Server.Configure rejects local RSA-2048 when Min_RSA_Bits = 4096.
+         Cfg := (Local        => RSA_Id'Unchecked_Access,
+                 Min_RSA_Bits => 4096,
+                 others       => <>);
+         SS := Server.Configure (Cfg, Test_Pool.Handshakes);
+         Check ("A3: Server.Configure rejects RSA-2048 identity below Min_RSA_Bits=4096",
+                State (SS) = Error_State and then Last_Error (SS) = Bad_Configuration);
+
+         --  A3 positive control: RSA-2048 accepted when Min_RSA_Bits = 2048.
+         Cfg := (Local        => RSA_Id'Unchecked_Access,
+                 Min_RSA_Bits => 2048,
+                 others       => <>);
+         SS := Server.Configure (Cfg, Test_Pool.Handshakes);
+         Check ("A3: Server.Configure accepts RSA-2048 identity at Min_RSA_Bits=2048",
+                State (SS) = Wait_Client_Hello);
+
+         --  A3: Client.Configure rejects local RSA-2048 when Min_RSA_Bits = 4096.
+         Cfg := (Local        => RSA_Id'Unchecked_Access,
+                 Min_RSA_Bits => 4096,
+                 Skip_Verify  => True,
+                 others       => <>);
+         CS := Client.Configure (Cfg, Test_Pool.Handshakes);
+         Check ("A3: Client.Configure rejects RSA-2048 mTLS identity below Min_RSA_Bits=4096",
+                State (CS) = Error_State and then Last_Error (CS) = Bad_Configuration);
+      end if;
    end;
 
    Put_Line ("Total:" & Total'Image & "  Pass:" & Pass'Image & "  Fail:" & Fail'Image);

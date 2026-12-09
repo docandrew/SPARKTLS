@@ -27,10 +27,10 @@ PARENT="$(dirname "$ROOT")"
 # Pins as of 2026-09-15. Override with the environment variable to test
 # against a different revision (e.g. SPARKTLSCRYPTO_REF=master).
 SPARKX509_URL="https://github.com/docandrew/sparkx509.git"
-SPARKX509_REF="${SPARKX509_REF:-80188dace434ac79d0151d8ef34a7e93f849a653}"   # master 2026-12-08 (RFC 5280 DN equality, ocsp-nocheck, duplicate CRL ext rejection & proofs)
+SPARKX509_REF="${SPARKX509_REF:-05aafe71040c003da74ca07b794c22401e8af292}"   # master 2026-12-09 (Round 3 X.509 parser/name/CRL/OCSP hardening & proofs)
 
 SPARKTLSCRYPTO_URL="https://github.com/docandrew/sparktlscrypto.git"
-SPARKTLSCRYPTO_REF="${SPARKTLSCRYPTO_REF:-c1b098a5a74980c3aa568367a89ff6d77167af9e}"   # master 2026-12-04 (Fiat-Crypto pure-SPARK P-384 + fixed-base table)
+SPARKTLSCRYPTO_REF="${SPARKTLSCRYPTO_REF:-21dc0ba18801e2507fa37fbcf3149fedc81d617a}"   # master 2026-12-09 (Round 3 anti-DSE stack scrubbing for P-384/RSA/HMAC_DRBG)
 
 
 # ML-KEM-768/1024 for hybrid & pure PQ key exchange (a library dependency).

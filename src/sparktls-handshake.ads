@@ -51,15 +51,25 @@ is
    procedure ECDSA_To_DER
      (R_Raw, S_Raw : in Byte_Seq; Half_Len : in N32; DER_Out : out Byte_Seq; DER_Len : out N32)
    with
-     Pre =>
+     Global => null,
+     Pre    =>
        R_Raw'First = 0
-       and R_Raw'Last >= Half_Len - 1
-       and S_Raw'First = 0
-       and S_Raw'Last >= Half_Len - 1
-       and Half_Len in 32 | 48
-       and DER_Out'First = 0
-       and DER_Out'Last >= Max_ECDSA_DER_Len - 1,
-     Post => DER_Len <= Max_ECDSA_DER_Len;
+       and then R_Raw'Last >= Half_Len - 1
+       and then S_Raw'First = 0
+       and then S_Raw'Last >= Half_Len - 1
+       and then Half_Len in 32 | 48
+       and then DER_Out'First = 0
+       and then DER_Out'Last >= Max_ECDSA_DER_Len - 1,
+     Post   =>
+       DER_Len <= Max_ECDSA_DER_Len
+       and then (if DER_Len > 0 then
+                   DER_Len in 8 .. (if Half_Len = 32 then 72 else 104)
+                   and then DER_Out (0) = 16#30#
+                   and then N32 (DER_Out (1)) = DER_Len - 2
+                   and then (for some I in 0 .. Half_Len - 1 => R_Raw (I) /= 0)
+                   and then (for some I in 0 .. Half_Len - 1 => S_Raw (I) /= 0)
+                 else
+                   (for all I in DER_Out'Range => DER_Out (I) = 0));
 
    ----------------------------------------------------------------------------
    --  External signing (Config.Sign), shared by the TLS 1.3 and 1.2
@@ -79,25 +89,70 @@ is
    is ((Valid_TLS13_Scheme (S) and then not Is_PQ_Sig_Scheme (S))
        or else S in Sig_RSA_PKCS1_SHA256 | Sig_RSA_PKCS1_SHA384 | Sig_RSA_PKCS1_SHA512);
 
+   --  Expected pre-hash digest length for Scheme (0 for pure-message schemes
+   --  Ed25519 / ML-DSA and for Scheme_None).
+   function Expected_Digest_Len (S : Maybe_Sig_Scheme) return N32
+   is (case S is
+         when Sig_RSA_PKCS1_SHA256 | Sig_RSA_PSS_SHA256 | Sig_ECDSA_P256_SHA256 => 32,
+         when Sig_RSA_PKCS1_SHA384 | Sig_RSA_PSS_SHA384 | Sig_ECDSA_P384_SHA384 => 48,
+         when Sig_RSA_PKCS1_SHA512 | Sig_RSA_PSS_SHA512                         => 64,
+         when others                                                            => 0);
+
+   --  Exact wire signature length shape by scheme.
+   function Sig_Shape_Valid
+     (Scheme : Maybe_Sig_Scheme; Id : Identity; Sig_Len : N32) return Boolean
+   is (case Scheme is
+         when Sig_Ed25519                                                        => Sig_Len = 64,
+         when Sig_MLDSA_44                                                       => Sig_Len = 2420,
+         when Sig_MLDSA_65                                                       => Sig_Len = 3309,
+         when Sig_MLDSA_87                                                       => Sig_Len = 4627,
+         when Sig_ECDSA_P256_SHA256                                              => Sig_Len in 8 .. 72,
+         when Sig_ECDSA_P384_SHA384                                              => Sig_Len in 8 .. 104,
+         when Sig_RSA_PKCS1_SHA256 | Sig_RSA_PKCS1_SHA384 | Sig_RSA_PKCS1_SHA512
+            | Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512      =>
+           Id.RSA_Mod_Len in 64 .. 512 and then Sig_Len = Id.RSA_Mod_Len,
+         when Scheme_None                                                        => False);
+
    --  Hash (Message) under the hash the scheme names. Digest_Len is 0 for
-   --  Ed25519 (PureEdDSA signs the message) and for schemes with no hash.
+   --  Ed25519 / ML-DSA (pure-message schemes) and for Scheme_None.
    procedure Scheme_Digest
      (Scheme     : in     Maybe_Sig_Scheme;
       Message    : in     Byte_Seq;
       Digest     :    out Byte_Seq;
       Digest_Len :    out N32)
    with
-     Pre  => Message'First = 0
-             and then Message'Length in 1 .. 4096
-             and then Digest'First = 0
-             and then Digest'Last = 63,
-     Post => Digest_Len in 0 | 32 | 48 | 64;
+     Global => null,
+     Pre    => Message'First = 0
+               and then Message'Length in 1 .. 4096
+               and then Digest'First = 0
+               and then Digest'Last = 63,
+     Post   => Digest_Len = Expected_Digest_Len (Scheme);
+
+   --  Pick a TLS sig-algo wire code...
+   function Sig_Algo_Compatible_With_Cert
+     (Scheme : Maybe_Sig_Scheme; Cert : Signing_Algorithm; Allow_PKCS1_v1_5 : Boolean := False)
+      return Boolean
+   is (Scheme = Scheme_None
+       or else (case Cert is
+                  when Sign_Ed25519 => Scheme = Sig_Ed25519,
+                  when Sign_ECDSA_P256 => Scheme = Sig_ECDSA_P256_SHA256,
+                  when Sign_ECDSA_P384 => Scheme = Sig_ECDSA_P384_SHA384,
+                  when Sign_RSA_PSS =>
+                    Scheme in Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512
+                    or else (Allow_PKCS1_v1_5
+                             and then Scheme in
+                                        Sig_RSA_PKCS1_SHA256
+                                        | Sig_RSA_PKCS1_SHA384
+                                        | Sig_RSA_PKCS1_SHA512),
+                  when Sign_MLDSA_44 => Scheme = Sig_MLDSA_44,
+                  when Sign_MLDSA_65 => Scheme = Sig_MLDSA_65,
+                  when Sign_MLDSA_87 => Scheme = Sig_MLDSA_87,
+                  when Sign_None => False));
 
    --  Ask the application's signer for a signature and check the shape of
-   --  what comes back. The scheme is validated BEFORE the callback runs, so
-   --  a request the site could not use never reaches an HSM. The caller
-   --  then verifies the signature against the identity's public key; nothing
-   --  reaches the wire unverified. The local key fields are never read.
+   --  what comes back. Validates Id.Has_Identity, scheme/version compatibility,
+   --  certificate key compatibility, digest length, and message presence BEFORE
+   --  invoking the callback so an unusable request never reaches an HSM.
    procedure Invoke_Signer
      (Sign       : in     Sign_Fn;
       Id         : in     Identity;
@@ -118,47 +173,16 @@ is
              and then Sig'Length in 512 .. 5120
              and then (if Is_PQ_Sig_Scheme (Scheme) then Sig'Length >= Max_CV_Sig_Bytes),
      Post => (if Sig_OK then
-                Sig_Len in 1 .. Sig'Length
+                Id.Has_Identity
+                and then Sig_Len in 1 .. Sig'Length
                 and then (if For_TLS13 then Valid_TLS13_Scheme (Scheme)
-                          else Valid_TLS12_Scheme (Scheme)));
-
-   --  Pick a TLS sig-algo wire code that is (a) acceptable to the
-   --  server (appears in Sig_Algs as a 2-byte big-endian list) and
-   --  (b) compatible with our cert key type. Walks the server's list
-   --  in order and returns the first match. Returns 0 if no match
-   --  caller should treat that as a CertificateVerify-impossible
-   --  situation and either send an empty Cert or fail the handshake.
-   --
-   --  Sig_Algs layout: a flat byte buffer of (count*2) bytes where
-   --  each pair is a 2-byte big-endian sig algo code (RFC 8446
-   --  4.2.3 / RFC 5246 7.4.1.4.1).
-   --
-   --  Used by TLS 1.3 client (CertReq's signature_algorithms
-   --  extension body) and TLS 1.2 client (CertReq's
-   --  supported_signature_algorithms field).
-   --  Allow_PKCS1_v1_5: True only for TLS 1.2 callers. RFC 8446
-   --  4.2.3 forbids RSA-PKCS1-v1_5 codes from being selected for
-   --  TLS 1.3 CertificateVerify even though servers may list them
-   --  in `signature_algorithms` for back-compat.
-   function Sig_Algo_Compatible_With_Cert
-     (Scheme : Maybe_Sig_Scheme; Cert : Signing_Algorithm; Allow_PKCS1_v1_5 : Boolean := False)
-      return Boolean
-   is (Scheme = Scheme_None
-       or else (case Cert is
-                  when Sign_Ed25519 => Scheme = Sig_Ed25519,
-                  when Sign_ECDSA_P256 => Scheme = Sig_ECDSA_P256_SHA256,
-                  when Sign_ECDSA_P384 => Scheme = Sig_ECDSA_P384_SHA384,
-                  when Sign_RSA_PSS =>
-                    Scheme in Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512
-                    or else (Allow_PKCS1_v1_5
-                             and then Scheme in
-                                        Sig_RSA_PKCS1_SHA256
-                                        | Sig_RSA_PKCS1_SHA384
-                                        | Sig_RSA_PKCS1_SHA512),
-                  when Sign_MLDSA_44 => Scheme = Sig_MLDSA_44,
-                  when Sign_MLDSA_65 => Scheme = Sig_MLDSA_65,
-                  when Sign_MLDSA_87 => Scheme = Sig_MLDSA_87,
-                  when Sign_None => False));
+                          else Valid_TLS12_Scheme (Scheme))
+                and then Sig_Algo_Compatible_With_Cert
+                           (Scheme, Id.Sign_Algo, Allow_PKCS1_v1_5 => not For_TLS13)
+                and then Digest_Len = Expected_Digest_Len (Scheme)
+                and then Sig_Shape_Valid (Scheme, Id, Sig_Len)
+              else
+                Sig_Len = 0 and then (for all I in Sig'Range => Sig (I) = 0));
 
    function Pick_Sig_Algo
      (Sig_Algs : Byte_Seq; Cert : Signing_Algorithm; Allow_PKCS1_v1_5 : Boolean := False)

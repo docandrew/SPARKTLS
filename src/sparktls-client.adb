@@ -122,6 +122,9 @@ is
        --  enforcement of the Valid_Identity_Access predicate (mirrors the
        --  server's Configure check; predicates do not execute in shipped builds).
        Identity_Valid (Cfg.Local.all)
+       and then Identity_Can_Sign (Cfg.Local.all, Cfg.Sign)
+       and then (Cfg.Algorithms /= FIPS or else Cfg.Min_RSA_Bits >= 2048)
+       and then Identity_Key_Allowed (Cfg.Local.all, Cfg.Algorithms, Cfg.Min_RSA_Bits)
        --  A key-share restriction to a group the mode forbids (X25519 in
        --  FIPS mode, or non-PQ under PQ_Required/PQ_Pure_Only) could never
        --  complete a handshake.

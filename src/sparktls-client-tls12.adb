@@ -229,25 +229,26 @@ is
                else
                   SPARKTLS_Transcript.Current_384 (S.HC.TS, TH_384);
                end if;
-               PRF_SHA384
-                 (Byte_Seq (S.HC.Master_Secret_12),
+               Key_Schedule_12.Derive_Extended_Master_Secret_12
+                 (S.HC.Master_Secret_12,
                   S.HC.KE.Shared (0 .. Shared_Len - 1),
-                  "extended master secret",
-                  Byte_Seq (TH_384));
+                  Byte_Seq (TH_384),
+                  True,
+                  S.HC.MS_Derivation);
             else
                if S.HC.EMS_Hash_Taken then
                   TH := Digest (S.HC.EMS_Session_Hash (0 .. 31));
                else
                   SPARKTLS_Transcript.Current_256 (S.HC.TS, TH);
                end if;
-               PRF_SHA256
-                 (Byte_Seq (S.HC.Master_Secret_12),
+               Key_Schedule_12.Derive_Extended_Master_Secret_12
+                 (S.HC.Master_Secret_12,
                   S.HC.KE.Shared (0 .. Shared_Len - 1),
-                  "extended master secret",
-                  Byte_Seq (TH));
+                  Byte_Seq (TH),
+                  False,
+                  S.HC.MS_Derivation);
             end if;
          end;
-         S.HC.MS_Derivation := Extended;
       else
          --  RFC 5246 8.1: Standard master secret
          --  master_secret = PRF(pms, "master secret", CR || SR)
@@ -876,7 +877,12 @@ is
                    ((if CA_Len = 0 then Byte_Seq'(1 .. 0 => 0) else CA (0 .. CA_Len - 1)), SA, CT);
                if Picked_Id = null then
                   S.HC.Cfg.Local := No_Identity'Access;
-               elsif Picked_Id.Has_Identity and then Identity_Valid (Picked_Id.all) then
+               elsif Picked_Id.Has_Identity
+                 and then Identity_Valid (Picked_Id.all)
+                 and then Identity_Can_Sign (Picked_Id.all, S.HC.Cfg.Sign)
+                 and then Identity_Key_Allowed
+                            (Picked_Id.all, S.HC.Cfg.Algorithms, S.HC.Cfg.Min_RSA_Bits)
+               then
                   S.HC.Cfg.Local := Valid_Identity_Access (Picked_Id);
                else
                   Fail (Internal_Error);

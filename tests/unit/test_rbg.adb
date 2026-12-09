@@ -137,6 +137,70 @@ begin
    Testing.Init_From (Source'Unrestricted_Access, OK);
    Check ("Init again re-runs the start-up tests and recovers", OK and Status = Ready);
 
+   --  Round 3 hardening checks:
+   --  1. Multi-chunk Random (Output, OK) aborts and zeros the ENTIRE buffer
+   --     (including earlier chunks already filled) when a later chunk triggers
+   --     a failing core reseed.
+   Shutdown;
+   Calls := 0;
+   Fail_After := Natural'Last;
+   Testing.Init_From
+     (Source'Unrestricted_Access, OK, On_Failure'Unrestricted_Access,
+      Reseed_Requests => 1, Core_Requests => 2);
+   Check ("multi-chunk test init OK", OK);
+   Fail_After := Calls + 1;
+   declare
+      Big    : Byte_Seq (0 .. 199_999) := (others => 16#CC#);
+      Big_OK : Boolean := True;
+   begin
+      Random (Big, Big_OK);
+      Check ("multi-chunk Random failure reports OK = False", not Big_OK);
+      Check ("multi-chunk Random failure zeroes entire output buffer", All_Zero (Big));
+      Check ("multi-chunk failure latches Error", Status = Error);
+   end;
+   Fail_After := Natural'Last;
+
+   --  2. Explicit Random (Output, OK) returns OK = True when Ready, OK = False
+   --     and all-zero output when Uninstantiated.
+   Shutdown;
+   declare
+      Out_Buf : Byte_Seq (0 .. 31) := (others => 16#AA#);
+      Draw_OK : Boolean := True;
+   begin
+      Random (Out_Buf, Draw_OK);
+      Check ("Random(Out, OK) while Uninstantiated -> OK=False, zeros",
+             not Draw_OK and then All_Zero (Out_Buf));
+   end;
+
+   --  3. FIPS mode escalation rejected if already running in Non_FIPS.
+   Init (OK => OK, Mode => Non_FIPS);
+   Check ("Non_FIPS init succeeds", OK and then Status = Ready);
+   declare
+      Esc_OK : Boolean := True;
+   begin
+      Init (OK => Esc_OK, Mode => FIPS);
+      Check ("Init(FIPS) while Ready in Non_FIPS is refused", not Esc_OK);
+   end;
+
+   --  4. Permanent FIPS conditional-test failure cannot be cleared by Shutdown
+   --     (must run LAST in process since Module=Failed is permanent).
+   Conditional_Test_Failed;
+   Check ("Conditional_Test_Failed latches Error", Status = Error);
+   Shutdown;
+   Check ("Shutdown preserves Error after permanent Conditional_Test_Failed",
+          Status = Error);
+   declare
+      Rec_OK : Boolean := True;
+      Out_B  : Byte_Seq (0 .. 31) := (others => 16#BB#);
+   begin
+      Testing.Init_From (Source'Unrestricted_Access, Rec_OK);
+      Check ("re-Init refused after permanent Conditional_Test_Failed",
+             not Rec_OK and then Status = Error);
+      Random (Out_B, Rec_OK);
+      Check ("Random after permanent failure -> OK=False, zeros",
+             not Rec_OK and then All_Zero (Out_B));
+   end;
+
    New_Line;
    Put_Line ("=== Results: " & Pass'Image & "/" & Total'Image & " passed, " & Fail'Image & " failed ===");
    if Fail > 0 then

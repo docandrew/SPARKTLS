@@ -5,6 +5,7 @@ with SPARKTLSCrypto.Hashing.SHA512;
 with SPARKNaCl.Hashing.SHA384;
 with SPARKNaCl.Hashing.SHA512;
 with SPARKTLSCrypto.Ed25519;
+with SPARKTLSCrypto.BigNat64;
 with SPARKTLSCrypto.RSA;
 with SPARKTLSCrypto.P256.ECDSA;
 with SPARKTLSCrypto.P384.ECDSA;
@@ -317,12 +318,8 @@ is
       begin
          case Sig_Algo is
 
-            --  RSA PKCS#1 v1.5 with SHA-256, or RSA-PSS with SHA-256.
-            --  NB: sparkx509 currently exposes a single Algo_RSA_PSS
-            --  (no per-hash variant) so PSS in cert chains is treated
-            --  as PSS-SHA256 here. Real-world PSS-SHA384/512 chain
-            --  certs are rare; lift this restriction by extending
-            --  X509.Algorithm_ID to carry the PSS hash variant.
+            --  RSA PKCS#1 v1.5 or RSA-PSS with SHA-256 (RSASSA-PSS-params
+            --  validated strictly by X509.DER.Parse_RSA_PSS_Params).
 
             when X509.Algo_RSA_PKCS1_SHA256 | X509.Algo_RSA_PSS            =>
                if X509.PK_Algorithm (Issuer) /= X509.Algo_RSA
@@ -365,9 +362,9 @@ is
                   end if;
                end;
 
-            --  RSA PKCS#1 v1.5 with SHA-384
+            --  RSA PKCS#1 v1.5 or RSA-PSS with SHA-384
 
-            when X509.Algo_RSA_PKCS1_SHA384                                =>
+            when X509.Algo_RSA_PKCS1_SHA384 | X509.Algo_RSA_PSS_SHA384     =>
                if X509.PK_Algorithm (Issuer) /= X509.Algo_RSA
                  or else PK_Len < 64
                  or else N32 (PK_Len) > RSA.Max_RSA_Bytes
@@ -387,19 +384,30 @@ is
                   for I in N32 range 0 .. N32 (Sig_Len) - 1 loop
                      Sig_Bytes (I) := Byte (Sig_Data (X509.N32 (I)));
                   end loop;
-                  return
-                    RSA.Verify_PKCS1_v1_5_SHA384
-                      (Hash      => Bytes_48 (Byte_Seq (H)),
-                       Modulus   => Mod_Bytes,
-                       Mod_Len   => N32 (PK_Len),
-                       Exponent  => Unsigned_32 (X509.RSA_Exponent (Issuer)),
-                       Signature => Sig_Bytes,
-                       Sig_Len   => N32 (Sig_Len));
+                  if Sig_Algo = X509.Algo_RSA_PSS_SHA384 then
+                     return
+                       RSA.Verify_PSS_SHA384
+                         (Hash      => Bytes_48 (Byte_Seq (H)),
+                          Modulus   => Mod_Bytes,
+                          Mod_Len   => N32 (PK_Len),
+                          Exponent  => Unsigned_32 (X509.RSA_Exponent (Issuer)),
+                          Signature => Sig_Bytes,
+                          Sig_Len   => N32 (Sig_Len));
+                  else
+                     return
+                       RSA.Verify_PKCS1_v1_5_SHA384
+                         (Hash      => Bytes_48 (Byte_Seq (H)),
+                          Modulus   => Mod_Bytes,
+                          Mod_Len   => N32 (PK_Len),
+                          Exponent  => Unsigned_32 (X509.RSA_Exponent (Issuer)),
+                          Signature => Sig_Bytes,
+                          Sig_Len   => N32 (Sig_Len));
+                  end if;
                end;
 
-            --  RSA PKCS#1 v1.5 with SHA-512
+            --  RSA PKCS#1 v1.5 or RSA-PSS with SHA-512
 
-            when X509.Algo_RSA_PKCS1_SHA512                                =>
+            when X509.Algo_RSA_PKCS1_SHA512 | X509.Algo_RSA_PSS_SHA512     =>
                if X509.PK_Algorithm (Issuer) /= X509.Algo_RSA
                  or else PK_Len < 64
                  or else N32 (PK_Len) > RSA.Max_RSA_Bytes
@@ -419,22 +427,36 @@ is
                   for I in N32 range 0 .. N32 (Sig_Len) - 1 loop
                      Sig_Bytes (I) := Byte (Sig_Data (X509.N32 (I)));
                   end loop;
-                  return
-                    RSA.Verify_PKCS1_v1_5_SHA512
-                      (Hash      => Bytes_64 (Byte_Seq (H)),
-                       Modulus   => Mod_Bytes,
-                       Mod_Len   => N32 (PK_Len),
-                       Exponent  => Unsigned_32 (X509.RSA_Exponent (Issuer)),
-                       Signature => Sig_Bytes,
-                       Sig_Len   => N32 (Sig_Len));
+                  if Sig_Algo = X509.Algo_RSA_PSS_SHA512 then
+                     return
+                       RSA.Verify_PSS_SHA512
+                         (Hash      => Bytes_64 (Byte_Seq (H)),
+                          Modulus   => Mod_Bytes,
+                          Mod_Len   => N32 (PK_Len),
+                          Exponent  => Unsigned_32 (X509.RSA_Exponent (Issuer)),
+                          Signature => Sig_Bytes,
+                          Sig_Len   => N32 (Sig_Len));
+                  else
+                     return
+                       RSA.Verify_PKCS1_v1_5_SHA512
+                         (Hash      => Bytes_64 (Byte_Seq (H)),
+                          Modulus   => Mod_Bytes,
+                          Mod_Len   => N32 (PK_Len),
+                          Exponent  => Unsigned_32 (X509.RSA_Exponent (Issuer)),
+                          Signature => Sig_Bytes,
+                          Sig_Len   => N32 (Sig_Len));
+                  end if;
                end;
 
             --  ECDSA with SHA-384 or SHA-256
             --  The sig algo determines the hash; the issuer's PK determines the curve.
 
             when X509.Algo_ECDSA_P384_SHA384 | X509.Algo_ECDSA_P256_SHA256 =>
-               --  P-384 key
-               if X509.PK_Algorithm (Issuer) = X509.Algo_EC_P384 and then PK_Len = 97 then
+               --  P-384 key (SEC1 uncompressed 0x04 || x || y)
+               if X509.PK_Algorithm (Issuer) = X509.Algo_EC_P384
+                 and then PK_Len = 97
+                 and then PK_Data (0) = 16#04#
+               then
                   declare
                      H      : Bytes_48;
                      H32    : Bytes_32;
@@ -475,8 +497,11 @@ is
                        P384.ECDSA.Verify (Hash => H, Qx => Qx, Qy => Qy, R => R_Val, S => S_Val);
                   end;
 
-               --  P-256 key
-               elsif X509.PK_Algorithm (Issuer) = X509.Algo_EC_P256 and then PK_Len = 65 then
+               --  P-256 key (SEC1 uncompressed 0x04 || x || y)
+               elsif X509.PK_Algorithm (Issuer) = X509.Algo_EC_P256
+                 and then PK_Len = 65
+                 and then PK_Data (0) = 16#04#
+               then
                   declare
                      H      : Bytes_32;
                      H384   : SPARKNaCl.Hashing.SHA384.Digest;
@@ -733,7 +758,7 @@ is
                end if;
             end;
 
-         when X509.Algo_RSA_PKCS1_SHA384 =>
+         when X509.Algo_RSA_PKCS1_SHA384 | X509.Algo_RSA_PSS_SHA384 =>
             if X509.PK_Algorithm (Signer) /= X509.Algo_RSA
               or else PK_Len < 64
               or else N32 (PK_Len) > RSA.Max_RSA_Bytes
@@ -753,16 +778,26 @@ is
                for I in N32 range 0 .. N32 (Sig_Len) - 1 loop
                   Sig_Bytes (I) := Byte (Sig (X509.N32 (I)));
                end loop;
-               return RSA.Verify_PKCS1_v1_5_SHA384
-                 (Hash      => H,
-                  Modulus   => Mod_Bytes,
-                  Mod_Len   => N32 (PK_Len),
-                  Exponent  => Unsigned_32 (X509.RSA_Exponent (Signer)),
-                  Signature => Sig_Bytes,
-                  Sig_Len   => N32 (Sig_Len));
+               if Sig_Algo = X509.Algo_RSA_PSS_SHA384 then
+                  return RSA.Verify_PSS_SHA384
+                    (Hash      => H,
+                     Modulus   => Mod_Bytes,
+                     Mod_Len   => N32 (PK_Len),
+                     Exponent  => Unsigned_32 (X509.RSA_Exponent (Signer)),
+                     Signature => Sig_Bytes,
+                     Sig_Len   => N32 (Sig_Len));
+               else
+                  return RSA.Verify_PKCS1_v1_5_SHA384
+                    (Hash      => H,
+                     Modulus   => Mod_Bytes,
+                     Mod_Len   => N32 (PK_Len),
+                     Exponent  => Unsigned_32 (X509.RSA_Exponent (Signer)),
+                     Signature => Sig_Bytes,
+                     Sig_Len   => N32 (Sig_Len));
+               end if;
             end;
 
-         when X509.Algo_RSA_PKCS1_SHA512 =>
+         when X509.Algo_RSA_PKCS1_SHA512 | X509.Algo_RSA_PSS_SHA512 =>
             if X509.PK_Algorithm (Signer) /= X509.Algo_RSA
               or else PK_Len < 64
               or else N32 (PK_Len) > RSA.Max_RSA_Bytes
@@ -782,17 +817,30 @@ is
                for I in N32 range 0 .. N32 (Sig_Len) - 1 loop
                   Sig_Bytes (I) := Byte (Sig (X509.N32 (I)));
                end loop;
-               return RSA.Verify_PKCS1_v1_5_SHA512
-                 (Hash      => H,
-                  Modulus   => Mod_Bytes,
-                  Mod_Len   => N32 (PK_Len),
-                  Exponent  => Unsigned_32 (X509.RSA_Exponent (Signer)),
-                  Signature => Sig_Bytes,
-                  Sig_Len   => N32 (Sig_Len));
+               if Sig_Algo = X509.Algo_RSA_PSS_SHA512 then
+                  return RSA.Verify_PSS_SHA512
+                    (Hash      => H,
+                     Modulus   => Mod_Bytes,
+                     Mod_Len   => N32 (PK_Len),
+                     Exponent  => Unsigned_32 (X509.RSA_Exponent (Signer)),
+                     Signature => Sig_Bytes,
+                     Sig_Len   => N32 (Sig_Len));
+               else
+                  return RSA.Verify_PKCS1_v1_5_SHA512
+                    (Hash      => H,
+                     Modulus   => Mod_Bytes,
+                     Mod_Len   => N32 (PK_Len),
+                     Exponent  => Unsigned_32 (X509.RSA_Exponent (Signer)),
+                     Signature => Sig_Bytes,
+                     Sig_Len   => N32 (Sig_Len));
+               end if;
             end;
 
          when X509.Algo_ECDSA_P384_SHA384 | X509.Algo_ECDSA_P256_SHA256 =>
-            if X509.PK_Algorithm (Signer) = X509.Algo_EC_P384 and then PK_Len = 97 then
+            if X509.PK_Algorithm (Signer) = X509.Algo_EC_P384
+              and then PK_Len = 97
+              and then PK_Data (0) = 16#04#
+            then
                declare
                   H      : Bytes_48 := (others => 0);
                   H32    : SPARKTLSCrypto.Hashing.SHA256.Digest;
@@ -820,7 +868,10 @@ is
                   end if;
                   return P384.ECDSA.Verify (Hash => H, Qx => Qx, Qy => Qy, R => R_Val, S => S_Val);
                end;
-            elsif X509.PK_Algorithm (Signer) = X509.Algo_EC_P256 and then PK_Len = 65 then
+            elsif X509.PK_Algorithm (Signer) = X509.Algo_EC_P256
+              and then PK_Len = 65
+              and then PK_Data (0) = 16#04#
+            then
                declare
                   H      : Bytes_32 := (others => 0);
                   H384   : Bytes_48;
@@ -899,10 +950,17 @@ is
       end if;
 
       --  Guard TBS span fits in SPARKNaCl N32 range and in Cert_DER
-      if TBS_Span.Last > X509.N32 (N32'Last) or else TBS_Span.First > X509.N32 (N32'Last) then
+      if TBS_Span.First > TBS_Span.Last
+        or else TBS_Span.Last > X509.N32 (N32'Last)
+        or else TBS_Span.First > X509.N32 (N32'Last)
+      then
          return False;
       end if;
       if N32 (TBS_Span.Last) > Cert_DER'Last then
+         return False;
+      end if;
+
+      if Sig_Algo in X509.Algo_Unknown | X509.Algo_RSA_PKCS1_SHA1 then
          return False;
       end if;
 
@@ -974,43 +1032,20 @@ is
       PQ_Policy    : Post_Quantum_Policy := PQ_Preferred) return Validation_Result is
    begin
       --  RFC 5280 6.1: Structural validation of trust anchor.
-      --  Trust anchors are trusted by definition (RFC 5280 6.1.1),
-      --  but we validate structure to catch obviously broken certs.
-      --  Exception: we tolerate Bad_Serial because legacy roots
+      --  Exception: tolerate ONLY Bad_Serial because legacy roots
       --  (Starfield G2, serial=0) violate RFC 5280 4.1.2.2 but
-      --  are in every major trust store.
-      if not X509.Is_Structurally_Valid (Root, Now) then
-         --  Retry without serial: if serial is the only problem,
-         --  the cert passes all other individual checks.
-         if not (X509.Is_Valid (Root)
-                 and then X509.Is_Date_Valid (Root, Now)
-                 and then not X509.Has_Unknown_Critical_Extension (Root)
-                 and then not X509.Has_Bad_DER (Root)
-                 and then not X509.Has_Bad_PubKey (Root)
-                 and then not X509.Has_Duplicate_Extension (Root)
-                 and then not X509.Has_Bad_Extension_Criticality (Root)
-                 and then not X509.Has_Bad_Time_Format (Root)
-                 and then not X509.Has_Bad_SAN (Root)
-                 and then not X509.Has_Empty_Key_Usage_Value (Root)
-                 and then not X509.Has_Bad_MLDSA_Key_Usage (Root)
-                 and then not X509.Has_Key_Cert_Sign_Without_CA (Root)
-                 and then X509.Sig_Algorithm (Root) /= X509.Algo_Unknown
-                 and then X509.PK_Algorithm (Root) /= X509.Algo_Unknown
-                 and then X509.Sig_Algorithm (Root) = X509.Sig_Algorithm_2 (Root)
-                 and then X509.TBS (Root).Present)
-         then
-            if not X509.Is_Valid (Root) then
-               return Err_Parse_Failed;
-            elsif not X509.Is_Date_Valid (Root, Now) then
-               return Err_Expired;
-            elsif X509.Has_Unknown_Critical_Extension (Root) then
-               return Err_Unknown_Critical;
-            else
-               return Err_Parse_Failed;
-            end if;
+      --  ship in every major trust store; every other structural check
+      --  (including all 13 previously-omitted flags) is enforced.
+      if not X509.Is_Structurally_Valid_Ignore_Serial (Root, Now) then
+         if not X509.Is_Valid (Root) then
+            return Err_Parse_Failed;
+         elsif not X509.Is_Date_Valid (Root, Now) then
+            return Err_Expired;
+         elsif X509.Has_Unknown_Critical_Extension (Root) then
+            return Err_Unknown_Critical;
+         else
+            return Err_Parse_Failed;
          end if;
-      --  Only Bad_Serial  tolerate for trust anchors
-
       end if;
 
       --  RFC 5280 4.2.1.9: Trust anchors must be CAs
@@ -1130,8 +1165,11 @@ is
          end if;
       end if;
 
-      --  2. CA constraint
+      --  2. CA constraint (subject when intermediate, and ALWAYS issuer)
       if Must_Be_CA and then not X509.Is_CA (Cert) then
+         return Err_Not_CA;
+      end if;
+      if not X509.Is_CA (Issuer) then
          return Err_Not_CA;
       end if;
 
@@ -1162,9 +1200,13 @@ is
          return Err_Name_Constraint;
       end if;
       --  RFC 5280 4.2.1.10: NC do not apply to self-issued intermediates
-      --  (but always apply to the leaf, i.e. when Must_Be_CA = False)
+      --  (but always apply to the leaf, i.e. when Must_Be_CA = False;
+      --  Force_Check_CN ensures CA-as-leaf CN fallback is bound by permitted NC)
       if not (Must_Be_CA and then X509.Is_Self_Issued (Cert, Cert_DER)) then
-         if not X509.Satisfies_Name_Constraints (Cert, Cert_DER, Issuer, Issuer_DER) then
+         if not X509.Satisfies_Name_Constraints
+                  (Cert, Cert_DER, Issuer, Issuer_DER,
+                   Force_Check_CN => not Must_Be_CA)
+         then
             return Err_Name_Constraint;
          end if;
       end if;
@@ -1182,8 +1224,10 @@ is
       end if;
 
       --  10. RSA key size: Config.Min_RSA_Bits in every mode, plus the
-      --  WebPKI multiple-of-8 rule (CABF 6.1.5).
-      if not RSA_Key_Acceptable (Cert, Mode, Min_RSA_Bits) then
+      --  WebPKI multiple-of-8 rule (CABF 6.1.5), for both Cert and Issuer.
+      if not RSA_Key_Acceptable (Cert, Mode, Min_RSA_Bits)
+        or else not RSA_Key_Acceptable (Issuer, Mode, Min_RSA_Bits)
+      then
          return Err_Weak_Key;
       end if;
 
@@ -1218,21 +1262,32 @@ is
       Mode     : Validation_Mode := Mode_WebPKI;
       Min_RSA_Bits : Natural := 2048) return Validation_Result is
    begin
-      --  1. EKU check: if present, must match purpose (RFC 5280)
+      --  1. EKU check: if present, must match purpose (RFC 5280 4.2.1.12).
+      --  In Mode_RFC5280, anyExtendedKeyUsage satisfies serverAuth/clientAuth;
+      --  Mode_WebPKI rejects anyExtendedKeyUsage below per CABF 7.1.2.7.10.
       if X509.Has_EKU (Leaf) then
          case Purpose is
             when Purpose_Server =>
-               if not X509.Has_EKU_Server_Auth (Leaf) then
+               if not X509.Has_EKU_Server_Auth (Leaf)
+                 and then not (Mode = Mode_RFC5280 and then X509.Has_EKU_Any_Purpose (Leaf))
+               then
                   return Err_Wrong_EKU;
                end if;
 
             when Purpose_Client =>
-               if not X509.Has_EKU_Client_Auth (Leaf) then
+               if not X509.Has_EKU_Client_Auth (Leaf)
+                 and then not (Mode = Mode_RFC5280 and then X509.Has_EKU_Any_Purpose (Leaf))
+               then
                   return Err_Wrong_EKU;
                end if;
 
             when Purpose_Any    =>
-               null;
+               if Mode = Mode_WebPKI
+                 and then not X509.Has_EKU_Server_Auth (Leaf)
+                 and then not X509.Has_EKU_Client_Auth (Leaf)
+               then
+                  return Err_Wrong_EKU;
+               end if;
          end case;
       end if;
 
@@ -1265,8 +1320,13 @@ is
             return Err_Wrong_EKU;
          end if;
 
-         --  Leaf must have SAN (DNS or IP)
-         if X509.SAN_Count (Leaf) = 0 and then X509.IP_SAN_Count (Leaf) = 0 then
+         --  CABF TLS BR 7.1.2.7.12: server leaf must have SAN (DNS or IP).
+         --  mTLS client certificates (Purpose_Client) are not governed by
+         --  the TLS Server BRs and may use Subject DN or rfc822Name SAN.
+         if Purpose = Purpose_Server
+           and then X509.SAN_Count (Leaf) = 0
+           and then X509.IP_SAN_Count (Leaf) = 0
+         then
             return Err_Missing_SAN;
          end if;
 
@@ -1396,7 +1456,7 @@ is
       OK := True;
 
       while Pos <= DER'Last and Store.Root_Count < Max_Root_Pool_Size loop
-         pragma Loop_Invariant (Loaded <= Store.Root_Count);
+         pragma Loop_Invariant (Loaded = Store.Root_Count);
          pragma Loop_Invariant (Store.Root_Count <= Max_Root_Pool_Size);
          --  Each cert starts with SEQUENCE tag (0x30)
          if DER (Pos) /= 16#30# then
@@ -1481,6 +1541,7 @@ is
             end;
          end;
       end loop;
+      OK := Loaded > 0;
    end Load_Roots;
 
    ----------------------------------------------------------------------------
@@ -1600,14 +1661,24 @@ is
             for I in N32 range 0 .. 63 loop
                Id.Ed25519_Key (I) := Key (Key'First + I);
             end loop;
-            --  The key blob is seed || public key: the public half MUST be
-            --  the certificate's. A key that belongs to another certificate
-            --  used to be installed as long as it was 64 bytes long.
+            --  Recompute the Ed25519 public key from the 32-byte seed so a
+            --  caller cannot pair a wrong seed with the certificate's public
+            --  half, and verify it matches both Key (32 .. 63) and Cert SPKI.
             declare
-               Pub : Bytes_32;
+               Seed       : Bytes_32 := Id.Ed25519_Key (0 .. 31);
+               Supplied   : constant Bytes_32 := Id.Ed25519_Key (32 .. 63);
+               Derived_PK : Bytes_32;
+               Derived_SK : Bytes_64;
+               Key_Match  : Boolean;
             begin
-               Pub := Id.Ed25519_Key (32 .. 63);
-               if X509.PK_Length (C) /= 32 or else not Matches_PK (Byte_Seq (Pub), C) then
+               SPARKTLSCrypto.Ed25519.Keypair (Seed, Derived_PK, Derived_SK);
+               Key_Match :=
+                 Derived_PK = Supplied
+                 and then X509.PK_Length (C) = 32
+                 and then Matches_PK (Byte_Seq (Derived_PK), C);
+               Sanitize (Seed);
+               Sanitize (Derived_SK);
+               if not Key_Match then
                   Sanitize_Identity (Id);
                   return;
                end if;
@@ -1767,6 +1838,98 @@ is
                            Id.RSA_CRT.QInv (I) := Key (K_Off + 2 + 4 * K + I);
                         end loop;
                         Id.RSA_CRT.Valid := True;
+                     end if;
+                  end;
+               end if;
+
+               --  Cryptographic pairwise consistency check: verify private
+               --  exponent d (and CRT parameters, when present) actually
+               --  invert e mod n before accepting the identity.
+               declare
+                  Test_Hash : constant Bytes_32 := (others => 16#5A#);
+                  Zero_16   : constant Bytes_16 := (others => 0);
+                  Test_Sig  : Byte_Seq (0 .. Max_RSA_Key_Bytes - 1) := (others => 0);
+                  Test_Len  : N32 := 0;
+                  Sign_OK   : Boolean := False;
+                  Verify_OK : Boolean := False;
+               begin
+                  SPARKTLSCrypto.RSA.Sign_PKCS1_v1_5
+                    (M_Hash    => Byte_Seq (Test_Hash),
+                     Hash_Len  => 32,
+                     Modulus   => Id.RSA_Modulus,
+                     Mod_Len   => N_Len,
+                     Priv_Exp  => Id.RSA_Priv_Exp,
+                     Signature => Test_Sig,
+                     Sig_Len   => Test_Len,
+                     OK        => Sign_OK,
+                     Blind     => Zero_16,
+                     Pub_Exp   => 0,
+                     CRT       => SPARKTLSCrypto.RSA.No_CRT);
+                  if Sign_OK and then Test_Len = N_Len then
+                     Verify_OK :=
+                       SPARKTLSCrypto.RSA.Verify_PKCS1_v1_5_SHA256
+                         (Hash      => Test_Hash,
+                          Modulus   => Id.RSA_Modulus,
+                          Mod_Len   => N_Len,
+                          Exponent  => Id.RSA_Pub_Exp,
+                          Signature => Test_Sig,
+                          Sig_Len   => Test_Len);
+                  end if;
+                  Sanitize (Test_Sig);
+                  if not Verify_OK then
+                     Sanitize_Identity (Id);
+                     return;
+                  end if;
+               end;
+
+               if Id.RSA_CRT.Valid then
+                  declare
+                     X            : Byte_Seq (0 .. Max_RSA_Key_Bytes - 1) := (others => 0);
+                     Blind        : Bytes_16 := (others => 0);
+                     Rand_OK      : Boolean := False;
+                     CRT_OK       : Boolean := False;
+                     Pub_OK       : Boolean := False;
+                     Ignored_SOK  : Boolean := False;
+                     Ignored_Mask : SPARKTLSCrypto.BigNat64.Word := 0;
+                     Match_Two    : Boolean := False;
+                  begin
+                     Draw (Byte_Seq (Blind), Rand_OK);
+                     if Rand_OK then
+                        X (N_Len - 1) := 2;
+                        SPARKTLSCrypto.RSA.RSA_Private_CRT
+                          (X       => X,
+                           X_Len   => Natural (N_Len),
+                           Modulus => Id.RSA_Modulus,
+                           Mod_Len => Natural (N_Len),
+                           CRT     => Id.RSA_CRT,
+                           Blind   => Blind,
+                           OK      => CRT_OK);
+                        if CRT_OK then
+                           SPARKTLSCrypto.RSA.RSA_Public
+                             (X             => X,
+                              X_Len         => Natural (N_Len),
+                              Modulus       => Id.RSA_Modulus,
+                              Mod_Len       => Natural (N_Len),
+                              Exp           => Id.RSA_Pub_Exp,
+                              OK            => Pub_OK,
+                              Structural_OK => Ignored_SOK,
+                              Reduced_Mask  => Ignored_Mask);
+                           if Pub_OK and then X (N_Len - 1) = 2 then
+                              Match_Two := True;
+                              for I in N32 range 0 .. N_Len - 2 loop
+                                 if X (I) /= 0 then
+                                    Match_Two := False;
+                                 end if;
+                              end loop;
+                           end if;
+                        end if;
+                     end if;
+                     Sanitize (Blind);
+                     Sanitize (X);
+                     if not Match_Two then
+                        --  Invalid CRT parameters (or dead RBG): reject
+                        Sanitize_Identity (Id);
+                        return;
                      end if;
                   end;
                end if;
@@ -1948,12 +2111,16 @@ is
             end if;
             Id.Sign_Algo := Sign_Ed25519;
          when X509.Algo_EC_P256 =>
-            if X509.PK_Length (C) /= 65 then
+            if X509.PK_Length (C) /= 65
+              or else X509.PK_Data (C) (0) /= 16#04#
+            then
                return;
             end if;
             Id.Sign_Algo := Sign_ECDSA_P256;
          when X509.Algo_EC_P384 =>
-            if X509.PK_Length (C) /= 97 then
+            if X509.PK_Length (C) /= 97
+              or else X509.PK_Data (C) (0) /= 16#04#
+            then
                return;
             end if;
             Id.Sign_Algo := Sign_ECDSA_P384;
@@ -2014,38 +2181,73 @@ is
       OK := True;
    end Set_Identity_Public;
 
+   --  Anti-DSE scrubber for Identity secret buffers with provable all-zero Post.
+   procedure Scrub_Secret_Buf (B : out Byte_Seq)
+   with
+     No_Inline,
+     Global => null,
+     Post   => (for all I in B'Range => B (I) = 0);
+
+   procedure Scrub_Secret_Buf (B : out Byte_Seq) is
+   begin
+      B := (others => 0);
+      pragma Inspection_Point (B);
+   end Scrub_Secret_Buf;
+
    procedure Sanitize_Identity (Id : in out Identity) is
    begin
-      Sanitize (Id.Ed25519_Key);
-      Sanitize (Id.ECDSA_P256_Key);
-      Sanitize (Id.ECDSA_P384_Key);
-      Sanitize (Id.RSA_Priv_Exp);
-      Sanitize (Id.RSA_CRT.P);
-      Sanitize (Id.RSA_CRT.Q);
-      Sanitize (Id.RSA_CRT.DP);
-      Sanitize (Id.RSA_CRT.DQ);
-      Sanitize (Id.RSA_CRT.QInv);
+      Scrub_Secret_Buf (Id.Ed25519_Key);
+      Scrub_Secret_Buf (Id.ECDSA_P256_Key);
+      Scrub_Secret_Buf (Id.ECDSA_P384_Key);
+      Scrub_Secret_Buf (Id.RSA_Priv_Exp);
+      Scrub_Secret_Buf (Id.RSA_CRT.P);
+      Scrub_Secret_Buf (Id.RSA_CRT.Q);
+      Scrub_Secret_Buf (Id.RSA_CRT.DP);
+      Scrub_Secret_Buf (Id.RSA_CRT.DQ);
+      Scrub_Secret_Buf (Id.RSA_CRT.QInv);
       Id.RSA_CRT.Prime_Len := 0;
       Id.RSA_CRT.Valid := False;
-      Sanitize (Id.MLDSA_SK);
+      Scrub_Secret_Buf (Id.MLDSA_SK);
       Id.MLDSA_SK_Len := 0;
       Id.RSA_Mod_Len := 0;
       Id.RSA_Pub_Exp := 0;
       Id.Sign_Algo := Sign_None;
       Id.Has_Private_Key := False;
       Id.Has_Identity := False;
+      Id.Cert_Valid := False;
+      Id.Cert_DER_Len := 0;
+      Id.NaCl_Cert_Len := 0;
+      Id.Int_Count := 0;
+      Id.Ints := (others => <>);
    end Sanitize_Identity;
 
    procedure Add_Intermediate (Id : in out Identity; DER : X509.Byte_Seq; OK : out Boolean) is
+      C    : X509.Certificate;
+      P_OK : Boolean;
    begin
       OK := False;
-      if Id.Int_Count >= Max_Pool_Size then
+      if Id.Int_Count >= Max_Pool_Size
+        or else DER'Length = 0
+        or else X509.N32 (DER'Length) > X509.N32 (Max_Cert_DER)
+      then
          return;
       end if;
-      Add_To_Pool (Id.Ints, Id.Int_Count, DER, OK);
-      if OK then
-         Id.Int_Count := Id.Int_Count + 1;
+      X509.Parse (DER, C, P_OK);
+      if not P_OK
+        or else not X509.Is_Valid (C)
+        or else X509.Has_Bad_DER (C)
+        or else X509.Has_Bad_PubKey (C)
+        or else X509.Has_Bad_MLDSA_Key_Usage (C)
+      then
+         return;
       end if;
+      Id.Ints (Id.Int_Count).Present := False;
+      Id.Ints (Id.Int_Count).Cert := C;
+      Id.Ints (Id.Int_Count).DER (0 .. X509.N32 (DER'Length) - 1) := DER;
+      Id.Ints (Id.Int_Count).DER_Len := X509.N32 (DER'Length);
+      Id.Ints (Id.Int_Count).Present := True;
+      Id.Int_Count := Id.Int_Count + 1;
+      OK := True;
    end Add_Intermediate;
 
    ----------------------------------------------------------------------------
@@ -2060,7 +2262,13 @@ is
       Min_RSA_Bits : Natural;
       PQ_Policy    : Post_Quantum_Policy) return Boolean
    is (E.Present
+       and then E.DER_Len in 1 .. X509.N32 (Max_Cert_DER)
+       and then X509.Spans_Valid (E.Cert, E.DER_Len - 1)
+       and then Validate_Root
+                  (E.Cert, E.DER (0 .. E.DER_Len - 1), Now, Mode,
+                   Min_RSA_Bits, PQ_Policy) = Valid
        and then X509.Is_Valid (E.Cert)
+       and then X509.Is_Structurally_Valid_Ignore_Serial (E.Cert, Now)
        and then X509.Is_Date_Valid (E.Cert, Now)
        and then X509.Is_CA (E.Cert)
        and then X509.Is_Basic_Constraints_Critical (E.Cert)
@@ -2068,6 +2276,8 @@ is
        and then not X509.CA_Missing_Subject_Key_ID (E.Cert)
        and then X509.Issuer_May_Sign (E.Cert)
        and then X509.Issuer_EKU_Allows_Signing (E.Cert, EKU_Purpose_Of (Purpose))
+       and then (if Mode = Mode_RFC5280
+                 then not X509.Has_NC_Noncritical (E.Cert))
        and then RSA_Key_Acceptable (E.Cert, Mode, Min_RSA_Bits)
        and then (if PQ_Policy = PQ_Pure_Only
                  then
@@ -2127,7 +2337,8 @@ is
       Leaf_DER : X509.Byte_Seq;
       Issuer   : Pool_Entry) return Boolean
    is (X509.Satisfies_Name_Constraints
-         (Leaf, Leaf_DER, Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)));
+         (Leaf, Leaf_DER, Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1),
+          Force_Check_CN => True));
 
    function Leaf_Issuer_Matches_Entry
      (Leaf     : X509.Certificate;
@@ -2141,6 +2352,154 @@ is
    is (X509.Issuer_Matches
          (Child.Cert, Child.DER (0 .. Child.DER_Len - 1),
           Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)));
+
+   function Leaf_Signed_By_Entry
+     (Leaf     : X509.Certificate;
+      Leaf_DER : X509.Byte_Seq;
+      Issuer   : Pool_Entry) return Boolean
+   is (Verify_Cert_Signature (Leaf_DER, Leaf, Issuer.Cert));
+
+   function Entry_Signed_By_Entry
+     (Child : Pool_Entry; Issuer : Pool_Entry) return Boolean
+   is (Verify_Cert_Signature
+         (Child.DER (0 .. Child.DER_Len - 1), Child.Cert, Issuer.Cert));
+
+   function Entry_Is_Self_Issued (E : Pool_Entry) return Boolean
+   is (X509.Is_Self_Issued (E.Cert, E.DER (0 .. E.DER_Len - 1)));
+
+   function Entry_Satisfies_NC
+     (Child : Pool_Entry; Issuer : Pool_Entry) return Boolean
+   is (Entry_Is_Self_Issued (Child)
+       or else X509.Satisfies_Name_Constraints
+                 (Child.Cert, Child.DER (0 .. Child.DER_Len - 1),
+                  Issuer.Cert, Issuer.DER (0 .. Issuer.DER_Len - 1)));
+
+   function Non_Self_Issued_Below
+     (Ints  : Cert_Pool;
+      Path  : Validated_Int_Path;
+      Count : Natural) return Natural
+   is (if Count = 0 then 0
+       else Non_Self_Issued_Below (Ints, Path, Count - 1)
+            + (if Entry_Is_Self_Issued (Ints (Path (Count - 1))) then 0 else 1));
+
+   --  Ghost shift lemma connecting prepending Head onto Sub_Path with the
+   --  incremental PL_Depth counter maintained by Try_Build.
+   procedure Lemma_Non_Self_Issued_Shift
+     (Ints     : Cert_Pool;
+      Path     : Validated_Int_Path;
+      Sub_Path : Validated_Int_Path;
+      Head     : Natural;
+      K        : Natural)
+   with
+     Ghost,
+     Subprogram_Variant => (Decreases => K),
+     Pre  =>
+       K in 1 .. Max_Validated_Chain_Ints
+       and then Head < Max_Pool_Size
+       and then Ints (Head).Present
+       and then Path (0) = Head
+       and then (for all M in 1 .. K - 1 =>
+                   Path (M) = Sub_Path (M - 1)
+                   and then Sub_Path (M - 1) < Max_Pool_Size
+                   and then Ints (Sub_Path (M - 1)).Present),
+     Post =>
+       Non_Self_Issued_Below (Ints, Path, K) =
+         (if Entry_Is_Self_Issued (Ints (Head)) then 0 else 1)
+         + Non_Self_Issued_Below (Ints, Sub_Path, K - 1)
+   is
+   begin
+      if K > 1 then
+         Lemma_Non_Self_Issued_Shift (Ints, Path, Sub_Path, Head, K - 1);
+      end if;
+   end Lemma_Non_Self_Issued_Shift;
+
+   function Valid_Verified_Chain
+     (Leaf_DER     : X509.Byte_Seq;
+      Leaf         : X509.Certificate;
+      Ints         : Cert_Pool;
+      Int_Count    : Natural;
+      Roots        : Root_Pool;
+      Root_Count   : Natural;
+      Verdict      : Chain_Verdict;
+      Now          : X509.Date_Time;
+      Hostname     : String;
+      Purpose      : Validation_Purpose;
+      Mode         : Validation_Mode;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy) return Boolean
+   is (Verdict.Result = Valid
+       and then Validate_Leaf_Policy
+                  (Leaf, Leaf_DER, Hostname, Purpose, Mode, Min_RSA_Bits) = Valid
+       and then Verdict.Anchor_Index < Root_Count
+       and then Roots (Verdict.Anchor_Index).Present
+       and then Valid_Anchor_Entry
+                  (Roots (Verdict.Anchor_Index), Now, Mode, Purpose,
+                   Min_RSA_Bits, PQ_Policy)
+       and then Leaf_Satisfies_Entry_NC
+                  (Leaf, Leaf_DER, Roots (Verdict.Anchor_Index))
+       and then Verdict.Int_Path_Len <= Max_Validated_Chain_Ints
+       and then (for all K in 0 .. Verdict.Int_Path_Len - 1 =>
+                   Verdict.Int_Path (K) < Int_Count
+                   and then Ints (Verdict.Int_Path (K)).Present
+                   and then Valid_Intermediate_Entry
+                              (Ints (Verdict.Int_Path (K)), Now, Mode, Purpose,
+                               Min_RSA_Bits, PQ_Policy)
+                   and then Leaf_Satisfies_Entry_NC
+                              (Leaf, Leaf_DER, Ints (Verdict.Int_Path (K))))
+       and then (for all J in 0 .. Verdict.Int_Path_Len - 1 =>
+                   (for all K in J + 1 .. Verdict.Int_Path_Len - 1 =>
+                      Verdict.Int_Path (J) /= Verdict.Int_Path (K)))
+       and then (for all K in 0 .. Verdict.Int_Path_Len - 1 =>
+                   (if X509.Has_Path_Len_Constraint (Ints (Verdict.Int_Path (K)).Cert)
+                    then Non_Self_Issued_Below (Ints, Verdict.Int_Path, K)
+                         <= X509.Path_Len_Constraint (Ints (Verdict.Int_Path (K)).Cert)))
+       and then (if X509.Has_Path_Len_Constraint (Roots (Verdict.Anchor_Index).Cert)
+                 then Non_Self_Issued_Below (Ints, Verdict.Int_Path, Verdict.Int_Path_Len)
+                      <= X509.Path_Len_Constraint (Roots (Verdict.Anchor_Index).Cert))
+       and then (for all J in 0 .. Verdict.Int_Path_Len - 1 =>
+                   Entry_Satisfies_NC
+                     (Ints (Verdict.Int_Path (J)), Roots (Verdict.Anchor_Index))
+                   and then
+                     (for all K in J + 1 .. Verdict.Int_Path_Len - 1 =>
+                        Entry_Satisfies_NC
+                          (Ints (Verdict.Int_Path (J)),
+                           Ints (Verdict.Int_Path (K)))))
+       and then
+         (if Verdict.Int_Path_Len = 0
+          then
+            Leaf_Signed_By_Entry
+              (Leaf, Leaf_DER, Roots (Verdict.Anchor_Index))
+          else
+            Leaf_Signed_By_Entry
+              (Leaf, Leaf_DER, Ints (Verdict.Int_Path (0)))
+            and then
+              (for all K in 0 .. Verdict.Int_Path_Len - 2 =>
+                 Entry_Signed_By_Entry
+                   (Ints (Verdict.Int_Path (K)),
+                    Ints (Verdict.Int_Path (K + 1))))
+            and then
+              Entry_Signed_By_Entry
+                (Ints (Verdict.Int_Path (Verdict.Int_Path_Len - 1)),
+                 Roots (Verdict.Anchor_Index))));
+
+   procedure Lemma_Valid_Verified_Chain
+     (Leaf_DER     : X509.Byte_Seq;
+      Leaf         : X509.Certificate;
+      Ints         : Cert_Pool;
+      Int_Count    : Natural;
+      Roots        : Root_Pool;
+      Root_Count   : Natural;
+      Verdict      : Chain_Verdict;
+      Now          : X509.Date_Time;
+      Hostname     : String;
+      Purpose      : Validation_Purpose;
+      Mode         : Validation_Mode;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy)
+   is
+   begin
+      null;
+   end Lemma_Valid_Verified_Chain;
 
    function Validate_Chain_Anchored
      (Leaf_DER     : X509.Byte_Seq;
@@ -2168,41 +2527,39 @@ is
       --  (PKITS 4.13.15 / 4.13.17). Self-issued intermediates are exempt
       --  (4.2.1.10); the leaf never is.
       function Below_Satisfies_NC
-        (Issuer_DER : X509.Byte_Seq;
-         Issuer     : X509.Certificate;
-         Used       : Used_Set) return Boolean
+        (Issuer : Pool_Entry;
+         Used   : Used_Set) return Boolean
       with
         Pre  =>
-          Issuer_DER'First = 0
-          and Issuer_DER'Last < X509.N32 (Max_Cert_DER)
-          and X509.Spans_Valid (Issuer, Issuer_DER'Last)
+          Issuer.Present
           and Leaf_DER'First = 0
           and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
           and X509.Spans_Valid (Leaf, Leaf_DER'Last)
           and Int_Count <= Max_Pool_Size,
         Post =>
           (if Below_Satisfies_NC'Result
-           then X509.Satisfies_Name_Constraints (Leaf, Leaf_DER, Issuer, Issuer_DER));
+           then
+             Leaf_Satisfies_Entry_NC (Leaf, Leaf_DER, Issuer)
+             and then (for all J in 0 .. Int_Count - 1 =>
+                         (if Used (J) and then Ints (J).Present
+                          then Entry_Satisfies_NC (Ints (J), Issuer))));
 
       function Below_Satisfies_NC
-        (Issuer_DER : X509.Byte_Seq;
-         Issuer     : X509.Certificate;
-         Used       : Used_Set) return Boolean
+        (Issuer : Pool_Entry;
+         Used   : Used_Set) return Boolean
       is
       begin
-         if not X509.Satisfies_Name_Constraints (Leaf, Leaf_DER, Issuer, Issuer_DER) then
+         if not Leaf_Satisfies_Entry_NC (Leaf, Leaf_DER, Issuer) then
             return False;
          end if;
          for J in 0 .. Int_Count - 1 loop
-            if J <= Ints'Last
-              and then Used (J)
+            pragma Loop_Invariant
+              (for all M in 0 .. J - 1 =>
+                 (if Used (M) and then Ints (M).Present
+                  then Entry_Satisfies_NC (Ints (M), Issuer)));
+            if Used (J)
               and then Ints (J).Present
-              and then Ints (J).DER_Len > 0
-              and then not X509.Is_Self_Issued
-                             (Ints (J).Cert, Ints (J).DER (0 .. Ints (J).DER_Len - 1))
-              and then not X509.Satisfies_Name_Constraints
-                             (Ints (J).Cert, Ints (J).DER (0 .. Ints (J).DER_Len - 1),
-                              Issuer, Issuer_DER)
+              and then not Entry_Satisfies_NC (Ints (J), Issuer)
             then
                return False;
             end if;
@@ -2226,10 +2583,9 @@ is
         Pre                =>
           Cert_DER'First = 0
           and Cert_DER'Last < X509.N32 (Max_Cert_DER)
+          and PL_Depth <= Depth
           and PL_Depth <= Max_Chain_Depth
           and X509.Spans_Valid (Cert, Cert_DER'Last)
-          --  Enclosing-Pre facts restated for the nested proof (used by
-          --  Below_Satisfies_NC): the leaf's bounds and pool size.
           and Leaf_DER'First = 0
           and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
           and X509.Spans_Valid (Leaf, Leaf_DER'Last)
@@ -2238,8 +2594,6 @@ is
         Post               =>
           Budget <= Budget'Old
           and then Path_Len <= Max_Validated_Chain_Ints
-          --  Anchor <= Roots'Last is stated explicitly: this nested Post
-          --  cannot see the enclosing Pre that bounds Root_Count.
           and then (if Result = Valid
                     then
                       X509.Is_Structurally_Valid (Cert, Now)
@@ -2255,29 +2609,65 @@ is
                                 then Is_PQ_X509_Algo (X509.PK_Algorithm (Cert)))
                       and then Anchor < Root_Count
                       and then Anchor <= Roots'Last
+                      and then Roots (Anchor).Present
                       and then Valid_Anchor_Entry
                                  (Roots (Anchor), Now, Mode, Purpose, Min_RSA_Bits, PQ_Policy)
                       and then Leaf_Satisfies_Entry_NC (Leaf, Leaf_DER, Roots (Anchor))
                       and then (for all K in 0 .. Path_Len - 1 =>
                                   Path (K) < Int_Count
                                   and then Path (K) <= Ints'Last
+                                  and then not Used (Path (K))
+                                  and then Ints (Path (K)).Present
                                   and then Valid_Intermediate_Entry
                                              (Ints (Path (K)),
                                               Now, Mode, Purpose, Min_RSA_Bits, PQ_Policy)
                                   and then Leaf_Satisfies_Entry_NC
                                              (Leaf, Leaf_DER, Ints (Path (K))))
+                      --  Acyclicity
+                      and then (for all J in 0 .. Path_Len - 1 =>
+                                  (for all K in J + 1 .. Path_Len - 1 =>
+                                     Path (J) /= Path (K)))
+                      --  Monotonic pathLenConstraint at every intermediate & anchor
+                      and then (for all K in 0 .. Path_Len - 1 =>
+                                  (if X509.Has_Path_Len_Constraint (Ints (Path (K)).Cert)
+                                   then PL_Depth + Non_Self_Issued_Below (Ints, Path, K)
+                                        <= X509.Path_Len_Constraint (Ints (Path (K)).Cert)))
+                      and then (if X509.Has_Path_Len_Constraint (Roots (Anchor).Cert)
+                                then PL_Depth + Non_Self_Issued_Below (Ints, Path, Path_Len)
+                                     <= X509.Path_Len_Constraint (Roots (Anchor).Cert))
+                      --  Multi-level NameConstraints for all Used certs and within Path
+                      and then (for all J in 0 .. Int_Count - 1 =>
+                                  (if Used (J) and then Ints (J).Present
+                                   then
+                                     Entry_Satisfies_NC (Ints (J), Roots (Anchor))
+                                     and then (for all K in 0 .. Path_Len - 1 =>
+                                                 Entry_Satisfies_NC
+                                                   (Ints (J), Ints (Path (K))))))
+                      and then (for all J in 0 .. Path_Len - 1 =>
+                                  Entry_Satisfies_NC (Ints (Path (J)), Roots (Anchor))
+                                  and then (for all K in J + 1 .. Path_Len - 1 =>
+                                              Entry_Satisfies_NC
+                                                (Ints (Path (J)), Ints (Path (K)))))
+                      --  DN and cryptographic signature linkage at every hop
                       and then
                         (if Path_Len = 0
                          then
                            Leaf_Issuer_Matches_Entry (Cert, Cert_DER, Roots (Anchor))
+                           and then Leaf_Signed_By_Entry (Cert, Cert_DER, Roots (Anchor))
                          else
                            Leaf_Issuer_Matches_Entry (Cert, Cert_DER, Ints (Path (0)))
+                           and then Leaf_Signed_By_Entry (Cert, Cert_DER, Ints (Path (0)))
                            and then
                              (for all K in 0 .. Path_Len - 2 =>
                                 Entry_Issuer_Matches
-                                  (Ints (Path (K)), Ints (Path (K + 1))))
+                                  (Ints (Path (K)), Ints (Path (K + 1)))
+                                and then Entry_Signed_By_Entry
+                                           (Ints (Path (K)), Ints (Path (K + 1))))
                            and then
                              Entry_Issuer_Matches
+                               (Ints (Path (Path_Len - 1)), Roots (Anchor))
+                           and then
+                             Entry_Signed_By_Entry
                                (Ints (Path (Path_Len - 1)), Roots (Anchor))))
       is
          R            : Validation_Result;
@@ -2336,14 +2726,13 @@ is
                           Min_RSA_Bits     => Min_RSA_Bits,
                           PQ_Policy        => PQ_Policy);
                      if R = Valid
-                       and then Below_Satisfies_NC
-                                  (Roots (Ri).DER (0 .. Roots (Ri).DER_Len - 1),
-                                   Roots (Ri).Cert, Used)
+                       and then Below_Satisfies_NC (Roots (Ri), Used)
                      then
                         Result := Valid;
                         Anchor := Ri;
                         Path := (others => 0);
                         Path_Len := 0;
+                        pragma Assert (Non_Self_Issued_Below (Ints, Path, 0) = 0);
                         return;
                      end if;
                   end if;
@@ -2383,9 +2772,7 @@ is
                     Min_RSA_Bits     => Min_RSA_Bits,
                     PQ_Policy        => PQ_Policy);
                if R = Valid
-                 and then Below_Satisfies_NC
-                            (Ints (Ii).DER (0 .. Ints (Ii).DER_Len - 1),
-                             Ints (Ii).Cert, Used)
+                 and then Below_Satisfies_NC (Ints (Ii), Used)
                then
                   --  This intermediate is a valid issuer; recurse.
                   --  RFC 5280 4.2.1.9: self-issued certs don't count
@@ -2396,13 +2783,7 @@ is
                      Sub_Path     : Validated_Int_Path;
                      Sub_Path_Len : Natural;
                      Next_PL      : constant Natural :=
-                       (if X509.Is_Self_Issued
-                             (Ints (Ii).Cert, Ints (Ii).DER (0 .. Ints (Ii).DER_Len - 1))
-                        then PL_Depth
-                        elsif PL_Depth >= Max_Chain_Depth
-                        then Max_Chain_Depth  --  saturate; outer Depth
-                        --  guard rejects in any case
-                        else PL_Depth + 1);
+                       PL_Depth + (if Entry_Is_Self_Issued (Ints (Ii)) then 0 else 1);
                   begin
                      Next_Used (Ii) := True;
                      Try_Build
@@ -2428,11 +2809,16 @@ is
                              (for all M in 1 .. K + 1 => Path (M) = Sub_Path (M - 1));
                         end loop;
                         Path_Len := Sub_Path_Len + 1;
-                        pragma Assert
-                          (Path (0) = Ii
-                           and then
-                             (for all M in 1 .. Path_Len - 1 =>
-                                Path (M) = Sub_Path (M - 1)));
+                        --  Lift Sub_Path's pathLenConstraint invariants onto Path
+                        pragma Assert (Non_Self_Issued_Below (Ints, Path, 0) = 0);
+                        for K in 1 .. Path_Len loop
+                           Lemma_Non_Self_Issued_Shift (Ints, Path, Sub_Path, Ii, K);
+                           pragma Loop_Invariant
+                             (for all M in 1 .. K =>
+                                Non_Self_Issued_Below (Ints, Path, M) =
+                                  (if Entry_Is_Self_Issued (Ints (Ii)) then 0 else 1)
+                                  + Non_Self_Issued_Below (Ints, Sub_Path, M - 1));
+                        end loop;
                         return;
                      end if;
                      --  Backtrack: try next intermediate
@@ -2467,6 +2853,50 @@ is
             Anchor_Index => 0,
             Int_Path     => (others => 0),
             Int_Path_Len => 0);
+      end if;
+
+      --  RFC 5280 4.2.1.12: under Purpose_Any, verify that the validated
+      --  chain has a non-empty TLS EKU intersection (prevents chaining a
+      --  serverAuth-only intermediate under a clientAuth-only intermediate,
+      --  or in WebPKI signing a clientAuth leaf under a serverAuth-only CA).
+      if Purpose = Purpose_Any then
+         declare
+            Srv_Iss  : Boolean :=
+              X509.Issuer_EKU_Allows_Signing (Roots (A).Cert, X509.EKU_Server_Auth);
+            Cli_Iss  : Boolean :=
+              X509.Issuer_EKU_Allows_Signing (Roots (A).Cert, X509.EKU_Client_Auth);
+            Leaf_Srv : constant Boolean :=
+              not X509.Has_EKU (Leaf)
+              or else X509.Has_EKU_Server_Auth (Leaf)
+              or else (Mode = Mode_RFC5280 and then X509.Has_EKU_Any_Purpose (Leaf));
+            Leaf_Cli : constant Boolean :=
+              not X509.Has_EKU (Leaf)
+              or else X509.Has_EKU_Client_Auth (Leaf)
+              or else (Mode = Mode_RFC5280 and then X509.Has_EKU_Any_Purpose (Leaf));
+         begin
+            for K in 0 .. P_Len - 1 loop
+               pragma Loop_Invariant (K < P_Len);
+               if not X509.Issuer_EKU_Allows_Signing (Ints (P (K)).Cert, X509.EKU_Server_Auth)
+               then
+                  Srv_Iss := False;
+               end if;
+               if not X509.Issuer_EKU_Allows_Signing (Ints (P (K)).Cert, X509.EKU_Client_Auth)
+               then
+                  Cli_Iss := False;
+               end if;
+            end loop;
+            if (not Srv_Iss and then not Cli_Iss)
+              or else (Mode = Mode_WebPKI
+                       and then not ((Srv_Iss and then Leaf_Srv)
+                                     or else (Cli_Iss and then Leaf_Cli)))
+            then
+               return
+                 (Result       => Err_Forbidden_EKU,
+                  Anchor_Index => 0,
+                  Int_Path     => (others => 0),
+                  Int_Path_Len => 0);
+            end if;
+         end;
       end if;
 
       --  Chain is valid; check leaf policy
@@ -2651,7 +3081,7 @@ is
                if PK_Algo /= X509.Algo_EC_P256 then
                   return False;
                end if;
-               if PK_Len /= 65 then
+               if PK_Len /= 65 or else PK_Data (0) /= 16#04# then
                   return False;
                end if;
                declare
@@ -2695,7 +3125,7 @@ is
                if PK_Algo /= X509.Algo_EC_P384 then
                   return False;
                end if;
-               if PK_Len /= 97 then
+               if PK_Len /= 97 or else PK_Data (0) /= 16#04# then
                   return False;
                end if;
                declare
@@ -2854,7 +3284,7 @@ is
          return False;
       end if;
       if Sig_Scheme = Sig_ECDSA_P384_SHA384 and then PK_Algo = X509.Algo_EC_P256 then
-         if PK_Len /= 65 then
+         if PK_Len /= 65 or else X509.PK_Data (Cert) (0) /= 16#04# then
             return False;
          end if;
 
@@ -2918,7 +3348,7 @@ is
       --  TLS 1.2 (sha384, ecdsa) with a P-256 key: the curve does not
       --  bind the hash; verify over the truncated SHA-384 digest.
       if Sig_Scheme = Sig_ECDSA_P384_SHA384 and then PK_Algo = X509.Algo_EC_P256 then
-         if PK_Len /= 65 then
+         if PK_Len /= 65 or else X509.PK_Data (Cert) (0) /= 16#04# then
             return False;
          end if;
 

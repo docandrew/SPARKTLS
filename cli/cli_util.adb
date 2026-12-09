@@ -253,7 +253,9 @@ package body CLI_Util is
          when X509.Algo_RSA_PKCS1_SHA256 => return "RSA-PKCS1-SHA256";
          when X509.Algo_RSA_PKCS1_SHA384 => return "RSA-PKCS1-SHA384";
          when X509.Algo_RSA_PKCS1_SHA512 => return "RSA-PKCS1-SHA512";
-         when X509.Algo_RSA_PSS          => return "RSA-PSS";
+         when X509.Algo_RSA_PSS          => return "RSA-PSS-SHA256";
+         when X509.Algo_RSA_PSS_SHA384   => return "RSA-PSS-SHA384";
+         when X509.Algo_RSA_PSS_SHA512   => return "RSA-PSS-SHA512";
          when X509.Algo_ECDSA_P256_SHA256 => return "ECDSA-P256-SHA256";
          when X509.Algo_ECDSA_P384_SHA384 => return "ECDSA-P384-SHA384";
          when X509.Algo_Ed25519          => return "Ed25519";

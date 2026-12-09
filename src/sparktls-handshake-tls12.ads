@@ -355,7 +355,7 @@ is
        and Result'Last >= Finished_12_Total_Len - 1
        and Key_Schedule_12.Valid_Finished_Label (Label)
        and Transcript_Hash'First = 0
-       and (Transcript_Hash'Last = 31 or else Transcript_Hash'Last = 47),
+       and Transcript_Hash'Last = Key_Schedule_12.PRF_Hash_Len (Use_SHA384) - 1,
      Post =>
        Valid_Finished_12_Len (Len)        --  exactly 16 bytes
        and Result (0) = HS_Msg_Wire (HT_Finished)  --  type = 0x14

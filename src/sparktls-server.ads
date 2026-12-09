@@ -199,6 +199,9 @@ private
 
    function Server_Config_Can_Start (Cfg : Config) return Boolean
    is (Cfg.Local.Has_Identity
+       and then Identity_Can_Sign (Cfg.Local.all, Cfg.Sign)
+       and then (Cfg.Algorithms /= FIPS or else Cfg.Min_RSA_Bits >= 2048)
+       and then Identity_Key_Allowed (Cfg.Local.all, Cfg.Algorithms, Cfg.Min_RSA_Bits)
        and then (Cfg.PQ_Policy = PQ_Preferred
                  or else (Cfg.Versions /= TLS_1_2_Only
                           and then Cfg.Offer_Post_Quantum

@@ -90,6 +90,44 @@ procedure Test_Exporter is
          Check ("TLS 1.2 context flag changes output", No_Ctx /= Outp);
       end;
 
+      --  RFC 5705 4 / RFC 7627 5.4: reserved TLS 1.2 labels MUST be rejected.
+      declare
+         Res_Out : SPARKNaCl.Byte_Seq (0 .. 31) := (others => 16#FF#);
+         Res_OK  : Boolean;
+      begin
+         Export_Keying_Material (S, "master secret", Ctx, False, Res_Out, Res_OK);
+         Check ("TLS 1.2 exporter rejects 'master secret'",
+                not Res_OK and then Res_Out = (0 .. 31 => 0));
+         Export_Keying_Material (S, "key expansion", Ctx, False, Res_Out, Res_OK);
+         Check ("TLS 1.2 exporter rejects 'key expansion'",
+                not Res_OK and then Res_Out = (0 .. 31 => 0));
+         Export_Keying_Material (S, "client finished", Ctx, False, Res_Out, Res_OK);
+         Check ("TLS 1.2 exporter rejects 'client finished'",
+                not Res_OK and then Res_Out = (0 .. 31 => 0));
+         Export_Keying_Material (S, "server finished", Ctx, False, Res_Out, Res_OK);
+         Check ("TLS 1.2 exporter rejects 'server finished'",
+                not Res_OK and then Res_Out = (0 .. 31 => 0));
+         Export_Keying_Material (S, "extended master secret", Ctx, False, Res_Out, Res_OK);
+         Check ("TLS 1.2 exporter rejects 'extended master secret'",
+                not Res_OK and then Res_Out = (0 .. 31 => 0));
+      end;
+
+      --  RFC 7627 4: Derive_Extended_Master_Secret_12 produces Extended mode.
+      declare
+         EMS_Master : SPARKTLS.Bytes_48;
+         Leg_Master : SPARKTLS.Bytes_48;
+         Pre_Master : constant SPARKNaCl.Byte_Seq (0 .. 31) := Seq32 (16#77#);
+         Sess_Hash  : constant SPARKNaCl.Byte_Seq (0 .. 31) := Seq32 (16#88#);
+         D_Mode     : SPARKTLS.Master_Secret_Derivation_Mode;
+      begin
+         SPARKTLS.Key_Schedule_12.Derive_Extended_Master_Secret_12
+           (EMS_Master, Pre_Master, Sess_Hash, False, D_Mode);
+         SPARKTLS.Key_Schedule_12.Derive_Master_Secret_12
+           (Leg_Master, Pre_Master, Seq32 (16#40#), Seq32 (16#80#), False);
+         Check ("EMS derivation sets Extended mode and differs from legacy",
+                D_Mode = SPARKTLS.Extended and then EMS_Master /= Leg_Master);
+      end;
+
       declare
          Wide     : SPARKNaCl.Byte_Seq (0 .. 1023);
          Expected_Wide : SPARKNaCl.Byte_Seq (0 .. 1023);
@@ -142,6 +180,37 @@ procedure Test_Exporter is
       Check ("TLS 1.3 exporter succeeds", OK);
       Check ("TLS 1.3 exporter matches RFC8446 helper",
              Outp = SPARKNaCl.Byte_Seq (Expected));
+
+      --  RFC 8446 7.5: Use_Context = False MUST use empty context, ignoring
+      --  non-empty Context bytes passed by the caller.
+      declare
+         No_Ctx_Out : SPARKNaCl.Byte_Seq (0 .. 31);
+         Empty_Exp  : SPARKTLSCrypto.HKDF.OKM_Seq (0 .. 31);
+         Empty_Ctx  : constant SPARKNaCl.Byte_Seq (1 .. 0) := (others => 0);
+      begin
+         Export_Keying_Material (S, "EXPORTER-test", Ctx, False, No_Ctx_Out, OK);
+         SPARKTLS.Key_Schedule.Export_Keying_Material
+           (Empty_Exp, SPARKTLS.Test_Support.Exporter_Secret (S) (0 .. 31),
+            "EXPORTER-test", Empty_Ctx);
+         Check ("TLS 1.3 exporter Use_Context=False uses empty context (RFC 8446 7.5)",
+                OK and then No_Ctx_Out = SPARKNaCl.Byte_Seq (Empty_Exp)
+                and then No_Ctx_Out /= Outp);
+      end;
+
+      --  RFC 8446 4.6.1: Derive_PSK accepts 0-length ticket_nonce.
+      declare
+         PSK_Empty  : SPARKTLSCrypto.HKDF.OKM_Seq (0 .. 31);
+         PSK_Nonce  : SPARKTLSCrypto.HKDF.OKM_Seq (0 .. 31);
+         Empty_N    : constant SPARKNaCl.Byte_Seq (1 .. 0) := (others => 0);
+         One_N      : constant SPARKNaCl.Byte_Seq (0 .. 0) := (0 => 1);
+      begin
+         SPARKTLS.Key_Schedule.Derive_PSK
+           (PSK_Empty, SPARKTLS.Test_Support.Exporter_Secret (S) (0 .. 31), Empty_N);
+         SPARKTLS.Key_Schedule.Derive_PSK
+           (PSK_Nonce, SPARKTLS.Test_Support.Exporter_Secret (S) (0 .. 31), One_N);
+         Check ("TLS 1.3 Derive_PSK accepts 0-length nonce (RFC 8446 4.6.1)",
+                SPARKNaCl.Byte_Seq (PSK_Empty) /= SPARKNaCl.Byte_Seq (PSK_Nonce));
+      end;
    end Test_TLS13;
 
    procedure Test_Sanitize is

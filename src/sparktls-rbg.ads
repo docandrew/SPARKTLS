@@ -92,6 +92,12 @@ is
    --  Error and On_Failure has been called, as for any source failure.
    procedure Reseed (OK : out Boolean);
 
+   --  Fill Output from the generator with explicit status. On failure
+   --  (not Ready, entropy failure, or mid-request failure across chunks),
+   --  OK is False and every byte of Output is zero.
+   procedure Random (Output : out Byte_Seq; OK : out Boolean)
+   with Post => (if not OK then (for all I in Output'Range => Output (I) = 0));
+
    --  Fill Output from the generator. All zero unless Status = Ready.
    procedure Random (Output : out Byte_Seq);
 

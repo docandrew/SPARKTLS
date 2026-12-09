@@ -1078,6 +1078,9 @@ is
                S.HC.Cfg.Local := No_Identity'Access;
             elsif Picked_Id.Has_Identity
               and then Identity_Valid (Picked_Id.all)
+              and then Identity_Can_Sign (Picked_Id.all, S.HC.Cfg.Sign)
+              and then Identity_Key_Allowed
+                         (Picked_Id.all, S.HC.Cfg.Algorithms, S.HC.Cfg.Min_RSA_Bits)
               and then (S.HC.Cfg.PQ_Policy = PQ_Preferred
                         or else (if S.HC.Cfg.PQ_Policy = PQ_Pure_Only
                                  then Identity_Chain_Is_Pure_PQ (Picked_Id.all)
@@ -3152,24 +3155,77 @@ is
             return;
          end if;
 
-         --  No nonce -> cannot derive the PSK; over-long ticket -> cannot
-         --  store it. Drop the ticket silently, as the former parser did.
-         if Nonce_Len = 0 or else Tick_Len > Max_Ticket_Len then
+         --  RFC 8446 4.6.1: ticket_nonce is opaque<0..255> (0-length nonce is
+         --  valid). Over-long tickets cannot be stored and are dropped silently.
+         if Tick_Len > Max_Ticket_Len then
             NST_M.Take_Buffer (Ctx, Buf);
             SPARKTLS.RFLX_Borrow.Discard (Buf);
             return;
          end if;
 
          declare
-            NL           : constant RBT.Index := RBT.Index (Nonce_Len);
             TL           : constant RBT.Index := RBT.Index (Tick_Len);
-            Nonce_B      : RBT.Bytes (1 .. NL);
             Ticket_B     : RBT.Bytes (1 .. TL);
-            Nonce        : Byte_Seq (0 .. Nonce_Len - 1);
+            Nonce_Buf    : Byte_Seq (0 .. 255) := (others => 0);
             Raw_Lifetime : constant Unsigned_32 :=
               Unsigned_32 (NST_M.Get_Ticket_Lifetime (Ctx));
             Age_Add      : constant Unsigned_32 :=
               Unsigned_32 (NST_M.Get_Ticket_Age_Add (Ctx));
+
+            procedure Derive_NST_PSK
+              (Suite      : in     Supported_Suite;
+               Res_Master : in     Bytes_48;
+               N_Buf      : in     Byte_Seq;
+               N_Len      : in     N32;
+               Out_PSK    :    out Bytes_48;
+               Out_Len    :    out N32)
+            with
+              Global => null,
+              Pre    => N_Buf'First = 0 and then N_Buf'Last = 255 and then N_Len <= 255,
+              Post   => Out_Len in 32 | 48
+            is
+               Empty_Nonce : constant Byte_Seq (1 .. 0) := (others => 0);
+            begin
+               Out_PSK := (others => 0);
+               case Suite is
+                  when Suite_AES_256_GCM_SHA384 =>
+                     declare
+                        use SPARKTLSCrypto.HKDF384;
+                        PSK_Out : OKM384_Seq (0 .. 47);
+                     begin
+                        if N_Len > 0 then
+                           Key_Schedule.Derive_PSK_384
+                             (PSK_Out, Res_Master, N_Buf (0 .. N_Len - 1));
+                        else
+                           Key_Schedule.Derive_PSK_384 (PSK_Out, Res_Master, Empty_Nonce);
+                        end if;
+                        Out_PSK := Bytes_48 (PSK_Out);
+                        Out_Len := 48;
+                        pragma Warnings (GNATProve, Off, "statement has no effect");
+                        Sanitize (Byte_Seq (PSK_Out));
+                        pragma Warnings (GNATProve, On, "statement has no effect");
+                     end;
+
+                  when others =>
+                     declare
+                        PSK_Out : OKM_Seq (0 .. 31);
+                     begin
+                        if N_Len > 0 then
+                           Key_Schedule.Derive_PSK
+                             (PSK_Out, Res_Master (0 .. 31), N_Buf (0 .. N_Len - 1));
+                        else
+                           Key_Schedule.Derive_PSK (PSK_Out, Res_Master (0 .. 31), Empty_Nonce);
+                        end if;
+                        for I in N32 range 0 .. 31 loop
+                           Out_PSK (I) := PSK_Out (I);
+                        end loop;
+                        Out_Len := 32;
+                        pragma Warnings (GNATProve, Off, "statement has no effect");
+                        Sanitize (Byte_Seq (PSK_Out));
+                        pragma Warnings (GNATProve, On, "statement has no effect");
+                     end;
+               end case;
+            end Derive_NST_PSK;
             --  NST extensions. A duplicate extension is illegal_parameter (BoGo
             --  TLS13-DuplicateTicketEarlyDataSupport); a malformed ticket_flags
             --  body (draft-ietf-tls-tlsflags flags<1..255>) is decode_error
@@ -3184,9 +3240,16 @@ is
             Seen         : array (1 .. 16) of Unsigned_16 := (others => 0);
             Seen_N       : Natural := 0;
          begin
-            NST_M.Get_Ticket_Nonce (Ctx, Nonce_B);
+            if Nonce_Len > 0 then
+               declare
+                  NL      : constant RBT.Index := RBT.Index (Nonce_Len);
+                  Nonce_B : RBT.Bytes (1 .. NL);
+               begin
+                  NST_M.Get_Ticket_Nonce (Ctx, Nonce_B);
+                  Nonce_Buf (0 .. Nonce_Len - 1) := SPARKTLS.RFLX_Bridge.To_NaCl (Nonce_B);
+               end;
+            end if;
             NST_M.Get_Ticket (Ctx, Ticket_B);
-            Nonce := SPARKTLS.RFLX_Bridge.To_NaCl (Nonce_B);
 
             if NST_M.Present (Ctx, NST_M.F_Extensions) then
                declare
@@ -3293,40 +3356,13 @@ is
                S.Ticket.PQ_Auth := S.Peer_PQ_Auth;
                S.Ticket.Client_PQ_Auth := S.Local_PQ_Auth;
 
-               case S.Negotiated_Suite is
-                  when Suite_AES_256_GCM_SHA384 =>
-                     declare
-                        use SPARKTLSCrypto.HKDF384;
-                        PSK_Out : OKM384_Seq (0 .. 47);
-                     begin
-                        Key_Schedule.Derive_PSK_384 (PSK_Out, S.Res_Master, Nonce);
-                        S.Ticket.PSK := Bytes_48 (PSK_Out);
-                        S.Ticket.PSK_Len := 48;
-                        pragma Warnings (GNATProve, Off, "statement has no effect");
-                        Sanitize (Byte_Seq (PSK_Out));
-                        pragma Warnings (GNATProve, On, "statement has no effect");
-                     end;
-
-                  when others =>
-                     declare
-                        PSK_Out : OKM_Seq (0 .. 31);
-                     begin
-                        Key_Schedule.Derive_PSK (PSK_Out, S.Res_Master (0 .. 31), Nonce);
-                        S.Ticket.PSK := (others => 0);
-                        for I in N32 range 0 .. 31 loop
-                           pragma Loop_Invariant (Session_Security_Invariant (S));
-                           pragma Loop_Invariant (S.Ticket.Ticket_Len = Tick_Len);
-                           pragma
-                             Loop_Invariant
-                               (S.Ticket.Lifetime = Unsigned_32'Min (Raw_Lifetime, 604_800));
-                           S.Ticket.PSK (I) := PSK_Out (I);
-                        end loop;
-                        S.Ticket.PSK_Len := 32;
-                        pragma Warnings (GNATProve, Off, "statement has no effect");
-                        Sanitize (Byte_Seq (PSK_Out));
-                        pragma Warnings (GNATProve, On, "statement has no effect");
-                     end;
-               end case;
+               Derive_NST_PSK
+                 (S.Negotiated_Suite,
+                  S.Res_Master,
+                  Nonce_Buf,
+                  Nonce_Len,
+                  S.Ticket.PSK,
+                  S.Ticket.PSK_Len);
 
                S.Ticket.Valid := True;
                pragma Assert (Session_Ticket_Well_Formed (S.Ticket));

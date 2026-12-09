@@ -62,8 +62,29 @@ is
    end Parse_Handshake_Header;
 
    ----------------------------------------------------------------------------
-   --  ECDSA_To_DER
+   --  ECDSA_To_DER (rejects r, s outside [1, n - 1])
    ----------------------------------------------------------------------------
+
+   P256_Order : constant Bytes_32 :=
+     (16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#00#, 16#00#, 16#00#, 16#00#,
+      16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#,
+      16#BC#, 16#E6#, 16#FA#, 16#AD#, 16#A7#, 16#17#, 16#9E#, 16#84#,
+      16#F3#, 16#B9#, 16#CA#, 16#C2#, 16#FC#, 16#63#, 16#25#, 16#51#);
+
+   P384_Order : constant Bytes_48 :=
+     (16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#,
+      16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#,
+      16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#, 16#FF#,
+      16#C7#, 16#63#, 16#4D#, 16#81#, 16#F4#, 16#37#, 16#2D#, 16#DF#,
+      16#58#, 16#1A#, 16#0D#, 16#B2#, 16#48#, 16#B0#, 16#A7#, 16#7A#,
+      16#EC#, 16#EC#, 16#19#, 16#6A#, 16#CC#, 16#C5#, 16#29#, 16#73#);
+
+   function Scalar_In_Range (S, Order : Byte_Seq) return Boolean
+   with
+     Global => null,
+     Pre    => S'First = 0 and then Order'First = 0 and then S'Length = Order'Length
+               and then S'Length in 32 | 48,
+     Post   => (if Scalar_In_Range'Result then (for some I in S'Range => S (I) /= 0));
 
    procedure ECDSA_To_DER
      (R_Raw, S_Raw : in Byte_Seq; Half_Len : in N32; DER_Out : out Byte_Seq; DER_Len : out N32)
@@ -107,23 +128,32 @@ is
          end;
       end Write_Int;
 
-      Pos : N32 := 2;
+      Pos    : N32 := 2;
+      R_OK   : Boolean;
+      S_OK   : Boolean;
    begin
       DER_Out := (others => 0);
       DER_Len := 0;
 
-      if Half_Len /= 32 and Half_Len /= 48 then
+      if Half_Len = 32 then
+         R_OK := Scalar_In_Range (R_Raw (0 .. 31), Byte_Seq (P256_Order));
+         S_OK := Scalar_In_Range (S_Raw (0 .. 31), Byte_Seq (P256_Order));
+      else
+         R_OK := Scalar_In_Range (R_Raw (0 .. 47), Byte_Seq (P384_Order));
+         S_OK := Scalar_In_Range (S_Raw (0 .. 47), Byte_Seq (P384_Order));
+      end if;
+
+      if not R_OK or else not S_OK then
          return;
       end if;
 
       Write_Int (R_Raw (0 .. Half_Len - 1), Pos);
       Write_Int (S_Raw (0 .. Half_Len - 1), Pos);
 
-      pragma Assert (Pos >= 2);
+      pragma Assert (Pos in 8 .. (if Half_Len = 32 then 72 else 104));
       DER_Out (0) := 16#30#;
       DER_Out (1) := Byte (Pos - 2);
-      --  Max: 2 + 2*(2 + 1 + 48) = 104 <= Max_ECDSA_DER_Len
-      DER_Len := (if Pos <= Max_ECDSA_DER_Len then Pos else Max_ECDSA_DER_Len);
+      DER_Len := Pos;
    end ECDSA_To_DER;
 
    ----------------------------------------------------------------------------
@@ -285,50 +315,29 @@ is
       Sig := (others => 0);
       Sig_Len := 0;
       Sig_OK := False;
-      --  Validate first: a scheme this site cannot carry never reaches the
-      --  signer (no PIN prompt, retry-counter hit or audit entry for it).
-      if (if For_TLS13 then not Valid_TLS13_Scheme (Scheme) else not Valid_TLS12_Scheme (Scheme)) then
+      --  Validate everything BEFORE invoking the external signer so an
+      --  unusable request (missing identity, wrong TLS version scheme,
+      --  cert-incompatible scheme, mismatched digest length, or empty
+      --  pure-message payload) never reaches an HSM.
+      if not Id.Has_Identity
+        or else (if For_TLS13 then not Valid_TLS13_Scheme (Scheme)
+                 else not Valid_TLS12_Scheme (Scheme))
+        or else not Sig_Algo_Compatible_With_Cert
+                      (Scheme, Id.Sign_Algo, Allow_PKCS1_v1_5 => not For_TLS13)
+        or else Digest_Len /= Expected_Digest_Len (Scheme)
+        or else (Expected_Digest_Len (Scheme) = 0 and then Message'Length = 0)
+      then
          return;
       end if;
       Sign.all (Id, Scheme, Message, Digest (0 .. Digest_Len - 1), Sig, S_Len, Status);
-      if Status /= Signed or else S_Len = 0 or else S_Len > Sig'Length then
+      if Status /= Signed
+        or else S_Len = 0
+        or else S_Len > Sig'Length
+        or else not Sig_Shape_Valid (Scheme, Id, S_Len)
+      then
          Sig := (others => 0);
          return;
       end if;
-      --  Shape by scheme. The caller's verification is the real check.
-      case Scheme is
-         when Sig_Ed25519 =>
-            if S_Len /= 64 then
-               Sig := (others => 0);
-               return;
-            end if;
-         when Sig_MLDSA_44 =>
-            if S_Len /= 2420 then
-               Sig := (others => 0);
-               return;
-            end if;
-         when Sig_MLDSA_65 =>
-            if S_Len /= 3309 then
-               Sig := (others => 0);
-               return;
-            end if;
-         when Sig_MLDSA_87 =>
-            if S_Len /= 4627 then
-               Sig := (others => 0);
-               return;
-            end if;
-         when Sig_RSA_PKCS1_SHA256 | Sig_RSA_PKCS1_SHA384 | Sig_RSA_PKCS1_SHA512
-            | Sig_RSA_PSS_SHA256 | Sig_RSA_PSS_SHA384 | Sig_RSA_PSS_SHA512 =>
-            if S_Len /= Id.RSA_Mod_Len then
-               Sig := (others => 0);
-               return;
-            end if;
-         when others =>   --  ECDSA
-            if S_Len > Max_ECDSA_DER_Len then
-               Sig := (others => 0);
-               return;
-            end if;
-      end case;
       Sig_Len := S_Len;
       Sig_OK := True;
    end Invoke_Signer;
@@ -338,10 +347,6 @@ is
    ----------------------------------------------------------------------------
 
    function Scalar_In_Range (S, Order : Byte_Seq) return Boolean
-   with
-     Global => null,
-     Pre    => S'First = 0 and then Order'First = 0 and then S'Length = Order'Length
-               and then S'Length in 32 | 48
    is
       NZ      : U32 := 0;
       Decided : U32 := 0;
@@ -349,6 +354,8 @@ is
       Lt, Gt  : U32;
    begin
       for I in S'Range loop
+         pragma Loop_Invariant
+           ((NZ /= 0) = (for some K in S'First .. I - 1 => S (K) /= 0));
          NZ := NZ or U32 (S (I));
          Lt := Boolean'Pos (S (I) < Order (I));
          Gt := Boolean'Pos (S (I) > Order (I));

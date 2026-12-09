@@ -1480,7 +1480,9 @@ is
       if S.Version = TLS_Undetermined then
          return;
       elsif S.Version = TLS_1_2 then
-         if S.Exporter_Secret_Len /= 48 then
+         if S.Exporter_Secret_Len /= 48
+           or else SPARKTLS.Key_Schedule_12.Is_Reserved_TLS12_Label (Label)
+         then
             return;
          end if;
 
@@ -1502,26 +1504,58 @@ is
          return;
       elsif S.Exporter_Secret_Len = 48 then
          declare
-            Tmp : SPARKTLSCrypto.HKDF384.OKM384_Seq (0 .. Output'Length - 1);
+            Empty_Ctx : constant Byte_Seq (1 .. 0) := (others => 0);
+            Tmp       : SPARKTLSCrypto.HKDF384.OKM384_Seq (0 .. Output'Length - 1);
          begin
-            SPARKTLS.Key_Schedule.Export_Keying_Material_384
-              (Output          => Tmp,
-               Exporter_Master => S.Exporter_Secret,
-               Label           => Label,
-               Context         => Context);
+            --  RFC 8446 7.5: if no context is provided (Use_Context = False),
+            --  a zero-length context value MUST be used rather than Context.
+            if Use_Context then
+               SPARKTLS.Key_Schedule.Export_Keying_Material_384
+                 (Output          => Tmp,
+                  Exporter_Master => S.Exporter_Secret,
+                  Label           => Label,
+                  Context         => Context);
+            else
+               SPARKTLS.Key_Schedule.Export_Keying_Material_384
+                 (Output          => Tmp,
+                  Exporter_Master => S.Exporter_Secret,
+                  Label           => Label,
+                  Context         => Empty_Ctx);
+            end if;
             Output := Byte_Seq (Tmp);
+            pragma Warnings (GNATprove, Off, "statement has no effect");
+            pragma Warnings (GNATprove, Off, "*is set by*");
+            Tmp := (others => 0);
+            pragma Inspection_Point (Tmp);
+            pragma Warnings (GNATprove, On, "*is set by*");
+            pragma Warnings (GNATprove, On, "statement has no effect");
             OK := True;
          end;
       elsif S.Exporter_Secret_Len = 32 then
          declare
-            Tmp : SPARKTLSCrypto.HKDF.OKM_Seq (0 .. Output'Length - 1);
+            Empty_Ctx : constant Byte_Seq (1 .. 0) := (others => 0);
+            Tmp       : SPARKTLSCrypto.HKDF.OKM_Seq (0 .. Output'Length - 1);
          begin
-            SPARKTLS.Key_Schedule.Export_Keying_Material
-              (Output          => Tmp,
-               Exporter_Master => S.Exporter_Secret (0 .. 31),
-               Label           => Label,
-               Context         => Context);
+            if Use_Context then
+               SPARKTLS.Key_Schedule.Export_Keying_Material
+                 (Output          => Tmp,
+                  Exporter_Master => S.Exporter_Secret (0 .. 31),
+                  Label           => Label,
+                  Context         => Context);
+            else
+               SPARKTLS.Key_Schedule.Export_Keying_Material
+                 (Output          => Tmp,
+                  Exporter_Master => S.Exporter_Secret (0 .. 31),
+                  Label           => Label,
+                  Context         => Empty_Ctx);
+            end if;
             Output := Byte_Seq (Tmp);
+            pragma Warnings (GNATprove, Off, "statement has no effect");
+            pragma Warnings (GNATprove, Off, "*is set by*");
+            Tmp := (others => 0);
+            pragma Inspection_Point (Tmp);
+            pragma Warnings (GNATprove, On, "*is set by*");
+            pragma Warnings (GNATprove, On, "statement has no effect");
             OK := True;
          end;
       end if;
@@ -1714,8 +1748,10 @@ is
       OK     : out Boolean)
    is
    begin
-      SPARKTLS.RBG.Random (Output);
-      OK := not All_Zero_Bytes (Output);
+      SPARKTLS.RBG.Random (Output, OK);
+      if OK and then All_Zero_Bytes (Output) then
+         OK := False;
+      end if;
    end Draw;
 
 
