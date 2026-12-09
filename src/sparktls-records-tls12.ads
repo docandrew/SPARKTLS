@@ -112,13 +112,8 @@ is
        and Implicit_IV'First = 0
        and Implicit_IV'Length = Implicit_IV_Len,
      Post =>
-       --  An exhausted channel emits nothing and is untouched; an emitted
-       --  record advanced the counter by one; the counter never moves by
-       --  more than one. (A full output buffer is refused BEFORE the AEAD,
-       --  so it too leaves the counter untouched -- but the write helpers'
-       --  contracts do not let the prover see that those writes then
-       --  cannot fail, hence the disjunction rather than an equality.)
-       (if not Space_Left (Keys)'Old then Keys = Keys'Old and Bytes_Out = 0)
+       (if Keys'Old.Suite not in TLS13_Suite then Keys = Keys'Old and Bytes_Out = 0)
+       and (if not Space_Left (Keys)'Old then Keys = Keys'Old and Bytes_Out = 0)
        and (if Bytes_Out > 0 then Keys = (Keys'Old with delta Counter => Keys'Old.Counter + 1))
        and (if Space_Left (Keys)'Old
            then Keys = Keys'Old or Keys = (Keys'Old with delta Counter => Keys'Old.Counter + 1))
@@ -176,7 +171,7 @@ is
        and Plaintext'First = 0
        and Plaintext'Last >= Encrypted'Last,
      Post =>
-       (if Keys'Old.Counter < Record_Counter'Last
+       (if Keys'Old.Suite in TLS13_Suite and then Keys'Old.Counter < Record_Counter'Last
         then Keys = (Keys'Old with delta Counter => Keys'Old.Counter + 1)
         else Keys = Keys'Old and not Valid)
        and (if Valid
@@ -207,7 +202,8 @@ is
      --  0) and the connection closes unalerted -- fail closed,
      --  no cap overrun, one check in one place.
      Post =>
-       (if not Space_Left (Keys'Old) then Keys = Keys'Old and Bytes_Out = 0)
+       (if Keys'Old.Suite not in TLS13_Suite then Keys = Keys'Old and Bytes_Out = 0)
+       and (if not Space_Left (Keys'Old) then Keys = Keys'Old and Bytes_Out = 0)
        and (if Bytes_Out > 0 then Keys = (Keys'Old with delta Counter => Keys'Old.Counter + 1))
        and (if Space_Left (Keys)'Old
            then Keys = Keys'Old or Keys = (Keys'Old with delta Counter => Keys'Old.Counter + 1))

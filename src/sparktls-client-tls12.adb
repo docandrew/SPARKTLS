@@ -154,6 +154,8 @@ is
                 Suite_CHACHA20_POLY1305_SHA256);
       begin
          SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+         S.Write_GCM_Prepared := False;
+         S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
          S.Client_App :=
            (Key => (others => 0), IV => (others => 0), Counter => 0, Suite => Int_Suite);
          S.Client_App.Key (0 .. Key_Len - 1) := CK;
@@ -171,13 +173,17 @@ is
 
    procedure Derive_Keys_12 (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data)
    with
-     Pre  => S.Negotiated_Suite in TLS12_Suite and then Used (D.Reasm) = 0,
+     Pre  =>
+       S.Negotiated_Suite in TLS12_Suite
+       and then Used (D.Reasm) = 0
+       and then (if S.HC.Use_EMS then S.HC.EMS_Hash_Taken),
      Post =>
        S.State = S.State'Old
        and then S.Negotiated_Suite = S.Negotiated_Suite'Old
        and then S.HC.TS = S.HC.TS'Old
        and then S.Client_App.Counter = 0
        and then S.Server_App.Counter = 0
+       and then EMS_PRF_Binding_RFC_7627_4 (S.HC)
    is
       use Key_Schedule_12;
       Use_384    : constant Boolean :=
@@ -278,6 +284,8 @@ is
          pragma Assert (Int_Suite = Handshake.TLS12.Internal_Suite_For (S.Negotiated_Suite));
       begin
          SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+         S.Write_GCM_Prepared := False;
+         S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
          S.Client_App :=
            (Key => (others => 0), IV => (others => 0), Counter => 0, Suite => Int_Suite);
          S.Client_App.Key (0 .. Key_Len - 1) := CK;
@@ -1200,7 +1208,9 @@ is
        and then (S.State = S.State'Old
                  or else (S.State = Error_State and then not Has_Plaintext (S)))
        and then (if Result = OK
-                 then S.Negotiated_Suite in TLS12_Suite and then Used (D.Reasm) = 0);
+                 then
+                   S.Negotiated_Suite in TLS12_Suite
+                   and then Used (D.Reasm) = 0);
 
    procedure Send_Cleartext_Handshake_Error_12
      (S      : in out Session;
@@ -1251,6 +1261,7 @@ is
             S.State = S.State'Old
             and then Used (D.Reasm) = Used (D.Reasm)'Old
             and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+            and then S.HC.EMS_Hash_Taken = S.HC.EMS_Hash_Taken'Old
             and then
               (if S.Negotiated_Suite'Old in TLS12_Suite then S.Negotiated_Suite in TLS12_Suite)
           else S.State = Error_State and then not Has_Plaintext (S));
@@ -1271,6 +1282,8 @@ is
       with Ghost;
       Saved_Used  : constant HS_Msg_Len := Used (D.Reasm)
       with Ghost;
+      Saved_EMS   : constant Boolean := S.HC.EMS_Hash_Taken
+      with Ghost;
    begin
       Result := OK;
       Append_Transcript (S.HC.TS, Msg);
@@ -1287,6 +1300,7 @@ is
            and then S.State = Saved_State
            and then Used (D.Reasm) = Saved_Used
            and then S.Negotiated_Suite = Saved_Suite
+           and then S.HC.EMS_Hash_Taken = Saved_EMS
            and then (if Saved_Suite in TLS12_Suite then S.Negotiated_Suite in TLS12_Suite));
    end Append_TLS12_Client_Handshake_Record;
 
@@ -1349,7 +1363,10 @@ is
        and then (S.State = S.State'Old
                  or else (S.State = Error_State and then not Has_Plaintext (S)))
        and then (if Result = OK
-                 then S.Negotiated_Suite in TLS12_Suite and then Used (D.Reasm) = 0);
+                 then
+                   S.Negotiated_Suite in TLS12_Suite
+                   and then Used (D.Reasm) = 0
+                   and then S.HC.EMS_Hash_Taken);
 
    procedure Append_Client_Key_Exchange_12
      (S       : in out Session;
@@ -1411,14 +1428,16 @@ is
               and then S.State = Saved_State
               and then CKE_Len <= Max_Client_Key_Exchange
               and then S.Negotiated_Suite in TLS12_Suite
-              and then Used (D.Reasm) = 0);
+              and then Used (D.Reasm) = 0
+              and then S.HC.EMS_Hash_Taken);
       end if;
       pragma
         Assert_And_Cut
           (Result = OK
            and then S.State = Saved_State
            and then S.Negotiated_Suite in TLS12_Suite
-           and then Used (D.Reasm) = 0);
+           and then Used (D.Reasm) = 0
+           and then S.HC.EMS_Hash_Taken);
    end Append_Client_Key_Exchange_12;
 
    procedure Build_Client_Certificate_Verify_12_Message
@@ -1501,7 +1520,10 @@ is
        and then (S.State = S.State'Old
                  or else (S.State = Error_State and then not Has_Plaintext (S)))
        and then (if Result = OK
-                 then S.Negotiated_Suite = S.Negotiated_Suite'Old and then Used (D.Reasm) = 0);
+                 then
+                   S.Negotiated_Suite = S.Negotiated_Suite'Old
+                   and then Used (D.Reasm) = 0
+                   and then S.HC.EMS_Hash_Taken = S.HC.EMS_Hash_Taken'Old);
 
    procedure Append_Client_Certificate_Verify_12
      (S       : in out Session;
@@ -1625,7 +1647,10 @@ is
       D       : in out SPARKTLS.HS_Pool.HS_Data;
       Result  : out Action)
    with
-     Pre  => S.Negotiated_Suite in TLS12_Suite and then Used (D.Reasm) = 0,
+     Pre  =>
+       S.Negotiated_Suite in TLS12_Suite
+       and then Used (D.Reasm) = 0
+       and then S.HC.EMS_Hash_Taken,
      Post =>
        Result in OK | Has_Output | Error_Alert
        and then (S.State = S.State'Old
@@ -1951,6 +1976,7 @@ is
                   Validated_Anchor    => (if Chain_Ready then D.Peer_Anchor_Index else 0),
                   Validated_Ints      => D.Peer_Int_Path,
                   Validated_Int_Len   => (if Chain_Ready then D.Peer_Int_Path_Len else 0),
+                  Min_RSA_Bits        => S.HC.Cfg.Min_RSA_Bits,
                   Verdict             => Rev);
             end;
             case Rev is
@@ -2169,7 +2195,8 @@ is
        and then Frag'Last - Frag'First < Transcript_Capacity
        and then
          (if Msg_Type = HT_Server_Hello_Done
-            or else (Msg_Type = HT_New_Session_Ticket and then S.HC.T12.Resuming)
+            or else (Msg_Type = HT_New_Session_Ticket
+                     and then (S.HC.T12.Resuming or else not S.HC.CKE_Received_12))
           then Used (D.Reasm) = 0),
      Post =>
        S.State not in Connected | Closing
@@ -2296,17 +2323,47 @@ is
             Handle_SHD_12 (S, D, Frag, Msg_Len, Result);
 
          when HT_New_Session_Ticket  =>
-            --  RFC 5077 3.3: NewSessionTicket is the server's reply to
+            --  RFC 5077 3.3 / 3.4: NewSessionTicket is the server's reply to
             --  our Finished flight (full handshake: after we sent
             --  CKE/CCS/Finished) or the first message of the abbreviated
-            --  server flight (resumption). Never inside the first flight
-            --  before ServerHelloDone, and once only.
-            if not (S.HC.T12.Resuming or else S.HC.CKE_Received_12)
-              or else S.HC.T12.NST_Received
-            then
+            --  server flight (resumption, either flagged by SH session_id echo
+            --  or detected here when an empty session_id was sent and no
+            --  Certificate has arrived). Never inside a full flight before
+            --  ServerHelloDone, and once only.
+            if S.HC.T12.NST_Received or else not S.HC.T12.Server_Will_Issue then
                Reset (D.Reasm);
-               Send_Alert_And_Error (S, Unexpected_Message, Result);
+               if S.HC.CKE_Received_12 then
+                  Send_Encrypted_Finished_Error_12 (S, D, 10, Unexpected_Message, Result);
+               else
+                  Send_Alert_And_Error (S, Unexpected_Message, Result);
+               end if;
                return;
+            end if;
+            if not (S.HC.T12.Resuming or else S.HC.CKE_Received_12) then
+               if not S.HC.T12.Cert_Received
+                 and then S.HC.T12.Sent_Ticket_Ext
+                 and then S.HC.Cfg.TLS12_Resume_Ticket.Valid
+                 and then S.HC.Cfg.TLS12_Resume_Ticket.Ticket_Len > 0
+                 and then S.HC.Cfg.TLS12_Resume_Ticket.Suite = Wire_Of (S.Negotiated_Suite)
+                 and then Same_Hostname
+                            (S.HC.Cfg.TLS12_Resume_Ticket.Server_Name, S.HC.Cfg.Server_Name)
+               then
+                  --  RFC 7627 s5.3: resumed session EMS state MUST match.
+                  if S.HC.Cfg.TLS12_Resume_Ticket.EMS
+                    /= (if S.HC.Use_EMS then EMS_Negotiated else EMS_Absent)
+                  then
+                     Reset (D.Reasm);
+                     Send_Alert_And_Error (S, Handshake_Failure, Result);
+                     return;
+                  end if;
+                  S.HC.T12.Resuming := True;
+                  S.Auth.PSK_Resumed := True;
+                  S.HC.Master_Secret_12 := S.HC.Cfg.TLS12_Resume_Ticket.Master_Secret;
+               else
+                  Reset (D.Reasm);
+                  Send_Alert_And_Error (S, Unexpected_Message, Result);
+                  return;
+               end if;
             end if;
             S.HC.T12.NST_Received := True;
             if Msg_Len < 6 then
@@ -2442,7 +2499,8 @@ is
             --  plaintext flight before the cipher change; nothing may trail
             --  them in D.Reasm.
             if (Msg_Type = HT_Server_Hello_Done
-                or else (Msg_Type = HT_New_Session_Ticket and then S.HC.T12.Resuming))
+                or else (Msg_Type = HT_New_Session_Ticket
+                         and then (S.HC.T12.Resuming or else not S.HC.CKE_Received_12)))
               and then Used (D.Reasm) > Frag'Length
             then
                Reset (D.Reasm);
@@ -2606,6 +2664,7 @@ is
         and then not S.HC.T12.Cert_Received
         and then S.HC.T12.Sent_Ticket_Ext
         and then S.HC.Cfg.TLS12_Resume_Ticket.Valid
+        and then S.HC.Cfg.TLS12_Resume_Ticket.Ticket_Len > 0
         and then S.HC.Cfg.TLS12_Resume_Ticket.Suite = Wire_Of (S.Negotiated_Suite)
         and then Same_Hostname (S.HC.Cfg.TLS12_Resume_Ticket.Server_Name, S.HC.Cfg.Server_Name)
       then
@@ -2807,14 +2866,17 @@ is
       Ready := False;
       Result := OK;
 
-      declare
-         Copy_Len : constant HS_Msg_Len :=
-           N32'Min (N32'Min (Wanted (D.Reasm), Frag_Len), Free_Space (D.Reasm));
-      begin
-         if Copy_Len > 0 then
-            Append (D.Reasm, Byte_Seq (S.Input.Storage (Ix (FS) .. Ix (FS + Copy_Len - 1))));
-         end if;
-      end;
+      --  Append ALL fragment bytes so < 4-byte header splits and packed/trailing
+      --  messages are preserved instead of truncated.
+      if Frag_Len > Free_Space (D.Reasm) then
+         S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
+         Reset (D.Reasm);
+         Send_Alert_And_Error (S, Decode_Error, Result);
+         return;
+      end if;
+      if Frag_Len > 0 then
+         Append (D.Reasm, Byte_Seq (S.Input.Storage (Ix (FS) .. Ix (FS + Frag_Len - 1))));
+      end if;
       pragma Assert (Rec.Record_Len <= S.Input.Write_Pos - S.Input.Read_Pos);
       pragma Assert (S.Input.Read_Pos <= N32'Last - Rec.Record_Len);
       S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
@@ -3247,10 +3309,15 @@ is
 
       procedure Consume_Reassembled_NST (Result : out Action)
       with
-        Pre  => S.State not in Connected | Closing | Error_State and then Has_Message (D.Reasm),
+        Pre  =>
+          S.State not in Connected | Closing | Error_State
+          and then S.HC.T12.Server_Will_Issue
+          and then not S.HC.T12.NST_Received
+          and then Has_Message (D.Reasm),
         Post =>
           Used (D.Reasm) = 0
           and then S.State not in Connected | Closing
+          and then (if Result = OK then S.HC.T12.NST_Received)
           and then (if S.State = Error_State
                     then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
 
@@ -3326,6 +3393,7 @@ is
             --  later resumption using this ticket can be checked against it.
             S.TLS12_New_Ticket.EMS := (if S.HC.Use_EMS then EMS_Negotiated else EMS_Absent);
             S.TLS12_New_Ticket.Valid := True;
+            S.HC.T12.NST_Received := True;
 
             Append_Transcript (S.HC.TS, Byte_Seq (NST_Msg));
             pragma Assert (Used (D.Reasm) = 0);
@@ -3339,6 +3407,13 @@ is
       end if;
 
       if Used (D.Reasm) > 0 then
+         --  RFC 5077 3.3: NST is allowed at most once and only when the server
+         --  echoed session_ticket in ServerHello.
+         if not S.HC.T12.Server_Will_Issue or else S.HC.T12.NST_Received then
+            Reset (D.Reasm);
+            Send_Encrypted_Finished_Error_12 (S, D, 10, Unexpected_Message, Result);
+            return;
+         end if;
          declare
             Msg_Type : Maybe_HS_Msg;
             Msg_Len  : N32;
@@ -3362,7 +3437,10 @@ is
                return;
             end if;
 
-            if Msg_Type /= HT_New_Session_Ticket then
+            if Msg_Type /= HT_New_Session_Ticket
+              or else not S.HC.T12.Server_Will_Issue
+              or else S.HC.T12.NST_Received
+            then
                Send_Encrypted_Finished_Error_12 (S, D, 10, Unexpected_Message, Result);
                return;
             end if;
@@ -3425,12 +3503,14 @@ is
          end;
       elsif Rec.Content = Records.Content_Handshake then
          --  RFC 5077 3.3 full-handshake NewSessionTicket arrives
-         --  AFTER client CCS+Finished but BEFORE server CCS. The
-         --  dispatcher routes here (post-client-CKE-flight, waiting
-         --  for server CCS) so we need to consume the NST here. BoGo
-         --  MaxHandshakeRecordLength=1 can split the NST across many
-         --  handshake records, so reuse the server-flight reassembler
-         --  rather than assuming the whole message is in this record.
+         --  AFTER client CCS+Finished but BEFORE server CCS, at most once,
+         --  and ONLY when the server echoed session_ticket in ServerHello.
+         if not S.HC.T12.Server_Will_Issue or else S.HC.T12.NST_Received then
+            S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
+            Reset (D.Reasm);
+            Send_Encrypted_Finished_Error_12 (S, D, 10, Unexpected_Message, Result);
+            return;
+         end if;
          declare
             Msg_Type : Maybe_HS_Msg;
             Msg_Len  : N32;
@@ -3453,7 +3533,10 @@ is
                return;
             end if;
 
-            if Msg_Type /= HT_New_Session_Ticket then
+            if Msg_Type /= HT_New_Session_Ticket
+              or else not S.HC.T12.Server_Will_Issue
+              or else S.HC.T12.NST_Received
+            then
                Send_Encrypted_Finished_Error_12 (S, D, 10, Unexpected_Message, Result);
                return;
             end if;
@@ -3796,32 +3879,34 @@ is
             Msg_Len  : constant N32 := RN - 4;
          begin
             if Msg_Type /= HT_Finished or RN < 4 + Finished_Verify_Len then
-               --  Wrong type or short body. We're post-CCS so the
-               --  alert MUST be encrypted (server expects encrypted
-               --  records after CCS  sending plaintext yields
-               --  bad_record_mac on the peer). BoGo
-               --  WrongMessageType-ServerFinished expects
-               --  unexpected_message; we treat short body as
-               --  decode_error.
+               --  Wrong type or short body. In full handshakes we're post-CCS
+               --  so the alert MUST be encrypted; in abbreviated (Resuming)
+               --  handshakes we have not sent CCS yet so the alert MUST be
+               --  plaintext.
                declare
                   Desc_Code : constant Byte :=
                     (if Msg_Type /= HT_Finished then AD_Unexpected_Message else AD_Decode_Error);
+                  Err_Code  : constant Error_Code :=
+                    (if Msg_Type /= HT_Finished then Unexpected_Message else Decode_Error);
                begin
-                  Send_Encrypted_Finished_Error_12
-                    (S,
-                     D,
-                     Desc_Code,
-                     (if Msg_Type /= HT_Finished then Unexpected_Message else Decode_Error),
-                     Result);
+                  if S.HC.T12.Resuming then
+                     Reset (D.Reasm);
+                     Send_Alert_And_Error (S, Err_Code, Result);
+                  else
+                     Send_Encrypted_Finished_Error_12 (S, D, Desc_Code, Err_Code, Result);
+                  end if;
                end;
                return;
             end if;
             if Msg_Len /= Finished_Verify_Len then
                --  Length mismatch on Finished  RFC 5246 7.4.9 +
-               --  RFC 8446 6.2: decrypt_error (alert 51). We're
-               --  post-CCS so the alert must be encrypted with our
-               --  client_write_key, not plaintext.
-               Send_Encrypted_Finished_Error_12 (S, D, 51, Certificate_Verify_Failed, Result);
+               --  RFC 8446 6.2: decrypt_error (alert 51).
+               if S.HC.T12.Resuming then
+                  Reset (D.Reasm);
+                  Send_Alert_And_Error (S, Certificate_Verify_Failed, Result);
+               else
+                  Send_Encrypted_Finished_Error_12 (S, D, 51, Certificate_Verify_Failed, Result);
+               end if;
                return;
             end if;
             --  Verify server Finished
@@ -4073,6 +4158,21 @@ is
                return;
             end if;
 
+            pragma
+              Assert_And_Cut
+                (S.State in Connected | Closing
+                 and then Session_Security_Invariant (S)
+                 and then Auth_Invariant (S)
+                 and then Policy_Invariant (S)
+                 and then Key_Invariant (S)
+                 and then Rec.Content in Records.Content_Application_Data | Records.Content_Alert
+                 and then PL <= N32 (Plaintext'Length)
+                 and then Plaintext'First = 0
+                 and then PL <= Max_Record_Plaintext
+                 and then S.App_Data_Len <= Max_Record_Plaintext
+                 and then S.Empty_Records_Recvd <= Max_Empty_Records
+                 and then S.Warning_Alerts_Recvd <= Max_Warning_Alerts);
+
             case Rec.Content is
                when Records.Content_Application_Data =>
                   if S.State = Closing and then PL > 0 then
@@ -4083,6 +4183,8 @@ is
                      S.App_Data_Len := S.App_Data_Len + PL;
                      S.Empty_Records_Recvd := 0;
                      Result := Plaintext_Ready;
+                  elsif PL > 0 then
+                     Send_Encrypted_Alert_Connected_12 (S, Internal_Error, Result);
                   else
                      --  Check BEFORE incrementing: the counter then never exceeds the
                      --  cap, so the bound holds BY CONSTRUCTION rather than being
@@ -4137,6 +4239,12 @@ is
                         end;
                         Set_State (S, Closing);
                      end if;
+                     pragma
+                       Assert_And_Cut
+                         (S.State in Connected | Closing
+                          and then Auth_Invariant (S)
+                          and then Policy_Invariant (S)
+                          and then Key_Invariant (S));
                      Result := (if Output_Pending (S) > 0 then Has_Output else Shutdown);
                   elsif PL >= 1 and then Plaintext (0) = 1 then
                      --  warning (non-close_notify)  count + cap.

@@ -248,8 +248,31 @@ begin
       Round_Trip ("Boundary sid_len=32", P);
 
       P := Make_Plain;
-      P.Created_At := 0;
-      Round_Trip ("Boundary created_at=epoch", P);
+      P.Created_At := 1;
+      Round_Trip ("Boundary created_at=1", P);
+
+      --  Zero Created_At, zero Now, or zero Max_Age MUST fail closed so
+      --  clockless or misconfigured callers can never honour unexpirable tickets.
+      declare
+         P_Out  : T.Ticket_Plain;
+         Ticket : Byte_Seq (0 .. 255) := (others => 0);
+         Len    : N32;
+         OK     : Boolean;
+      begin
+         P := Make_Plain;
+         P.Created_At := 0;
+         T.Encrypt_Ticket (P, Key_ID_A, TEK_A, Nonce, Ticket, Len);
+         T.Decrypt_Ticket (Ticket (0 .. Len - 1), TEK_A, 0, 3600, T.Kind_TLS12, P_Out, OK);
+         Check ("Zero Created_At + Now=0 → Decrypt fails", not OK);
+         T.Decrypt_Ticket (Ticket (0 .. Len - 1), TEK_A, 100, 3600, T.Kind_TLS12, P_Out, OK);
+         Check ("Zero Created_At + Now=100 → Decrypt fails", not OK);
+
+         P := Make_Plain;
+         T.Encrypt_Ticket (P, Key_ID_A, TEK_A, Nonce, Ticket, Len);
+         T.Decrypt_Ticket
+           (Ticket (0 .. Len - 1), TEK_A, P.Created_At, 0, T.Kind_TLS12, P_Out, OK);
+         Check ("Zero Max_Age → Decrypt fails", not OK);
+      end;
 
       P := Make_Plain;
       P.Created_At := 4_102_444_800;  --  2100-01-01, past 32-bit time

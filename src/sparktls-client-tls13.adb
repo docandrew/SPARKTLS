@@ -89,6 +89,7 @@ is
        S.State = Error_State
        and S.Last_Error = Err
        and not Has_Plaintext (S)
+       and not S.Ticket.Valid
        and Result in Has_Output | Error_Alert
    is
       A : N32;
@@ -101,6 +102,7 @@ is
          Output    => S.Output,
          Bytes_Out => A);
       Enter_Error_State (S, Err);
+      S.Ticket.Valid := False;
       Result := (if A > 0 or else Output_Pending (S) > 0 then Has_Output else Error_Alert);
    end Send_App_Encrypted_Alert;
 
@@ -108,7 +110,7 @@ is
    procedure Derive_Handshake_Keys (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data)
    with
      Pre  => Used (D.Reasm) = 0 and then S.State = Wait_Server_Hello,
-     Post => S.State = Wait_Server_Hello;
+     Post => S.State = Wait_Server_Hello and then S.Version = S.Version'Old;
 
    --  RFC 8446 4.3.1 / RFC 7301: scan a TLS 1.3 EncryptedExtensions
    --  message for an application_layer_protocol_negotiation entry.
@@ -467,6 +469,7 @@ is
        S.State in Connected | Closing
        and then Auth_Invariant (S)
        and then Policy_Invariant (S)
+       and then Key_Invariant (S)
        and then S.App_Data_Len <= Max_Record_Plaintext
        and then S.Warning_Alerts_Recvd <= Max_Warning_Alerts
        and then S.Empty_Records_Recvd <= Max_Empty_Records
@@ -1195,6 +1198,7 @@ is
          Validated_Anchor    => Verdict.Anchor_Index,
          Validated_Ints      => Verdict.Int_Path,
          Validated_Int_Len   => Verdict.Int_Path_Len,
+         Min_RSA_Bits        => S.HC.Cfg.Min_RSA_Bits,
          Verdict             => Rev);
       case Rev is
          when SPARKTLS.Revocation.Proceed =>
@@ -1674,7 +1678,7 @@ is
          end;
       end;
 
-      Set_State (S, Wait_Server_Finished);
+      S.State := Wait_Server_Finished;
    end Handle_CV_13;
 
    --  RFC 8446 4.4.4 client-side Finished handler. Verifies server
@@ -2130,8 +2134,9 @@ is
       S.Exporter_Secret_Len := 48;
       S.Exporter_Client_Random := S.HC.Client_Random;
       S.Exporter_Server_Random := S.HC.Server_Random;
-      S.HC.Client_HS_Secret := Bytes_48 (Byte_Seq (Client_App_Sec));
       SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+      S.Write_GCM_Prepared := False;
+      S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
       Set_Traffic_Keys (S.Client_App, Bytes_48 (Byte_Seq (Client_App_Sec)), S.Negotiated_Suite);
       Set_Traffic_Keys (S.Server_App, Bytes_48 (Byte_Seq (Server_App_Sec)), S.Negotiated_Suite);
 
@@ -2218,6 +2223,8 @@ is
          CS48 (0 .. 31) := Bytes_32 (Byte_Seq (Client_App_Sec));
          SS48 (0 .. 31) := Bytes_32 (Byte_Seq (Server_App_Sec));
          SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+      S.Write_GCM_Prepared := False;
+         S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
          Set_Traffic_Keys (S.Client_App, CS48, S.Negotiated_Suite);
          Set_Traffic_Keys (S.Server_App, SS48, S.Negotiated_Suite);
 
@@ -2267,8 +2274,16 @@ is
          --  AFTER Send_Client_Certificate had appended the empty Cert,
          --  producing keys that diverged from the peer's, leading to
          --  "bad record MAC" on the first post-handshake record.
-         App_TS_Hash_256 : constant Digest := Transcript_Hash_256 (S.HC);
-         App_TS_Hash_384 : constant Key_Schedule.Digest_384 := Transcript_Hash_384 (S.HC);
+         --  Dispatch on suite hash width so after an HRR Select_Hash we only
+         --  read the active hash stream (never the dropped digest).
+         App_TS_Hash_256 : constant Digest :=
+           (if S.Negotiated_Suite = Suite_AES_256_GCM_SHA384
+            then (others => 0)
+            else Transcript_Hash_256 (S.HC));
+         App_TS_Hash_384 : constant Key_Schedule.Digest_384 :=
+           (if S.Negotiated_Suite = Suite_AES_256_GCM_SHA384
+            then Transcript_Hash_384 (S.HC)
+            else (others => 0));
       begin
          --  RFC 8446 D.4: middlebox-compatibility CCS goes FIRST
          --  in the client's post-server-Finished flight, BEFORE any
@@ -2405,6 +2420,9 @@ is
                Server_Sec : OKM384_Seq (0 .. 47);
             begin
                Key_Schedule.Derive_Early_Secret_384 (Early, PSK_Bytes);
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (PSK_Bytes);
+               pragma Warnings (GNATProve, On, "statement has no effect");
                --  Use full 48 bytes if P-384 ECDHE, else first 32
                if (S.HC.KE.Negotiated and then S.HC.KE.Curve = Group_Secp384r1) then
                   Key_Schedule.Derive_Handshake_Secret_384
@@ -2445,6 +2463,9 @@ is
                Server_Sec : OKM_Seq (0 .. 31);
             begin
                Key_Schedule.Derive_Early_Secret (Early, PSK_Bytes);
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (PSK_Bytes);
+               pragma Warnings (GNATProve, On, "statement has no effect");
                --  Pass full shared secret: 48 bytes for P-384, 32 for others
                if (S.HC.KE.Negotiated and then S.HC.KE.Curve = Group_Secp384r1) then
                   Key_Schedule.Derive_Handshake_Secret
@@ -2896,6 +2917,11 @@ is
             Result := Error_Alert;
             return;
          end if;
+         if Frag_Len - Records.Tag_Size > Max_Record_Plaintext + 1 then
+            S.Input.Read_Pos := Next_Read;
+            Send_HS_Encrypted_Alert (S, D, Record_Overflow, Result);
+            return;
+         end if;
 
          Records.Decrypt_Record
            (Encrypted  => Encrypted,
@@ -3062,6 +3088,8 @@ is
      Post =>
        Session_Security_Invariant (S)
        and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       and then (if Session_Ticket_Well_Formed (S.Ticket)'Old
+                 then Session_Ticket_Well_Formed (S.Ticket))
        and then (if Result = OK
                  then S.State = S.State'Old and then Post_HS_Reasm."=" (S.Post_HS, S.Post_HS'Old));
 
@@ -3133,166 +3161,180 @@ is
          end if;
 
          declare
-            NL       : constant RBT.Index := RBT.Index (Nonce_Len);
-            TL       : constant RBT.Index := RBT.Index (Tick_Len);
-            Nonce_B  : RBT.Bytes (1 .. NL);
-            Ticket_B : RBT.Bytes (1 .. TL);
-            Nonce    : Byte_Seq (0 .. Nonce_Len - 1);
-         begin
-            NST_M.Get_Ticket_Nonce (Ctx, Nonce_B);
-            NST_M.Get_Ticket (Ctx, Ticket_B);
-            Nonce := SPARKTLS.RFLX_Bridge.To_NaCl (Nonce_B);
-
-            S.Ticket.Ticket (0 .. Tick_Len - 1) := SPARKTLS.RFLX_Bridge.To_NaCl (Ticket_B);
-            S.Ticket.Ticket_Len := Tick_Len;
-            S.Ticket.Lifetime := Unsigned_32 (NST_M.Get_Ticket_Lifetime (Ctx));
-            S.Ticket.Age_Add := Unsigned_32 (NST_M.Get_Ticket_Age_Add (Ctx));
-            S.Ticket.Received_At :=
-              (if S.Get_Time /= null then SPARKTLS.Tickets.To_Unix_Seconds (S.Get_Time.all)
-               else 0);
-            S.Ticket.Suite := Wire_Of (S.Negotiated_Suite);
-            S.Ticket.Server_Name := S.Server_Name;
-            S.Ticket.Resumption_Across_Names := False;
-            S.Ticket.Peer_Sig_Scheme := S.Negotiated_Sig_Scheme;
-            S.Ticket.PQ_Auth := S.Peer_PQ_Auth;
-            S.Ticket.Client_PQ_Auth := S.Local_PQ_Auth;
-
-            case S.Negotiated_Suite is
-               when Suite_AES_256_GCM_SHA384 =>
-                  declare
-                     use SPARKTLSCrypto.HKDF384;
-                     PSK_Out : OKM384_Seq (0 .. 47);
-                  begin
-                     Key_Schedule.Derive_PSK_384 (PSK_Out, S.Res_Master, Nonce);
-                     S.Ticket.PSK := Bytes_48 (PSK_Out);
-                     S.Ticket.PSK_Len := 48;
-                  end;
-
-               when others =>
-                  declare
-                     PSK_Out : OKM_Seq (0 .. 31);
-                  begin
-                     Key_Schedule.Derive_PSK (PSK_Out, S.Res_Master (0 .. 31), Nonce);
-                     S.Ticket.PSK := (others => 0);
-                     for I in N32 range 0 .. 31 loop
-                        S.Ticket.PSK (I) := PSK_Out (I);
-                     end loop;
-                     S.Ticket.PSK_Len := 32;
-                  end;
-            end case;
-
-            S.Ticket.Valid := True;
-
+            NL           : constant RBT.Index := RBT.Index (Nonce_Len);
+            TL           : constant RBT.Index := RBT.Index (Tick_Len);
+            Nonce_B      : RBT.Bytes (1 .. NL);
+            Ticket_B     : RBT.Bytes (1 .. TL);
+            Nonce        : Byte_Seq (0 .. Nonce_Len - 1);
+            Raw_Lifetime : constant Unsigned_32 :=
+              Unsigned_32 (NST_M.Get_Ticket_Lifetime (Ctx));
+            Age_Add      : constant Unsigned_32 :=
+              Unsigned_32 (NST_M.Get_Ticket_Age_Add (Ctx));
             --  NST extensions. A duplicate extension is illegal_parameter (BoGo
             --  TLS13-DuplicateTicketEarlyDataSupport); a malformed ticket_flags
             --  body (draft-ietf-tls-tlsflags flags<1..255>) is decode_error
             --  (TLS13-Client-EmptyTicketFlags). early_data is walked past --
             --  we never offer 0-RTT. Only ticket_flags is acted on.
-            declare
-               Across : Boolean := False;
-               Dup    : Boolean := False;
-               Bad    : Boolean := False;
-               --  RFC 9149 2: the flags bit string is encoded minimally, so
-               --  its last byte is never zero (illegal_parameter otherwise).
-               Nonmin : Boolean := False;
-               Seen   : array (1 .. 16) of Unsigned_16 := (others => 0);
-               Seen_N : Natural := 0;
-            begin
-               if NST_M.Present (Ctx, NST_M.F_Extensions) then
-                  declare
-                     Exts : NST_Seq.Context;
-                  begin
-                     NST_M.Switch_To_Extensions (Ctx, Exts);
-                     while not Dup and then not Bad and then NST_Seq.Has_Element (Exts) loop
-                        pragma Loop_Invariant (NST_Seq.Has_Buffer (Exts));
-                        pragma Loop_Invariant (NST_Seq.Valid (Exts));
-                        pragma Loop_Invariant (not NST_M.Has_Buffer (Ctx));
-                        pragma Loop_Invariant (NST_M.Present (Ctx, NST_M.F_Extensions));
-                        pragma Loop_Invariant (Ctx.Buffer_First = Exts.Buffer_First);
-                        pragma Loop_Invariant (Ctx.Buffer_Last = Exts.Buffer_Last);
-                        pragma Loop_Invariant (Exts.First = NST_M.Field_First (Ctx, NST_M.F_Extensions));
-                        pragma Loop_Invariant (Exts.Last = NST_M.Field_Last (Ctx, NST_M.F_Extensions));
-                        pragma Loop_Invariant (Seen_N <= 16);
-                        declare
-                           E : NST_El.Context;
-                        begin
-                           NST_Seq.Switch (Exts, E);
-                           NST_El.Verify_Message (E);
-                           if NST_El.Well_Formed_Message (E) then
-                              declare
-                                 Tg   : constant Unsigned_16 := Tag_Wire (NST_El.Get_Tag (E));
-                                 DLen : constant N32 := N32 (NST_El.Get_Data_Length (E));
-                              begin
-                                 for K in 1 .. Seen_N loop
-                                    if Seen (K) = Tg then
-                                       Dup := True;
-                                    end if;
-                                 end loop;
-                                 if not Dup then
-                                    if Seen_N < 16 then
-                                       Seen_N := Seen_N + 1;
-                                       Seen (Seen_N) := Tg;
-                                    end if;
-                                    if Tg = 16#003E# then
-                                       if DLen < 2 then
-                                          Bad := True;
-                                       else
+            Across       : Boolean := False;
+            Dup          : Boolean := False;
+            Bad          : Boolean := False;
+            --  RFC 9149 2: the flags bit string is encoded minimally, so
+            --  its last byte is never zero (illegal_parameter otherwise).
+            Nonmin       : Boolean := False;
+            Seen         : array (1 .. 16) of Unsigned_16 := (others => 0);
+            Seen_N       : Natural := 0;
+         begin
+            NST_M.Get_Ticket_Nonce (Ctx, Nonce_B);
+            NST_M.Get_Ticket (Ctx, Ticket_B);
+            Nonce := SPARKTLS.RFLX_Bridge.To_NaCl (Nonce_B);
+
+            if NST_M.Present (Ctx, NST_M.F_Extensions) then
+               declare
+                  Exts : NST_Seq.Context;
+               begin
+                  NST_M.Switch_To_Extensions (Ctx, Exts);
+                  while not Dup and then not Bad and then NST_Seq.Has_Element (Exts) loop
+                     pragma Loop_Invariant (NST_Seq.Has_Buffer (Exts));
+                     pragma Loop_Invariant (NST_Seq.Valid (Exts));
+                     pragma Loop_Invariant (not NST_M.Has_Buffer (Ctx));
+                     pragma Loop_Invariant (NST_M.Present (Ctx, NST_M.F_Extensions));
+                     pragma Loop_Invariant (Ctx.Buffer_First = Exts.Buffer_First);
+                     pragma Loop_Invariant (Ctx.Buffer_Last = Exts.Buffer_Last);
+                     pragma Loop_Invariant (Exts.First = NST_M.Field_First (Ctx, NST_M.F_Extensions));
+                     pragma Loop_Invariant (Exts.Last = NST_M.Field_Last (Ctx, NST_M.F_Extensions));
+                     pragma Loop_Invariant (Seen_N <= 16);
+                     pragma Loop_Invariant (Session_Security_Invariant (S));
+                     declare
+                        E : NST_El.Context;
+                     begin
+                        NST_Seq.Switch (Exts, E);
+                        NST_El.Verify_Message (E);
+                        if NST_El.Well_Formed_Message (E) then
+                           declare
+                              Tg   : constant Unsigned_16 := Tag_Wire (NST_El.Get_Tag (E));
+                              DLen : constant N32 := N32 (NST_El.Get_Data_Length (E));
+                           begin
+                              for K in 1 .. Seen_N loop
+                                 if Seen (K) = Tg then
+                                    Dup := True;
+                                 end if;
+                              end loop;
+                              if not Dup then
+                                 if Seen_N < 16 then
+                                    Seen_N := Seen_N + 1;
+                                    Seen (Seen_N) := Tg;
+                                 end if;
+                                 if Tg = 16#003E# then
+                                    if DLen < 2 then
+                                       Bad := True;
+                                    else
+                                       declare
+                                          FL : constant RBT.Index := RBT.Index (DLen);
+                                          FB : RBT.Bytes (1 .. FL);
+                                       begin
+                                          NST_El.Get_Data (E, FB);
                                           declare
-                                             FL : constant RBT.Index := RBT.Index (DLen);
-                                             FB : RBT.Bytes (1 .. FL);
+                                             Inner : constant N32 := N32 (FB (1));
                                           begin
-                                             NST_El.Get_Data (E, FB);
-                                             declare
-                                                Inner : constant N32 := N32 (FB (1));
-                                             begin
-                                                if Inner = 0 or else Inner /= DLen - 1 then
-                                                   Bad := True;
-                                                elsif FB (FL) = 0 then
-                                                   Nonmin := True;
-                                                elsif Inner >= 2
-                                                  and then (Byte (FB (3)) and 16#01#) /= 0
-                                                then
-                                                   --  RFC 9149 2: flag N lives in byte N / 8, bit
-                                                   --  N mod 8 (LSB first). resumption_across_names
-                                                   --  is flag 8: byte 1 of the mask = FB (3) after
-                                                   --  the length byte. Reading the LAST byte instead
-                                                   --  only worked for a 2-byte mask and dropped the
-                                                   --  flag whenever unknown higher flags lengthened
-                                                   --  it (BoGo KnownAndUnknownTicketFlags-1..4).
-                                                   Across := True;
-                                                end if;
-                                             end;
+                                             if Inner = 0 or else Inner /= DLen - 1 then
+                                                Bad := True;
+                                             elsif FB (FL) = 0 then
+                                                Nonmin := True;
+                                             elsif Inner >= 2
+                                               and then (Byte (FB (3)) and 16#01#) /= 0
+                                             then
+                                                --  RFC 9149 2: flag N lives in byte N / 8, bit
+                                                --  N mod 8 (LSB first). resumption_across_names
+                                                --  is flag 8: byte 1 of the mask = FB (3) after
+                                                --  the length byte. Reading the LAST byte instead
+                                                --  only worked for a 2-byte mask and dropped the
+                                                --  flag whenever unknown higher flags lengthened
+                                                --  it (BoGo KnownAndUnknownTicketFlags-1..4).
+                                                Across := True;
+                                             end if;
                                           end;
-                                       end if;
+                                       end;
                                     end if;
                                  end if;
-                              end;
-                           end if;
-                           NST_Seq.Update (Exts, E);
-                        end;
-                     end loop;
-                     --  RFC 8446 4.6.1: a malformed extension element in
-                     --  NewSessionTicket is decode_error (Bad), not silence.
-                     if not NST_Seq.Valid (Exts) then
-                        Bad := True;
-                     end if;
-                     NST_M.Update_Extensions (Ctx, Exts);
-                  end;
-               end if;
+                              end if;
+                           end;
+                        end if;
+                        NST_Seq.Update (Exts, E);
+                     end;
+                  end loop;
+                  --  RFC 8446 4.6.1: a malformed extension element in
+                  --  NewSessionTicket is decode_error (Bad), not silence.
+                  if not NST_Seq.Valid (Exts) then
+                     Bad := True;
+                  end if;
+                  NST_M.Update_Extensions (Ctx, Exts);
+               end;
+            end if;
 
-               if Dup or else Nonmin then
-                  S.Ticket.Valid := False;
-                  Send_App_Encrypted_Alert (S, Illegal_Parameter, Result);
-               elsif Bad then
-                  S.Ticket.Valid := False;
-                  Send_App_Encrypted_Alert (S, Decode_Error, Result);
-               else
-                  S.Ticket.Resumption_Across_Names := Across;
-               end if;
-            end;
+            if Dup or else Nonmin then
+               Send_App_Encrypted_Alert (S, Illegal_Parameter, Result);
+            elsif Bad then
+               Send_App_Encrypted_Alert (S, Decode_Error, Result);
+            elsif Raw_Lifetime > 0 then
+               --  RFC 8446 4.6.1: ticket_lifetime = 0 means discard immediately
+               --  (leave any previously cached valid ticket untouched); values
+               --  above 7 days (604800 s) MUST be clamped to 7 days.
+               S.Ticket.Ticket (0 .. Tick_Len - 1) := SPARKTLS.RFLX_Bridge.To_NaCl (Ticket_B);
+               S.Ticket.Ticket_Len := Tick_Len;
+               S.Ticket.Lifetime := Unsigned_32'Min (Raw_Lifetime, 604_800);
+               S.Ticket.Age_Add := Age_Add;
+               S.Ticket.Received_At :=
+                 (if S.Get_Time /= null then SPARKTLS.Tickets.To_Unix_Seconds (S.Get_Time.all)
+                  else 0);
+               S.Ticket.Suite := Wire_Of (S.Negotiated_Suite);
+               S.Ticket.Server_Name := S.Server_Name;
+               S.Ticket.Resumption_Across_Names := Across;
+               S.Ticket.Peer_Sig_Scheme := S.Negotiated_Sig_Scheme;
+               S.Ticket.PQ_Auth := S.Peer_PQ_Auth;
+               S.Ticket.Client_PQ_Auth := S.Local_PQ_Auth;
+
+               case S.Negotiated_Suite is
+                  when Suite_AES_256_GCM_SHA384 =>
+                     declare
+                        use SPARKTLSCrypto.HKDF384;
+                        PSK_Out : OKM384_Seq (0 .. 47);
+                     begin
+                        Key_Schedule.Derive_PSK_384 (PSK_Out, S.Res_Master, Nonce);
+                        S.Ticket.PSK := Bytes_48 (PSK_Out);
+                        S.Ticket.PSK_Len := 48;
+                        pragma Warnings (GNATProve, Off, "statement has no effect");
+                        Sanitize (Byte_Seq (PSK_Out));
+                        pragma Warnings (GNATProve, On, "statement has no effect");
+                     end;
+
+                  when others =>
+                     declare
+                        PSK_Out : OKM_Seq (0 .. 31);
+                     begin
+                        Key_Schedule.Derive_PSK (PSK_Out, S.Res_Master (0 .. 31), Nonce);
+                        S.Ticket.PSK := (others => 0);
+                        for I in N32 range 0 .. 31 loop
+                           pragma Loop_Invariant (Session_Security_Invariant (S));
+                           pragma Loop_Invariant (S.Ticket.Ticket_Len = Tick_Len);
+                           pragma
+                             Loop_Invariant
+                               (S.Ticket.Lifetime = Unsigned_32'Min (Raw_Lifetime, 604_800));
+                           S.Ticket.PSK (I) := PSK_Out (I);
+                        end loop;
+                        S.Ticket.PSK_Len := 32;
+                        pragma Warnings (GNATProve, Off, "statement has no effect");
+                        Sanitize (Byte_Seq (PSK_Out));
+                        pragma Warnings (GNATProve, On, "statement has no effect");
+                     end;
+               end case;
+
+               S.Ticket.Valid := True;
+               pragma Assert (Session_Ticket_Well_Formed (S.Ticket));
+            end if;
          end;
       end;
 
+      pragma Assert (Session_Security_Invariant (S));
       NST_M.Take_Buffer (Ctx, Buf);
       SPARKTLS.RFLX_Borrow.Discard (Buf);
    end Process_NST_Message;
@@ -3305,6 +3347,7 @@ is
        and then S.Client_App = S.Client_App'Old
        and then Auth_Invariant (S) = Auth_Invariant (S)'Old
        and then Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and then Key_Invariant (S) = Key_Invariant (S)'Old
        and then Has_Plaintext (S) = Has_Plaintext (S)'Old;
 
    procedure Reset_Post_HS_Reasm (S : in out Session) is
@@ -3330,6 +3373,8 @@ is
    with
      Pre  =>
        Msg'First = 0
+       and then S.Version = TLS_1_3
+       and then S.State in Connected | Closing
        and then S.App_Secret_Len in 32 | 48
        and then Session_Security_Invariant (S)
        and then S.Negotiated_Suite in
@@ -3338,7 +3383,12 @@ is
                   | Suite_CHACHA20_POLY1305_SHA256,
      Post =>
        Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready);
+       and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       and then (if Result = OK
+                 then S.Server_App.Counter = 0
+                      and then S.Client_App = S.Client_App'Old
+                      and then S.Client_App_Secret = S.Client_App_Secret'Old
+                      and then SPARKTLSCrypto.AES_GCM."=" (S.Write_GCM, S.Write_GCM'Old));
 
    procedure Process_Key_Update_Message (S : in out Session; Msg : in Byte_Seq; Result : out Action)
    is
@@ -3386,11 +3436,25 @@ is
 
       --  Rotate the READ direction. The peer has already switched, so every
       --  record after this one arrives under the new key.
+      if S.App_Secret_Len
+        /= (if S.Negotiated_Suite = Suite_AES_256_GCM_SHA384 then 48 else 32)
+      then
+         Send_App_Encrypted_Alert (S, Internal_Error, Result);
+         return;
+      end if;
+      Lemma_Key_Invariant_Held
+        (S.Role, S.Version, S.Negotiated_Suite, S.Client_App.Suite, S.Server_App.Suite,
+         S.App_Secret_Len, S.Key_Update_Pending, S.Write_GCM_Prepared,
+         S.Write_Key_Epoch, S.Write_GCM_Epoch);
       Key_Update.Update_Secret
         (Secret => S.Server_App_Secret,
          Len    => S.App_Secret_Len,
          TK     => S.Server_App,
          Suite  => S.Negotiated_Suite);
+      Lemma_Key_Invariant_Held
+        (S.Role, S.Version, S.Negotiated_Suite, S.Client_App.Suite, S.Server_App.Suite,
+         S.App_Secret_Len, S.Key_Update_Pending, S.Write_GCM_Prepared,
+         S.Write_Key_Epoch, S.Write_GCM_Epoch);
 
       if not Request then
          Result := OK;
@@ -3404,7 +3468,15 @@ is
       --  make every reply after the first look unsolicited.
       --  Deferred to the next write, as on the server side (see
       --  sparktls-server-tls13.adb Process_Key_Update_Message).
+      Lemma_Key_Invariant_Held
+        (S.Role, S.Version, S.Negotiated_Suite, S.Client_App.Suite, S.Server_App.Suite,
+         S.App_Secret_Len, S.Key_Update_Pending, S.Write_GCM_Prepared,
+         S.Write_Key_Epoch, S.Write_GCM_Epoch);
       S.Key_Update_Pending := True;
+      Lemma_Key_Invariant_Held
+        (S.Role, S.Version, S.Negotiated_Suite, S.Client_App.Suite, S.Server_App.Suite,
+         S.App_Secret_Len, S.Key_Update_Pending, S.Write_GCM_Prepared,
+         S.Write_Key_Epoch, S.Write_GCM_Epoch);
       Result := OK;
    end Process_Key_Update_Message;
 
@@ -3418,7 +3490,9 @@ is
       if Msg (0) = 16#04# then
          Process_NST_Message (S, Msg, Msg_Len, Result);
       elsif Msg (0) = Key_Update.HS_Key_Update then
-         if S.App_Secret_Len in 32 | 48
+         if S.Version = TLS_1_3
+           and then S.State in Connected | Closing
+           and then S.App_Secret_Len in 32 | 48
            and then S.Negotiated_Suite in
                       Suite_AES_128_GCM_SHA256
                       | Suite_AES_256_GCM_SHA384
@@ -3491,6 +3565,7 @@ is
                Append (S.Post_HS, Plaintext (Pos .. Pos + Take - 1));
                Pos := Pos + Take;
             end if;
+            pragma Assert (Session_Security_Invariant (S));
 
             if Message_Too_Large (S.Post_HS) or else (Take = 0 and then not Has_Message (S.Post_HS))
             then
@@ -3584,6 +3659,21 @@ is
             return;
          end if;
 
+         pragma
+           Assert_And_Cut
+             (S.State in Connected | Closing
+              and then Session_Security_Invariant (S)
+              and then Auth_Invariant (S)
+              and then Policy_Invariant (S)
+              and then Key_Invariant (S)
+              and then Plaintext'First = 0
+              and then Plaintext'Last < IO_Buffer_Capacity
+              and then Plain_Len <= Max_Record_Plaintext
+              and then Plain_Len <= N32 (Plaintext'Length)
+              and then S.App_Data_Len <= Max_Record_Plaintext
+              and then S.Warning_Alerts_Recvd <= Max_Warning_Alerts
+              and then S.Empty_Records_Recvd <= Max_Empty_Records);
+
          case Inner_Type is
             when 16#17# =>
                --  Application data
@@ -3608,6 +3698,10 @@ is
                   S.App_Data_Len := S.App_Data_Len + Plain_Len;
                   S.Empty_Records_Recvd := 0;
                   Result := Plaintext_Ready;
+               elsif Plain_Len > 0 then
+                  --  Never silently drop decrypted application data or count it
+                  --  as an empty record if App_Data lacks space.
+                  Send_App_Encrypted_Alert (S, Internal_Error, Result);
                else
                   --  Empty plaintext record. Count + cap to limit
                   --  DoS via flood (BoGo SendEmptyRecords: 33+ ->
@@ -3693,6 +3787,12 @@ is
                      end;
                      Set_State (S, Closing);
                   end if;
+                  pragma
+                    Assert
+                      (S.State in Connected | Closing
+                       and then Auth_Invariant (S)
+                       and then Policy_Invariant (S)
+                       and then Key_Invariant (S));
                   if Output_Pending (S) > 0 then
                      Result := Has_Output;
                   else
@@ -3823,12 +3923,24 @@ is
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data) is
    begin
       if S.Negotiated_Suite not in TLS13_Suite then
+         pragma Warnings (GNATProve, Off, "statement has no effect");
+         Sanitize (S.Ticket.PSK);
+         pragma Warnings (GNATProve, On, "statement has no effect");
+         S.Ticket := (others => <>);
          Enter_Error_State (S, Internal_Error);
          return;
       end if;
 
       Derive_Handshake_Keys (S, D);
-      Set_State (S, Wait_Encrypted_Extensions);
+      --  The offered resumption ticket has now been consumed by
+      --  Derive_Handshake_Keys (or declined by the server). Scrub S.Ticket so
+      --  Has_Session_Ticket / Get_Session_Ticket only ever exposes a freshly
+      --  issued post-handshake NewSessionTicket and never retains the old PSK.
+      pragma Warnings (GNATProve, Off, "statement has no effect");
+      Sanitize (S.Ticket.PSK);
+      pragma Warnings (GNATProve, On, "statement has no effect");
+      S.Ticket := (others => <>);
+      S.State := Wait_Encrypted_Extensions;
    end Complete_Server_Hello_13;
 
    procedure Advance_Handshake_13
@@ -3897,6 +4009,17 @@ is
                S.Use_EMS := False;
                S.Negotiated_Group :=
                  (if S.HC.KE.Negotiated then S.HC.KE.Curve else Group_None);
+               --  Restore PQ authentication provenance BEFORE Commit_Connected_State
+               --  so Policy_Invariant enforces PQ auth uniformly across full and
+               --  resumed TLS 1.3 handshakes.
+               if S.HC.Using_PSK then
+                  S.Negotiated_Sig_Scheme := S.HC.Cfg.Resume_Ticket.Peer_Sig_Scheme;
+                  S.Peer_PQ_Auth := S.HC.Cfg.Resume_Ticket.PQ_Auth;
+                  S.Local_PQ_Auth := S.HC.Cfg.Resume_Ticket.Client_PQ_Auth;
+               else
+                  S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
+                  S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
+               end if;
                declare
                   Connected_OK : Boolean;
                begin

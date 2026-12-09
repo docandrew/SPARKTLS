@@ -287,6 +287,12 @@ is
       Exp_Nonce  : Byte_Seq (0 .. 7);
       OK         : Boolean;
    begin
+      --  Refuse uninitialized or scrubbed keys (Suite_None / non-AEAD suite).
+      if Keys.Suite not in TLS13_Suite then
+         Bytes_Out := 0;
+         return;
+      end if;
+
       --  The channel defends itself: refuse an exhausted budget before
       --  the AEAD below burns a nonce. Executes in every build.
       if not Space_Left (Keys) then
@@ -422,6 +428,11 @@ is
       Plaintext := (others => 0);
       Plain_Len := 0;
       Valid := False;
+
+      --  Refuse uninitialized or scrubbed keys (Suite_None / non-AEAD suite).
+      if Keys.Suite not in TLS13_Suite then
+         return;
+      end if;
 
       --  The arithmetic limit (2**62; ~73,000 years at 2M records/s;
       --  see Max_Record_Counter and task #115). Fail closed

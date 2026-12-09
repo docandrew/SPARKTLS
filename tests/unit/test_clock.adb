@@ -323,18 +323,17 @@ begin
       Try ("Created_At = 0 against a real clock is rejected",
            0, Born, Life, False);
 
-      --  ...and the reason that guard is NECESSARY: with no clock at all
-      --  both sides are 0, so Tickets alone would accept forever. The
-      --  protection lives in the caller, not here. This test pins that
-      --  fact so a future refactor cannot quietly rely on the wrong layer.
-      Try ("no clock at all: Tickets alone would accept (guard is upstream)",
-           0, 0, 0, True);
+      --  Defense-in-depth: Decrypt_Ticket itself rejects zero timestamps
+      --  (unset/invalid clock) and zero Max_Age so no caller can ever
+      --  accidentally honour an unexpirable ticket.
+      Try ("no clock at all (0, 0, 0): Decrypt_Ticket fails closed",
+           0, 0, 0, False);
 
-      --  Max_Age = 0 with a real clock means every ticket is stale.
+      --  Max_Age = 0 disables resumption even at the same instant.
       Try ("Max_Age = 0 rejects a one-second-old ticket",
            Born, Born + 1, 0, False);
-      Try ("Max_Age = 0 accepts only the same instant",
-           Born, Born, 0, True);
+      Try ("Max_Age = 0 rejects even the same instant",
+           Born, Born, 0, False);
    end;
 
    ---------------------------------------------------------------------

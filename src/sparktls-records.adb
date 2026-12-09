@@ -384,6 +384,11 @@ is
    begin
       Bytes_Out := 0;
 
+      --  Refuse uninitialized or scrubbed keys (Suite_None / non-AEAD suite).
+      if Keys.Suite not in TLS13_Suite then
+         return;
+      end if;
+
       --  Bail if Output can't fit the whole record (header + ciphertext
       --  + tag). The atomic-flight callers gate on this too, but we
       --  need to know before reserving slice positions below.
@@ -526,6 +531,11 @@ is
 
       --  Extract tag (last 16 bytes)
       Tag := Bytes_16 (Encrypted (Cipher_Len .. Cipher_Len + 15));
+
+      --  Refuse uninitialized or scrubbed keys (Suite_None / non-AEAD suite).
+      if Keys.Suite not in TLS13_Suite then
+         return;
+      end if;
 
       --  Same fail-closed bound on the receive side. A peer that never
       --  rekeys cannot walk us off the end of the sequence space; Valid

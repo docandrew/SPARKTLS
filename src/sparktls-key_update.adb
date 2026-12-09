@@ -31,10 +31,10 @@ is
    --  Re-derive key and IV from a (new) traffic secret. This mirrors the
    --  Set_Traffic_Keys helpers in Client and Server -- which are duplicated
    --  there already -- rather than adding a third copy to each.
-   procedure Install_Keys (TK : out Traffic_Keys; Secret : in Bytes_48; Suite : in Supported_Suite)
+   procedure Install_Keys (TK : out Traffic_Keys; Secret : in Bytes_48; Suite : in TLS13_Suite)
    with Post => TK.Counter = 0 and then TK.Suite = Suite;
 
-   procedure Install_Keys (TK : out Traffic_Keys; Secret : in Bytes_48; Suite : in Supported_Suite)
+   procedure Install_Keys (TK : out Traffic_Keys; Secret : in Bytes_48; Suite : in TLS13_Suite)
    is
    begin
       case Suite is
@@ -63,7 +63,7 @@ is
                Scrub_Key_Bytes (Byte_Seq (IV12));
             end;
 
-         when others =>
+         when Suite_CHACHA20_POLY1305_SHA256 =>
             --  ChaCha20-Poly1305: 32-byte key.
             declare
                K32  : OKM_Seq (0 .. 31);
@@ -89,7 +89,7 @@ is
    ----------------------------------------------------------------------
 
    procedure Update_Secret
-     (Secret : in out Bytes_48; Len : in N32; TK : in out Traffic_Keys; Suite : in Supported_Suite)
+     (Secret : in out Bytes_48; Len : in N32; TK : in out Traffic_Keys; Suite : in TLS13_Suite)
    is
       New_Secret : Bytes_48 := (others => 0);
       Empty      : constant Byte_Seq (0 .. -1) := (others => 0);

@@ -346,7 +346,11 @@ is
      Post =>
        HC.HRR_Cookie_Len = HC.HRR_Cookie_Len'Old
        and then HC.Sent_HRR_CCS = HC.Sent_HRR_CCS'Old
-       and then Len <= N32 (Result'Length);
+       and then Len <= N32 (Result'Length)
+       and then (if HC.PSK.Offered then
+                   Ticket.Valid
+                   and then Ticket.PSK_Len in 32 | 48
+                   and then Ticket.Ticket_Len in 1 .. Max_Ticket_Len);
 
    procedure Append_PSK_Extension
      (Ticket     : in Session_Ticket;
@@ -358,7 +362,8 @@ is
    is
       use SPARKTLSCrypto.Hashing.SHA256;
    begin
-      if not (Ticket.Valid and then Ticket.PSK_Len in 32 | 48) then
+      HC.PSK.Offered := False;
+      if not (Ticket.Valid and then Ticket.PSK_Len in 32 | 48 and then Ticket.Ticket_Len in 1 .. Max_Ticket_Len) then
          return;
       end if;
       if Retry_Mode and then HC.HRR_Cipher_Suite /= 0 then
@@ -371,7 +376,6 @@ is
             end if;
          end;
       end if;
-      HC.PSK.Offered := True;
       --  Worst-case pre_shared_key extension: type+len (4), identities
       --  len (2), ticket len (2) + ticket + age (4), binders len (2),
       --  binder len (1) + SHA-384 binder (48) = Max_Ticket_Len + 63.
@@ -555,6 +559,10 @@ is
                                              K      => Byte_Seq (Finished_K48));
                                           Result (Binder_Offset .. Binder_Offset + 47) :=
                                             Binder_V48;
+                                          pragma Warnings (GNATProve, Off, "statement has no effect");
+                                          Sanitize (Byte_Seq (Binder_Key48));
+                                          Sanitize (Byte_Seq (Finished_K48));
+                                          pragma Warnings (GNATProve, On, "statement has no effect");
                                        end;
                                     else
                                        declare
@@ -575,11 +583,16 @@ is
                                              K      => Byte_Seq (Finished_Key));
                                           Result (Binder_Offset .. Binder_Offset + 31) :=
                                             Binder_Val;
+                                          pragma Warnings (GNATProve, Off, "statement has no effect");
+                                          Sanitize (Byte_Seq (Binder_Key));
+                                          Sanitize (Byte_Seq (Finished_Key));
+                                          pragma Warnings (GNATProve, On, "statement has no effect");
                                        end;
                                     end if;
                                  end;
                               end;
 
+                              HC.PSK.Offered := True;
                               Len := P;
                            end;
                         end;
@@ -797,6 +810,23 @@ is
       end if;
    end Fill_SA_Raw;
 
+   type Shares_Len_Array is array (Maybe_ECDHE_Group) of N32;
+
+   --  Single-entry shares_len, in bytes:
+   --   secp256r1:      group(2)+key_len(2)+key(65) = 69
+   --   secp384r1:      group(2)+key_len(2)+key(97) = 101
+   --   X25519:         group(2)+key_len(2)+key(32) = 36
+   --   X25519MLKEM768: group(2)+key_len(2)+key(1216) = 1220
+   Shares_Len : constant Shares_Len_Array := [
+      Group_None           => 0,
+      Group_Secp256r1      => 69,
+      Group_Secp384r1      => 101,
+      Group_X25519         => 36,
+      Group_X25519MLKEM768 => 4 + Hybrid_Client_Share_Len,
+      Group_MLKEM768       => 4 + MLKEM768_Client_Share_Len,
+      Group_MLKEM1024      => 4 + MLKEM1024_Client_Share_Len
+   ];
+
    --  key_share payload (RFC 8446 4.2.8). Retry_Single selects the
    --  single-entry CH2 shape for the HRR-selected group; otherwise the
    --  single configured initial entry. KS_Raw'Length must match the
@@ -821,6 +851,29 @@ is
       MLKEM768_Share  : in Byte_Seq;
       MLKEM1024_Share : in Byte_Seq;
       KS_Raw          : out Byte_Seq)
+   with
+     Pre =>
+       PK_Bytes'First = 0
+       and then PK_Bytes'Last = 31
+       and then P256_PK_Enc'First = 0
+       and then P256_PK_Enc'Last = 64
+       and then P384_PK_Enc'First = 0
+       and then P384_PK_Enc'Last = 96
+       and then Hybrid_Share'First = 0
+       and then Hybrid_Share'Last = Hybrid_Client_Share_Len - 1
+       and then MLKEM768_Share'First = 0
+       and then MLKEM768_Share'Last = MLKEM768_Client_Share_Len - 1
+       and then MLKEM1024_Share'First = 0
+       and then MLKEM1024_Share'Last = MLKEM1024_Client_Share_Len - 1
+       and then Retry_Entry = Shares_Len (Retry_Group)
+       and then Init_Entry = Shares_Len (Init_Group)
+       and then KS_Raw'First = 0
+       and then KS_Raw'Last
+                = (if Retry_Single then 1 + Retry_Entry
+                   elsif Dual then
+                     1 + Shares_Len (Group_X25519MLKEM768)
+                     + Shares_Len (if Dual_P256 then Group_Secp256r1 else Group_X25519)
+                   else 1 + Init_Entry)
    is
       Retry_Group_A : constant Byte := Byte (ECDHE_Group_Wire (Retry_Group) / 256);
       Retry_Group_B : constant Byte := Byte (ECDHE_Group_Wire (Retry_Group) mod 256);
@@ -1312,23 +1365,6 @@ is
       OK := True;
    end Generate_CH_Ephemerals;
 
-   type Shares_Len_Array is array (Maybe_ECDHE_Group) of N32;
-
-   --  Single-entry shares_len, in bytes:
-   --   secp256r1:      group(2)+key_len(2)+key(65) = 69
-   --   secp384r1:      group(2)+key_len(2)+key(97) = 101
-   --   X25519:         group(2)+key_len(2)+key(32) = 36
-   --   X25519MLKEM768: group(2)+key_len(2)+key(1216) = 1220
-   Shares_Len : constant Shares_Len_Array := [
-      Group_None           => 0,
-      Group_Secp256r1      => 69,
-      Group_Secp384r1      => 101,
-      Group_X25519         => 36,
-      Group_X25519MLKEM768 => 4 + Hybrid_Client_Share_Len,
-      Group_MLKEM768       => 4 + MLKEM768_Client_Share_Len,
-      Group_MLKEM1024      => 4 + MLKEM1024_Client_Share_Len
-   ];
-
    procedure Build_Client_Hello
      (Ticket     : in Session_Ticket;
       Get_Time   : in Get_Time_Fn;
@@ -1424,7 +1460,7 @@ is
       --  Retry with no curve change (cookie-only HRR): same as CH1
       --  = X25519 single share = 38 bytes.
       --  With post-quantum on: two entries (1220 + 36) = 1258 bytes.
-      KS_Data_Len  : constant N32 :=
+      KS_Data_Len  : constant N32 range 2 .. 4096 :=
         (if Retry_KS_Single then 2 + Retry_KS_Entry
          elsif Dual_KS then 2 + Shares_Len (Group_X25519MLKEM768) + Shares_Len (Classical_Group)
          else 2 + Initial_KS_Entry);
@@ -1749,13 +1785,6 @@ is
          pragma
            Assert
              (RFLX.TLS_Handshake.CH_Extensions_TLS.Available_Space (Exts_Ctx) = Remaining_Ext_Bits);
-         --  Walk the sequence context's free space back to the field
-         --  size we already pinned above. Switch_To_Extensions_TLS
-         --  publishes all three links: the sequence spans exactly the
-         --  extensions field, and starts empty.
-         --  Last - First + 1 = Field_Size, and Available_Space is
-         --  Last - Sequence_Last, so the two coincide when the sequence
-         --  is empty -- which the Switch postcondition guarantees.
 
          --  Extension 1: server_name (0x0000)
          declare
@@ -1805,9 +1834,6 @@ is
          end;
 
          --  Extension 4: key_share (0x0033).
-         --  CH1 / retry-no-group-change: three KeyShareEntry (X25519
-         --  36, secp256r1 69, secp384r1 101). Retry with selected
-         --  group: a single entry for that group only.
          declare
             KS_Raw : Byte_Seq (0 .. KS_Data_Len - 1);
          begin
@@ -1837,8 +1863,7 @@ is
                    = Remaining_Ext_Bits);
          end;
 
-         --  Extension 4.5 (retry only): cookie (0x002C)  echo back
-         --  the cookie the server sent in HRR. RFC 8446 4.2.2.
+         --  Extension 4.5 (retry only): cookie (0x002C)
          if Cookie_Bytes_Len > 0 then
             declare
                Cookie_Raw : Byte_Seq (0 .. Cookie_Data_Len - 1) := (others => 0);
@@ -1929,13 +1954,8 @@ is
          end if;
 
          --  Extension 9b (conditional): RFC 5077 session_ticket (0x0023).
-         --  Empty data on initial CH; resume ticket bytes when resuming.
          if Offer_TLS12_Ticket then
             if TLS12_Ticket_Data_Len > 0 then
-               --  Link the slice length back to the bounded
-               --  constant; without it the Available_Space fact
-               --  below cannot reach Data'Length in
-               --  Append_CH_Extension's precondition.
                Append_CH_Extension
                  (Exts_Ctx,
                   RFLX.Tls_Extensiontype_Values.Session_Ticket,
@@ -1949,7 +1969,6 @@ is
                    (RFLX.TLS_Handshake.CH_Extensions_TLS.Available_Space (Exts_Ctx)
                       = Remaining_Ext_Bits);
             else
-               --  Empty body: Append_CH_Extension's Data is zero-len.
                declare
                   Empty : constant Byte_Seq (1 .. 0) := (others => 0);
                begin
@@ -1967,21 +1986,6 @@ is
          end if;
 
          --  extended_master_secret (RFC 7627, tag 0x0017). Empty body.
-         --
-         --  RFC 7627 5.1: the client offers it; a 1.2 server that also
-         --  supports it echoes the extension, and BOTH sides then derive
-         --  master_secret = PRF(pms, "extended master secret",
-         --  session_hash) instead of using the two randoms as the seed.
-         --  Our derivation for both roles is already implemented and
-         --  gated on HC.Use_EMS (client: sparktls-client-tls12.adb ~356,
-         --  server: sparktls-server-tls12.adb ~1100); until now nothing
-         --  ever set that flag on the client, because the offer was
-         --  never sent -- so the server had nothing to echo.
-         --
-         --  Not offered by a 1.3-only client (see Offer_EMS): TLS 1.3
-         --  binds its key schedule to the transcript unconditionally, so
-         --  the extension is meaningless there and a 1.3 server must not
-         --  echo it.
          if Offer_EMS then
             declare
                Empty : constant Byte_Seq (1 .. 0) := (others => 0);
@@ -1996,9 +2000,7 @@ is
             end;
          end if;
 
-         --  status_request (0x0005, RFC 6066 8): ask for a stapled OCSP
-         --  response. Body: status_type ocsp(1) + empty responder_id_list
-         --  + empty request_extensions.
+         --  status_request (0x0005, RFC 6066 8).
          if Offer_Staple then
             declare
                SR_Raw : constant Byte_Seq (0 .. SR_Data_Len - 1) :=
@@ -2205,6 +2207,8 @@ is
      (KE      : in out KE_State;
       OK      : out Boolean;
       Err     : out Error_Code)
+   with
+     Post => KE.Negotiated = KE.Negotiated'Old and then KE.Curve = KE.Curve'Old
    is
       Rand_OK : Boolean;
    begin
@@ -2473,6 +2477,10 @@ is
                         HC.HRR_Cookie (0 .. C_Len - 1) := To_NaCl (CB);
                         HC.HRR_Cookie_Len := C_Len;
                      end;
+                  else
+                     --  Refuse oversized HRR cookies rather than silently
+                     --  dropping them and sending CH2 without the cookie.
+                     Fail := Decode_Error;
                   end if;
                end;
             else
@@ -2540,6 +2548,13 @@ is
       if not Well_Formed_Message (Ctx) then
          --  Including legacy_compression_method /= 0 (the spec's range is
          --  0 .. 0): decode_error, BoGo TLS13-HRR-InvalidCompressionMethod.
+         Err := Decode_Error;
+         return;
+      end if;
+
+      --  RFC 8446 4: HRR MUST end exactly at its declared body length (no
+      --  trailing garbage inside the handshake message body).
+      if Message_Last (Ctx) /= Ctx.Last then
          Err := Decode_Error;
          return;
       end if;
@@ -3160,6 +3175,9 @@ is
        and then Scratch /= null
        and then HC.HRR_Cookie_Len <= N32 (HC.HRR_Cookie'Length)
        and then (if OK then Version in TLS_1_2 | TLS_1_3)
+       and then (if OK and then Version = TLS_1_3 and then HC.Using_PSK then
+                   HC.PSK.Offered
+                   and then HC.Cfg.Resume_Ticket.PSK_Len = Suite_Hash_Len (Negotiated))
    is
       use RFLX.TLS_Handshake.Server_Hello;
       Seen      : Seen_Tags := (others => 0);
@@ -3171,6 +3189,7 @@ is
       Version := TLS_Undetermined;
       OK  := False;
       Err := No_Error;
+      HC.Using_PSK := False;
 
       if not Well_Formed_Message (Ctx) then
          Err := Classify_Bad_SH (Data);
@@ -3416,7 +3435,12 @@ is
             --  echo with no ticket on offer resumes nothing we know
             --  (BoGo EchoTLS13CompatibilitySessionID: illegal_parameter).
             if Echoed
-              and then not (HC.T12.Sent_Ticket_Ext and then HC.Cfg.TLS12_Resume_Ticket.Valid)
+              and then not (HC.T12.Sent_Ticket_Ext
+                            and then HC.Cfg.TLS12_Resume_Ticket.Valid
+                            and then HC.Cfg.TLS12_Resume_Ticket.Ticket_Len > 0
+                            and then Same_Hostname
+                                       (HC.Cfg.TLS12_Resume_Ticket.Server_Name,
+                                        HC.Cfg.Server_Name))
             then
                Err := Illegal_Parameter;
                return;
@@ -3453,7 +3477,8 @@ is
       --  CH2 (see Append_PSK_Extension's Needed_PSK_Len); this is the
       --  initial-ServerHello arm that was missing.
       if HC.Using_PSK
-        and then HC.Cfg.Resume_Ticket.PSK_Len /= Suite_Hash_Len (Negotiated)
+        and then (not HC.PSK.Offered
+                  or else HC.Cfg.Resume_Ticket.PSK_Len /= Suite_Hash_Len (Negotiated))
       then
          Err := Illegal_Parameter;
          return;   --  OK stays False (set at entry)

@@ -72,6 +72,38 @@ is
       S.State := To;
    end Set_State;
 
+   function PQ_Auth_Policy_Held
+     (Version             : TLS_Version;
+      Role                : TLS_Role;
+      PQ_Policy           : Post_Quantum_Policy;
+      Sig                 : Maybe_Sig_Scheme;
+      Local_PQ            : PQ_Auth_Level;
+      Peer_PQ             : PQ_Auth_Level;
+      Resumed_Client_Auth : Boolean) return Boolean
+   is (Version /= TLS_1_3
+       or else PQ_Policy = PQ_Preferred
+       or else (Is_PQ_Sig_Scheme (Sig)
+                and then (if Role = Role_Client
+                          then PQ_Auth_Satisfies_Policy (PQ_Policy, Peer_PQ)
+                          else PQ_Auth_Satisfies_Policy (PQ_Policy, Local_PQ)
+                            and then (if Resumed_Client_Auth
+                                      then PQ_Auth_Satisfies_Policy (PQ_Policy, Peer_PQ)))));
+
+   procedure Lemma_PQ_Auth_Policy_Held
+     (Version             : TLS_Version;
+      Role                : TLS_Role;
+      PQ_Policy           : Post_Quantum_Policy;
+      Sig                 : Maybe_Sig_Scheme;
+      Local_PQ            : PQ_Auth_Level;
+      Peer_PQ             : PQ_Auth_Level;
+      Resumed_Client_Auth : Boolean)
+   is
+      pragma Unreferenced
+        (Version, Role, PQ_Policy, Sig, Local_PQ, Peer_PQ, Resumed_Client_Auth);
+   begin
+      null;
+   end Lemma_PQ_Auth_Policy_Held;
+
    procedure Init_Policy_Snapshot (S : in out Session; Cfg : Config) is
    begin
       S.Policy :=
@@ -85,9 +117,142 @@ is
          Verify_Sig_Algo_Count => Cfg.Verify_Sig_Algo_Count);
    end Init_Policy_Snapshot;
 
+   function Auth_Invariant_Held
+     (Role        : TLS_Role;
+      Auth        : Auth_Evidence;
+      Skip_Verify : Boolean;
+      Req_Client  : Boolean) return Boolean
+   is (Auth.Finished_Verified
+       and then
+         (if Role = Role_Client then
+            Auth.PSK_Resumed
+            or else (Auth.Cert_Verify_Valid
+                     and then (Auth.Cert_Chain_Verified or else Skip_Verify))
+          else
+            (if Req_Client then
+               (Auth.PSK_Resumed and then Auth.Resumed_Client_Auth)
+               or else (Auth.Client_Cert_Verify_OK
+                        and then (Auth.Client_Cert_Chain_Valid or else Skip_Verify)))
+            and then
+              (if Auth.Client_Cert_Presented then
+                 Auth.Client_Cert_Verify_OK
+                 and then (Auth.Client_Cert_Chain_Valid or else Skip_Verify))));
+
+   procedure Lemma_Auth_Invariant_Held
+     (Role        : TLS_Role;
+      Auth        : Auth_Evidence;
+      Skip_Verify : Boolean;
+      Req_Client  : Boolean) is null;
+
+   function Policy_Invariant_Held
+     (Role                  : TLS_Role;
+      Version               : TLS_Version;
+      Suite                 : Supported_Suite;
+      Use_EMS               : Boolean;
+      Negotiated_Group      : Maybe_ECDHE_Group;
+      Negotiated_Sig_Scheme : Maybe_Sig_Scheme;
+      Local_PQ_Auth         : PQ_Auth_Level;
+      Peer_PQ_Auth          : PQ_Auth_Level;
+      PSK_Resumed           : Boolean;
+      Client_Cert_Presented : Boolean;
+      Client_Sig_Scheme     : Maybe_Sig_Scheme;
+      Resumed_Client_Auth   : Boolean;
+      Policy                : Policy_Snapshot) return Boolean
+   is (Version in TLS_1_2 | TLS_1_3
+       and then (if Policy.Versions = TLS_1_3_Only or else Policy.PQ_Policy /= PQ_Preferred
+                 then Version = TLS_1_3)
+       and then (if Policy.Versions = TLS_1_2_Only
+                 then Version = TLS_1_2)
+       and then Suite /= Suite_None
+       and then Suite_Allowed (Policy.Algorithms, Suite)
+       and then (if Version = TLS_1_3
+                 then Suite in TLS13_Suite
+                 else Suite in TLS12_Suite)
+       and then (if Version = TLS_1_2 and then Policy.Algorithms = FIPS
+                 then Use_EMS)
+       and then (if Version = TLS_1_3 or else not PSK_Resumed
+                 then Negotiated_Group /= Group_None
+                   and then Group_Allowed (Policy.Algorithms, Negotiated_Group)
+                   and then Group_Allowed_For_PQ (Policy.PQ_Policy, Negotiated_Group)
+                   and then (if not Policy.Offer_Post_Quantum
+                             then not Is_PQ_Group (Negotiated_Group)))
+       and then (if Role = Role_Client and then not PSK_Resumed
+                 then Negotiated_Sig_Scheme /= Scheme_None
+                   and then Sig_Scheme_Allowed_For_PQ (Policy.PQ_Policy, Negotiated_Sig_Scheme)
+                   and then Verify_Sig_Allowed (Negotiated_Sig_Scheme, Policy))
+       and then (if Role = Role_Server and then Client_Cert_Presented
+                 then Client_Sig_Scheme /= Scheme_None
+                   and then Sig_Scheme_Allowed_For_PQ (Policy.PQ_Policy, Client_Sig_Scheme)
+                   and then Verify_Sig_Allowed (Client_Sig_Scheme, Policy))
+       and then PQ_Auth_Policy_Held
+                  (Version,
+                   Role,
+                   Policy.PQ_Policy,
+                   Negotiated_Sig_Scheme,
+                   Local_PQ_Auth,
+                   Peer_PQ_Auth,
+                   Resumed_Client_Auth));
+
+   procedure Lemma_Policy_Invariant_Held
+     (Role                  : TLS_Role;
+      Version               : TLS_Version;
+      Suite                 : Supported_Suite;
+      Use_EMS               : Boolean;
+      Negotiated_Group      : Maybe_ECDHE_Group;
+      Negotiated_Sig_Scheme : Maybe_Sig_Scheme;
+      Local_PQ_Auth         : PQ_Auth_Level;
+      Peer_PQ_Auth          : PQ_Auth_Level;
+      PSK_Resumed           : Boolean;
+      Client_Cert_Presented : Boolean;
+      Client_Sig_Scheme     : Maybe_Sig_Scheme;
+      Resumed_Client_Auth   : Boolean;
+      Policy                : Policy_Snapshot) is null;
+
+   function Key_Invariant_Held
+     (Role            : TLS_Role;
+      Version         : TLS_Version;
+      Suite           : Supported_Suite;
+      Client_Suite    : Supported_Suite;
+      Server_Suite    : Supported_Suite;
+      App_Secret_Len  : N32;
+      Key_Update_Pend : Boolean;
+      Write_GCM_Prep  : Boolean;
+      Write_Key_Epoch : Unsigned_64;
+      Write_GCM_Epoch : Unsigned_64) return Boolean
+   is (Client_Suite = Internal_AEAD_Suite (Suite)
+       and then Server_Suite = Internal_AEAD_Suite (Suite)
+       and then App_Secret_Len = Expected_App_Secret_Len (Version, Suite)
+       and then (if Version = TLS_1_2 then not Key_Update_Pend)
+       and then (if Write_GCM_Prep then
+                    Version = TLS_1_3
+                    and then Write_GCM_Epoch = Write_Key_Epoch
+                    and then (if Role = Role_Client then Client_Suite else Server_Suite)
+                               in Suite_AES_128_GCM_SHA256 | Suite_AES_256_GCM_SHA384));
+
+   procedure Lemma_Key_Invariant_Held
+     (Role            : TLS_Role;
+      Version         : TLS_Version;
+      Suite           : Supported_Suite;
+      Client_Suite    : Supported_Suite;
+      Server_Suite    : Supported_Suite;
+      App_Secret_Len  : N32;
+      Key_Update_Pend : Boolean;
+      Write_GCM_Prep  : Boolean;
+      Write_Key_Epoch : Unsigned_64;
+      Write_GCM_Epoch : Unsigned_64) is null;
+
    procedure Commit_Connected_State (S : in out Session; OK : out Boolean) is
    begin
-      if Auth_Invariant (S) and then Policy_Invariant (S) then
+      if Auth_Invariant (S)
+        and then Policy_Invariant (S)
+        and then S.Client_App.Suite = Internal_AEAD_Suite (S.Negotiated_Suite)
+        and then S.Server_App.Suite = Internal_AEAD_Suite (S.Negotiated_Suite)
+        and then S.App_Secret_Len = Expected_App_Secret_Len (S.Version, S.Negotiated_Suite)
+        and then (S.Version /= TLS_1_2 or else not S.Key_Update_Pending)
+        and then not S.Write_GCM_Prepared
+        and then not SPARKTLSCrypto.AES_GCM.Is_Prepared (S.Write_GCM)
+      then
+         pragma Assert (Key_Invariant (S));
          Set_State (S, Connected);
          OK := True;
       else
@@ -350,13 +515,18 @@ is
    procedure Flush_Pending_Key_Update (S : in out Session)
    with
      Pre  =>
-       S.App_Secret_Len in 32 | 48
+       S.State in Connected | Closing
        and then S.Version = TLS_1_3
-       and then S.Key_Update_Pending,
+       and then S.Negotiated_Suite in TLS13_Suite
+       and then S.App_Secret_Len = Expected_App_Secret_Len (S.Version, S.Negotiated_Suite)
+       and then S.Key_Update_Pending
+       and then Session_Security_Invariant (S),
      Post =>
        S.Role = S.Role'Old
        and S.Version = S.Version'Old
        and S.State = S.State'Old
+       and S.Negotiated_Suite = S.Negotiated_Suite'Old
+       and Session_Security_Invariant (S)
        and Auth_Invariant (S) = Auth_Invariant (S)'Old
        and Policy_Invariant (S) = Policy_Invariant (S)'Old
        and (if not S.Key_Update_Pending
@@ -369,14 +539,6 @@ is
       KU_Len : N32;
       Sent   : N32;
    begin
-      if S.Negotiated_Suite not in
-           Suite_AES_128_GCM_SHA256
-           | Suite_AES_256_GCM_SHA384
-           | Suite_CHACHA20_POLY1305_SHA256
-      then
-         return;
-      end if;
-
       Key_Update.Build_Key_Update (KU_Buf, KU_Len, Request => False);
 
       if S.Role = Role_Client then
@@ -391,6 +553,8 @@ is
 
          end if;
          SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+         S.Write_GCM_Prepared := False;
+         S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
          Key_Update.Update_Secret
            (S.Client_App_Secret, S.App_Secret_Len, S.Client_App, S.Negotiated_Suite);
       else
@@ -404,18 +568,24 @@ is
             return;
          end if;
          SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+         S.Write_GCM_Prepared := False;
+         S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
          Key_Update.Update_Secret
            (S.Server_App_Secret, S.App_Secret_Len, S.Server_App, S.Negotiated_Suite);
       end if;
 
       S.Key_Update_Pending := False;
+      pragma Assert (Key_Invariant (S));
    end Flush_Pending_Key_Update;
 
    procedure Request_Key_Update (S : in out Session) is
    begin
       --  TLS 1.2 has no rekey mechanism, and without retained traffic
       --  secrets there is nothing to ratchet from.
-      if S.Version /= TLS_1_3 or else S.App_Secret_Len not in 32 | 48 then
+      if S.Version /= TLS_1_3
+        or else S.Negotiated_Suite not in TLS13_Suite
+        or else S.App_Secret_Len /= Expected_App_Secret_Len (S.Version, S.Negotiated_Suite)
+      then
          return;
       end if;
 
@@ -486,7 +656,9 @@ is
       if S.Version = TLS_1_3
         and then (S.Key_Update_Pending or else Write_Key_Exhausted (S))
       then
-         if S.App_Secret_Len not in 32 | 48 then
+         if S.Negotiated_Suite not in TLS13_Suite
+           or else S.App_Secret_Len /= Expected_App_Secret_Len (S.Version, S.Negotiated_Suite)
+         then
             Bytes_Written := 0;
             return;
          end if;
@@ -520,19 +692,59 @@ is
                      K : AES.AES128_Key := AES.Construct (Keys.Key (0 .. 15));
                   begin
                      SPARKTLSCrypto.AES_GCM.Prepare_128 (S.Write_GCM, K);
+                     S.Write_GCM_Prepared := True;
+                     S.Write_GCM_Epoch := S.Write_Key_Epoch;
+                     pragma Warnings (GNATProve, Off, "statement has no effect");
                      AES.Sanitize (K);
+                     pragma Warnings (GNATProve, On, "statement has no effect");
                   end;
                when Suite_AES_256_GCM_SHA384 =>
                   declare
                      K : AES.AES256_Key := AES.Construct (Keys.Key);
                   begin
                      SPARKTLSCrypto.AES_GCM.Prepare_256 (S.Write_GCM, K);
+                     S.Write_GCM_Prepared := True;
+                     S.Write_GCM_Epoch := S.Write_Key_Epoch;
+                     pragma Warnings (GNATProve, Off, "statement has no effect");
                      AES.Sanitize (K);
+                     pragma Warnings (GNATProve, On, "statement has no effect");
                   end;
                when others => null;
             end case;
          end;
       end if;
+
+      --  Ensure the prepared schedule matches the active write suite before
+      --  passing S.Write_GCM into Build_Encrypted_Record.
+      if S.Version = TLS_1_3
+        and then SPARKTLSCrypto.AES_GCM.Is_Prepared (S.Write_GCM)
+        and then (not S.Write_GCM_Prepared
+                  or else (if S.Role = Role_Client
+                           then S.Client_App.Suite
+                           else S.Server_App.Suite)
+                          not in Suite_AES_128_GCM_SHA256 | Suite_AES_256_GCM_SHA384)
+      then
+         SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+         S.Write_GCM_Prepared := False;
+      end if;
+
+      pragma Assert_And_Cut
+        (Pos = 0
+         and then Total = N32 (Plaintext'Length)
+         and then Overhead = (if S.Version = TLS_1_2 then TLS12_Overhead else TLS13_Overhead)
+         and then S.State = Connected
+         and then Session_Security_Invariant (S)
+         and then Auth_Invariant (S)
+         and then Policy_Invariant (S)
+         and then Key_Invariant (S)
+         and then not S.Key_Update_Pending
+         and then Write_Counter (S) <= Rekey_After_Records - Rekey_Margin
+         and then (if S.Version = TLS_1_3
+                     and then SPARKTLSCrypto.AES_GCM.Is_Prepared (S.Write_GCM)
+                   then (if S.Role = Role_Client
+                         then S.Client_App.Suite
+                         else S.Server_App.Suite)
+                        in Suite_AES_128_GCM_SHA256 | Suite_AES_256_GCM_SHA384));
 
       while Pos < Total loop
          pragma
@@ -541,10 +753,18 @@ is
                 and S.Role = S.Role'Loop_Entry
                 and S.Version = S.Version'Loop_Entry
                 and S.State = Connected
+                and Session_Security_Invariant (S)
                 and Auth_Invariant (S)
                 and Policy_Invariant (S)
+                and Key_Invariant (S)
                 and not S.Key_Update_Pending
-                and Write_Counter (S) <= Rekey_After_Records - Rekey_Margin);
+                and Write_Counter (S) <= Rekey_After_Records - Rekey_Margin
+                and (if S.Version = TLS_1_3
+                       and then SPARKTLSCrypto.AES_GCM.Is_Prepared (S.Write_GCM)
+                     then (if S.Role = Role_Client
+                           then S.Client_App.Suite
+                           else S.Server_App.Suite)
+                          in Suite_AES_128_GCM_SHA256 | Suite_AES_256_GCM_SHA384));
          pragma Loop_Variant (Increases => Pos);
 
          Chunk := N32'Min (Max_Record_Plaintext, Total - Pos);
@@ -610,6 +830,15 @@ is
          exit when Enc_Out = 0;
          Pos := Pos + Chunk;
       end loop;
+
+      pragma Assert_And_Cut
+        (Pos <= N32 (Plaintext'Length)
+         and then S.State = Connected
+         and then Session_Security_Invariant (S)
+         and then Auth_Invariant (S)
+         and then Policy_Invariant (S)
+         and then not S.Key_Update_Pending
+         and then Write_Counter (S) <= Rekey_After_Records - Rekey_Margin);
 
       Bytes_Written := Pos;
    end Write_Plaintext;
@@ -711,13 +940,17 @@ is
    procedure Zero_Keys (S : in out Session) is
    begin
       SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
-      --  Traffic keys (both directions), counters included
+      S.Write_GCM_Prepared := False;
+      S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
+      --  Traffic keys (both directions), counters and suites cleared
       Scrub_Bytes (S.Client_App.Key);
       Scrub_Bytes (S.Client_App.IV);
       S.Client_App.Counter := 0;
+      S.Client_App.Suite := Suite_None;
       Scrub_Bytes (S.Server_App.Key);
       Scrub_Bytes (S.Server_App.IV);
       S.Server_App.Counter := 0;
+      S.Server_App.Suite := Suite_None;
 
       --  The traffic secrets the keys above are re-derived from on
       --  KeyUpdate: strictly more valuable than the keys themselves.
@@ -803,9 +1036,11 @@ is
       Scrub_Bytes (HC.Client_HS.Key);
       Scrub_Bytes (HC.Client_HS.IV);
       HC.Client_HS.Counter := 0;
+      HC.Client_HS.Suite := Suite_None;
       Scrub_Bytes (HC.Server_HS.Key);
       Scrub_Bytes (HC.Server_HS.IV);
       HC.Server_HS.Counter := 0;
+      HC.Server_HS.Suite := Suite_None;
       --  TLS 1.2
       Scrub_Bytes (HC.Master_Secret_12);
       Scrub_Bytes (HC.Client_Write_IV_12);

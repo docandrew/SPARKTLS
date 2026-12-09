@@ -29,20 +29,48 @@ is
    --  ticket offer in Handshake.Client_Msgs).
 
    procedure Check_Resume_Ticket_Usable
-     (T           : Session_Ticket;
-      Clock       : Get_Time_Fn;
-      Server_Name : Hostname_Buf;
-      PQ_Policy   : Post_Quantum_Policy;
-      Usable      : out Boolean)
-   with Always_Terminates => False
+     (T                : Session_Ticket;
+      Clock            : Get_Time_Fn;
+      Server_Name      : Hostname_Buf;
+      PQ_Policy        : Post_Quantum_Policy;
+      Verify_Sig_Algos : Sig_Algo_List;
+      Verify_Sig_Count : Natural;
+      Usable           : out Boolean)
+   with
+     Always_Terminates => False,
+     Pre               => Verify_Sig_Count <= Max_Sig_Algos,
+     Post              =>
+       (if Usable then
+          T.Valid
+          and then T.PSK_Len in 32 | 48
+          and then T.Ticket_Len in 1 .. Max_Ticket_Len
+          and then T.Lifetime > 0
+          and then T.Received_At > 0
+          and then Clock /= null
+          and then Ticket_Satisfies_PQ_Policy (PQ_Policy, T)
+          and then (T.Resumption_Across_Names or else Same_Hostname (T.Server_Name, Server_Name))
+          and then (Verify_Sig_Count = 0
+                    or else Sig_Scheme_In_List
+                              (T.Peer_Sig_Scheme, Verify_Sig_Algos, Verify_Sig_Count)))
    is
    begin
-      if not T.Valid or else T.PSK_Len = 0 or else T.Ticket_Len = 0 or else T.Lifetime = 0 then
+      if not T.Valid
+        or else T.PSK_Len not in 32 | 48
+        or else T.Ticket_Len not in 1 .. Max_Ticket_Len
+        or else T.Lifetime = 0
+      then
          Usable := False;
          return;
       end if;
 
       if not Ticket_Satisfies_PQ_Policy (PQ_Policy, T) then
+         Usable := False;
+         return;
+      end if;
+
+      if Verify_Sig_Count > 0
+        and then not Sig_Scheme_In_List (T.Peer_Sig_Scheme, Verify_Sig_Algos, Verify_Sig_Count)
+      then
          Usable := False;
          return;
       end if;
@@ -62,9 +90,12 @@ is
       end if;
 
       declare
-         Now : constant Unsigned_64 := SPARKTLS.Tickets.To_Unix_Seconds (Clock.all);
+         Now      : constant Unsigned_64 := SPARKTLS.Tickets.To_Unix_Seconds (Clock.all);
+         Cap_Life : constant Unsigned_32 := Unsigned_32'Min (T.Lifetime, 604_800);
       begin
-         Usable := Now < T.Received_At or else Now - T.Received_At < Unsigned_64 (T.Lifetime);
+         Usable :=
+           Now >= T.Received_At
+           and then Now - T.Received_At < Unsigned_64 (Cap_Life);
       end;
    end Check_Resume_Ticket_Usable;
 
@@ -131,8 +162,9 @@ is
        S.State = Wait_Server_Hello
        and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length),
      Post =>
-       Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready);
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
 
    procedure Handle_WSH_HS_Frame
      (S      : in out Session;
@@ -154,8 +186,9 @@ is
        and then S.Input.Read_Pos + Rec.Record_Len <= S.Input.Write_Pos
        and then S.Input.Read_Pos + Rec.Record_Len <= IO_Buffer_Capacity,
      Post =>
-       Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready);
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
 
    procedure Parse_SH_From_Reasm
      (S : in out Session; D : in out SPARKTLS.HS_Pool.HS_Data; Result : out Action)
@@ -178,8 +211,21 @@ is
        S.State = Wait_Server_Hello
        and then S.HC.HRR_Cookie_Len <= N32 (S.HC.HRR_Cookie'Length),
      Post =>
-       Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready);
+       S.State not in Connected | Closing
+       and then (if S.State = Error_State
+                 then not Has_Plaintext (S) and then Result /= Plaintext_Ready)
+       and then (if S.State /= Error_State then not S.Ticket.Valid)
+       and then (if S.State /= Error_State and then S.Version = TLS_1_2
+                 then not S.HC.CCS_Received)
+       and then (if S.State /= Error_State
+                   and then S.Version = TLS_1_2
+                   and then S.HC.T12.Resuming
+                 then
+                   S.HC.Cfg.TLS12_Resume_Ticket.Valid
+                   and then S.HC.Cfg.TLS12_Resume_Ticket.Ticket_Len > 0
+                   and then S.HC.Cfg.TLS12_Resume_Ticket.Suite = Wire_Of (S.Negotiated_Suite)
+                   and then S.HC.Cfg.TLS12_Resume_Ticket.EMS
+                            = (if S.HC.Use_EMS then EMS_Negotiated else EMS_Absent));
 
    procedure Reassemble_For_SH
      (S      : in out Session;
@@ -366,8 +412,16 @@ is
       Resume_Usable : Boolean := False;
       Module_Mode   : FIPS_Mode;
    begin
-      Check_Resume_Ticket_Usable
-        (Cfg.Resume_Ticket, Cfg.Get_Time, Cfg.Server_Name, Cfg.PQ_Policy, Resume_Usable);
+      if Cfg.Verify_Sig_Algo_Count <= Max_Sig_Algos then
+         Check_Resume_Ticket_Usable
+           (Cfg.Resume_Ticket,
+            Cfg.Get_Time,
+            Cfg.Server_Name,
+            Cfg.PQ_Policy,
+            Cfg.Verify_Sig_Algos,
+            Cfg.Verify_Sig_Algo_Count,
+            Resume_Usable);
+      end if;
       SPARKTLS.RBG.Get_Mode (Module_Mode);
 
       return S : Client_Session :=
@@ -391,9 +445,12 @@ is
                Enter_Error_State (S, No_Free_Sessions);
             else
                --  RFC 8446 4.6.1: a usable saved ticket rides in the CH as pre_shared_key;
-               --  the binder derives from its PSK.
+               --  the binder derives from its PSK. Clamp lifetime to RFC 8446 4.6.1 7-day max.
                if Resume_Usable then
                   S.Ticket := Cfg.Resume_Ticket;
+                  if S.Ticket.Lifetime > 604_800 then
+                     S.Ticket.Lifetime := 604_800;
+                  end if;
                end if;
 
                declare
@@ -605,14 +662,21 @@ is
             return;
          end if;
 
-         declare
-            Take : constant HS_Msg_Len :=
-              N32'Min (N32'Min (Wanted (D.Reasm), Frag_Len), Free_Space (D.Reasm));
-         begin
-            if Take > 0 then
-               Append (D.Reasm, Byte_Seq (S.Input.Storage (Ix (Frag_Start) .. Ix (Frag_Start + Take - 1))));
-            end if;
-         end;
+         --  Append ALL fragment bytes (not capped at Wanted) so both < 4-byte
+         --  header splits and trailing coalesced handshake bytes at an epoch
+         --  boundary are preserved for validation rather than silently dropped.
+         if Frag_Len > Free_Space (D.Reasm) then
+            S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
+            Reset (D.Reasm);
+            Enter_Error_State (S, Decode_Error);
+            Result := Error_Alert;
+            return;
+         end if;
+         if Frag_Len > 0 then
+            Append
+              (D.Reasm,
+               Byte_Seq (S.Input.Storage (Ix (Frag_Start) .. Ix (Frag_Start + Frag_Len - 1))));
+         end if;
          S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
 
          --  Header just arrived: validate the peer's
@@ -733,10 +797,38 @@ is
          --  TLS 1.2 flight machinery to skip Cert/
          --  SKE/Done waiting and route NST â server
          --  CCS+Finished â our CCS+Finished.
+         --  Scrub any offered TLS 1.3 resume ticket now that we negotiated 1.2
+         --  so Get_Session_Ticket never returns a stale input ticket.
+         pragma Warnings (GNATProve, Off, "statement has no effect");
+         Sanitize (S.Ticket.PSK);
+         pragma Warnings (GNATProve, On, "statement has no effect");
+         S.Ticket := (others => <>);
+         S.HC.T12.Resuming := False;
+
+         --  RFC 5246 7.1: ChangeCipherSpec is forbidden before ServerHello in
+         --  TLS 1.2. Reject any pre-SH CCS that Wait_Server_Hello accepted for
+         --  TLS 1.3 middlebox compatibility so it cannot skip server CCS.
+         if S.HC.CCS_Received then
+            declare
+               Ignored_A : N32;
+            begin
+               Abort_Flight (S);
+               Records.Build_Plaintext_Alert
+                 (Level     => 2,
+                  Desc      => Alert_Desc (Unexpected_Message),
+                  Output    => S.Output,
+                  Bytes_Out => Ignored_A);
+            end;
+            Enter_Error_State (S, Unexpected_Message);
+            Result := (if Output_Pending (S) > 0 then Has_Output else Error_Alert);
+            return;
+         end if;
+
          if S.HC.T12.Sent_Ticket_Ext
            and then S.HC.T12.Server_Will_Issue
            and then S.HC.T12.Server_Echoed_SID
            and then S.HC.Cfg.TLS12_Resume_Ticket.Valid
+           and then S.HC.Cfg.TLS12_Resume_Ticket.Ticket_Len > 0
            and then S.HC.Cfg.TLS12_Resume_Ticket.Suite = Wire_Of (S.Negotiated_Suite)
            --  RFC 6066 3: a TLS 1.2 ticket resumes only under the
            --  name it was issued for. The offer already applies this gate;
@@ -744,11 +836,31 @@ is
            --  with another host's master secret.
            and then Same_Hostname (S.HC.Cfg.TLS12_Resume_Ticket.Server_Name, S.HC.Cfg.Server_Name)
          then
+            --  RFC 7627 s5.3: the resumed session's EMS state MUST match the
+            --  original session's even when the server also echoes
+            --  session_ticket (abbreviated handshake with ticket renewal).
+            if S.HC.Cfg.TLS12_Resume_Ticket.EMS
+              /= (if S.HC.Use_EMS then EMS_Negotiated else EMS_Absent)
+            then
+               declare
+                  Ignored_A : N32;
+               begin
+                  Abort_Flight (S);
+                  Records.Build_Plaintext_Alert
+                    (Level     => 2,
+                     Desc      => Alert_Desc (Handshake_Failure),
+                     Output    => S.Output,
+                     Bytes_Out => Ignored_A);
+               end;
+               Enter_Error_State (S, Handshake_Failure);
+               Result := (if Output_Pending (S) > 0 then Has_Output else Error_Alert);
+               return;
+            end if;
             S.HC.T12.Resuming := True;
             S.Auth.PSK_Resumed := True;
             S.HC.Master_Secret_12 := S.HC.Cfg.TLS12_Resume_Ticket.Master_Secret;
          end if;
-         Set_State (S, Wait_Server_Finished);
+         S.State := Wait_Server_Finished;
       end if;
       Result := OK;
    end Finalize_SH_Processing;
@@ -852,10 +964,17 @@ is
                return;
             end if;
 
-            --  RFC 8446 4.4.1 via the streaming ADT.
-            --  The HRR names the suite, so select the
-            --  digest first; the OLD code hard-coded
-            --  SHA-256 here, wrong for 384 suites.
+            --  RFC 8446 4.4.1 via the streaming ADT: monotonic hash selection
+            --  and at-most-once synthetic message_hash replacement.
+            if SPARKTLS_Transcript."/="
+                 (SPARKTLS_Transcript.Selected (S.HC.TS), SPARKTLS_Transcript.Both)
+              or else SPARKTLS_Transcript.HRR_Reset (S.HC.TS)
+            then
+               Enter_Error_State (S, Unexpected_Message);
+               Result := Error_Alert;
+               Reset (D.Reasm);
+               return;
+            end if;
             SPARKTLS_Transcript.Select_Hash
               (S.HC.TS,
                (if S.Negotiated_Suite = Suite_AES_256_GCM_SHA384
@@ -1280,6 +1399,37 @@ is
       end case;
    end Advance_Client_Non_Handshake;
 
+   procedure Release_Finished_Slot
+     (S : in out Session; Pool : in out Handshake_Pool; Sl : Slot_Index)
+   with
+     Pre  => S.Role = Role_Client and then S.State = Connected and then Sl <= Pool.Size,
+     Post =>
+       S.State = S.State'Old
+       and then Auth_Invariant (S) = Auth_Invariant (S)'Old
+       and then Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and then Key_Invariant (S) = Key_Invariant (S)'Old
+       and then Has_Plaintext (S) = Has_Plaintext (S)'Old
+   is
+   begin
+      Scrub_Handshake_Context (S.HC);
+      SPARKTLS.HS_Pool.Release (Pool, Sl);
+      S.Slot := No_Slot;
+   end Release_Finished_Slot;
+
+   procedure Release_Error_Slot
+     (S : in out Session; Pool : in out Handshake_Pool; Sl : Slot_Index)
+   with
+     Pre  => S.Role = Role_Client and then S.State = Error_State and then Sl <= Pool.Size,
+     Post => S.State = Error_State and then not Has_Plaintext (S)
+   is
+   begin
+      Sanitize_Keys (S);
+      Scrub_Ticket_Secrets (S);
+      Scrub_Handshake_Context (S.HC);
+      SPARKTLS.HS_Pool.Release (Pool, Sl);
+      S.Slot := No_Slot;
+   end Release_Error_Slot;
+
    procedure Advance (S : in out Session; Pool : in out Handshake_Pool; Result : out Action) is
       Handled : Boolean;
    begin
@@ -1335,35 +1485,13 @@ is
 
             if S.State = Connected then
                S.Peer_Cert_Valid := Pool.Slots (Sl).Peer_Leaf.Present;
-               --  Persist resumption flags and PQ authentication provenance
-               --  out of HC before free. On PSK resumption, restore the
-               --  original peer signature scheme and PQ auth level from the
-               --  ticket so Is_Post_Quantum / Is_Pure_Post_Quantum stay
-               --  accurate across resumptions.
-               S.Resumed_From_PSK := S.HC.Using_PSK;
-               if S.Auth.PSK_Resumed then
-                  if S.HC.Using_PSK then
-                     S.Negotiated_Sig_Scheme := S.HC.Cfg.Resume_Ticket.Peer_Sig_Scheme;
-                     S.Peer_PQ_Auth := S.HC.Cfg.Resume_Ticket.PQ_Auth;
-                     S.Local_PQ_Auth := S.HC.Cfg.Resume_Ticket.Client_PQ_Auth;
-                  else
-                     S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
-                     S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
-                  end if;
-               else
-                  S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
-                  S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
-               end if;
-               Scrub_Handshake_Context (S.HC);
-               SPARKTLS.HS_Pool.Release (Pool, Sl);
-               S.Slot := No_Slot;
+               --  Persist resumption flags (both TLS 1.3 PSK and TLS 1.2
+               --  abbreviated ticket resumption set S.Auth.PSK_Resumed).
+               S.Resumed_From_PSK := S.Auth.PSK_Resumed;
+               Release_Finished_Slot (S, Pool, Sl);
             elsif S.State = Error_State then
                --  Zero ALL key material before freeing S.HC.
-               Sanitize_Keys (S);
-               Scrub_Ticket_Secrets (S);
-               Scrub_Handshake_Context (S.HC);
-               SPARKTLS.HS_Pool.Release (Pool, Sl);
-               S.Slot := No_Slot;
+               Release_Error_Slot (S, Pool, Sl);
             end if;
          end;
       end if;
@@ -1417,7 +1545,8 @@ is
       pragma Assert
         (S.State = Connected
          and then Auth_Invariant (S)
-         and then Policy_Invariant (S));
+         and then Policy_Invariant (S)
+         and then Key_Invariant (S));
       Set_State (S, Closing);
    end Close_Notify;
 

@@ -56,7 +56,8 @@ is
        and then Warning_Alerts_Bounded_RFC_8446_6_1 (S)
        and then Empty_Records_Bounded_RFC_8446_5_2 (S)
        and then Auth_Invariant (S)
-       and then Policy_Invariant (S),
+       and then Policy_Invariant (S)
+       and then Key_Invariant (S),
      Post =>
        Session_Security_Invariant (S)
        and then (if S.State = Error_State then Result /= Plaintext_Ready);

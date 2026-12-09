@@ -27,7 +27,7 @@ PARENT="$(dirname "$ROOT")"
 # Pins as of 2026-09-15. Override with the environment variable to test
 # against a different revision (e.g. SPARKTLSCRYPTO_REF=master).
 SPARKX509_URL="https://github.com/docandrew/sparkx509.git"
-SPARKX509_REF="${SPARKX509_REF:-1b26d325d2b7ecc6b3ca4d38fe2aafa2c9bacaf6}"   # master 2026-12-06 (RFC 6125 6.4.3 wildcard-TLD fix & strengthened date/validity proofs)
+SPARKX509_REF="${SPARKX509_REF:-80188dace434ac79d0151d8ef34a7e93f849a653}"   # master 2026-12-08 (RFC 5280 DN equality, ocsp-nocheck, duplicate CRL ext rejection & proofs)
 
 SPARKTLSCRYPTO_URL="https://github.com/docandrew/sparktlscrypto.git"
 SPARKTLSCRYPTO_REF="${SPARKTLSCRYPTO_REF:-c1b098a5a74980c3aa568367a89ff6d77167af9e}"   # master 2026-12-04 (Fiat-Crypto pure-SPARK P-384 + fixed-base table)

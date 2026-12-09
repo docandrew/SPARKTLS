@@ -201,11 +201,15 @@ is
           --  RFC 8446 5.4: only alert/handshake/application_data
           --  may be emitted as inner content type. CCS (0x14)
           --  only appears in unencrypted records.
-       and SPARKTLS.Inner_Type_Valid_RFC_8446_5_4 (Inner_Type),             --  RFC 8446 5.5
+       and SPARKTLS.Inner_Type_Valid_RFC_8446_5_4 (Inner_Type)             --  RFC 8446 5.5
+       and (if SPARKTLSCrypto.AES_GCM.Is_Prepared (Prepared)
+            then Keys.Suite in Suite_AES_128_GCM_SHA256 | Suite_AES_256_GCM_SHA384),
      Post =>
        Keys.Key = Keys'Old.Key
        and then Keys.IV = Keys'Old.IV
        and then Keys.Suite = Keys'Old.Suite
+       and then (if Keys'Old.Suite not in TLS13_Suite
+                 then Bytes_Out = 0 and then Keys.Counter = Keys'Old.Counter)
        and then (if Keys'Old.Counter >= Record_Counter'Last
                  then Bytes_Out = 0 and then Keys.Counter = Keys'Old.Counter)
        and then (if Bytes_Out > 0

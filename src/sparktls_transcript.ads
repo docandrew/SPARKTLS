@@ -56,11 +56,13 @@ is
    --  Started_Transcript degrades to an alias so the phase carve's
    --  formal retypes keep compiling unchanged.
    type Transcript_State is record
-      C256     : SPARKTLSCrypto.Hashing.SHA256.Context;
-      C384     : SPARKTLSCrypto.Hashing.SHA384.Context;
-      C512     : SPARKTLSCrypto.Hashing.SHA512.Context;
-      Choice   : Hash_Choice := Both;
-      Has_Data : Boolean := False;
+      C256      : SPARKTLSCrypto.Hashing.SHA256.Context;
+      C384      : SPARKTLSCrypto.Hashing.SHA384.Context;
+      C512      : SPARKTLSCrypto.Hashing.SHA512.Context;
+      Choice    : Hash_Choice := Both;
+      Has_Data  : Boolean := False;
+      HRR_Done  : Boolean := False;
+      Msg_Count : Natural := 0;
    end record;
 
    --  Predicate subtype (workaround shape, see tasks #113/#114): carries
@@ -72,7 +74,13 @@ is
 
    --  Fresh transcript: both digests initialised, nothing appended.
    procedure Start (TS : out Transcript_State)
-   with Global => null, Post => not Started (TS) and then Selected (TS) = Both;
+   with
+     Global => null,
+     Post =>
+       not Started (TS)
+       and then Selected (TS) = Both
+       and then not HRR_Reset (TS)
+       and then Append_Count (TS) = 0;
 
    --  Append handshake-message bytes. Feeds whichever contexts are
    --  still live; O(len), no storage.
@@ -82,15 +90,23 @@ is
      Pre => Data'Last < N32'Last - 256,
      Post =>
        Started (TS) = (Started (TS)'Old or else Data'Length > 0)
-       and then Selected (TS) = Selected (TS)'Old;
+       and then Selected (TS) = Selected (TS)'Old
+       and then HRR_Reset (TS) = HRR_Reset (TS)'Old
+       and then (if Data'Length > 0 and then Append_Count (TS)'Old < Natural'Last
+                 then Append_Count (TS) = Append_Count (TS)'Old + 1
+                 else Append_Count (TS) = Append_Count (TS)'Old);
 
-   --  Suite negotiated: drop the losing digest. Idempotent for the
-   --  same choice; never call with a DIFFERENT choice after selecting.
+   --  Suite negotiated: drop the losing digest. Monotonic: never switch
+   --  Only_256 <-> Only_384 after selection.
    procedure Select_Hash (TS : in out Transcript_State; C : Hash_Choice)
    with
      Global => null,
-     Pre => C /= Both,
-     Post => Selected (TS) = C and then Started (TS) = Started (TS)'Old;
+     Pre => C /= Both and then Selected (TS) in Both | C,
+     Post =>
+       Selected (TS) = C
+       and then Started (TS) = Started (TS)'Old
+       and then HRR_Reset (TS) = HRR_Reset (TS)'Old
+       and then Append_Count (TS) = Append_Count (TS)'Old;
 
    --  Transcript hash at this instant (clone-and-finalize; the running
    --  context is untouched, so appends may continue afterwards).
@@ -122,16 +138,26 @@ is
 
    --  RFC 8446 Section 4.4.1: on HelloRetryRequest the transcript is
    --  replaced by message_hash(04 00 00 Hash.length || Hash(CH1)).
-   --  Requires the hash already selected (HRR names the suite).
+   --  At-most-once and requires the hash already selected (HRR names the suite).
    procedure Reset_For_HRR (TS : in out Transcript_State)
    with
      Global => null,
-     Post => Selected (TS) = Selected (TS)'Old and then Started (TS) = Started (TS)'Old;
+     Pre => Selected (TS) /= Both and then not HRR_Reset (TS),
+     Post =>
+       Started (TS)
+       and then Selected (TS) = Selected (TS)'Old
+       and then HRR_Reset (TS);
 
    --  Fresh, empty transcript as a value (binder Basis for the initial
    --  ClientHello, where the binder covers only the truncated CH).
    function Fresh return Transcript_State
-   with Global => null, Post => not Started (Fresh'Result) and then Selected (Fresh'Result) = Both;
+   with
+     Global => null,
+     Post =>
+       not Started (Fresh'Result)
+       and then Selected (Fresh'Result) = Both
+       and then not HRR_Reset (Fresh'Result)
+       and then Append_Count (Fresh'Result) = 0;
 
    --  Zeroize hash state (pre-free scrub). Reinitializes every context
    --  in place; the discriminant is untouched, so this is legal on both
@@ -147,10 +173,22 @@ is
    function Selected (TS : Transcript_State) return Hash_Choice
    with Global => null;
 
+   function HRR_Reset (TS : Transcript_State) return Boolean
+   with Global => null;
+
+   function Append_Count (TS : Transcript_State) return Natural
+   with Ghost, Global => null;
+
    function Started (TS : Transcript_State) return Boolean
    is (TS.Has_Data);
 
    function Selected (TS : Transcript_State) return Hash_Choice
    is (TS.Choice);
+
+   function HRR_Reset (TS : Transcript_State) return Boolean
+   is (TS.HRR_Done);
+
+   function Append_Count (TS : Transcript_State) return Natural
+   is (TS.Msg_Count);
 
 end SPARKTLS_Transcript;

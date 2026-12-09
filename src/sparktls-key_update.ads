@@ -54,8 +54,10 @@ is
    --
    --  Len selects the hash: 32 for SHA-256 suites, 48 for SHA-384.
    procedure Update_Secret
-     (Secret : in out Bytes_48; Len : in N32; TK : in out Traffic_Keys; Suite : in Supported_Suite)
-   with Pre => Len in 32 | 48, Post => TK.Counter = 0 and then TK.Suite = Suite;
+     (Secret : in out Bytes_48; Len : in N32; TK : in out Traffic_Keys; Suite : in TLS13_Suite)
+   with
+     Pre  => Len = (if Suite = Suite_AES_256_GCM_SHA384 then 48 else 32),
+     Post => TK.Counter = 0 and then TK.Suite = Suite;
 
    --  Build a KeyUpdate handshake message into Out_Buf.
    --  Request is True to ask the peer to rotate in turn.

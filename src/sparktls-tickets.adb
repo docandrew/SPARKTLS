@@ -98,7 +98,13 @@ is
       end if;
       for I in 1 .. Name.Len loop
          pragma Loop_Invariant (I <= Name.Len);
-         Buf (N32 (I) - 1) := Byte (Character'Pos (Name.Data (I)));
+         declare
+            C : constant Character := Name.Data (I);
+            L : constant Character :=
+              (if C in 'A' .. 'Z' then Character'Val (Character'Pos (C) + 32) else C);
+         begin
+            Buf (N32 (I) - 1) := Byte (Character'Pos (L));
+         end;
       end loop;
       SPARKTLSCrypto.Hashing.SHA256.Hash (D, Buf (0 .. N32 (Name.Len) - 1));
       H := Bytes_32 (D);
@@ -179,7 +185,12 @@ is
       Status      : out Boolean)
    with
      Pre => Buf'First = 0 and then Buf'Last >= Len - 1 and then Len >= 0,
-     Post => (if Status then Plain.Kind = Expect_Kind and then Plain.Secret_Len in 32 | 48)
+     Post =>
+       (if Status then
+          Plain.Kind = Expect_Kind
+          and then Plain.Secret_Len in 32 | 48
+          and then (if Expect_Kind = Kind_TLS12 then Plain.Secret_Len = 48)
+          and then Plain.SID_Len in 0 .. 32)
    is
       SID_Len    : N32;
       Secret_Len : N32;
@@ -202,6 +213,9 @@ is
       Kind := (if (Flags and Flag_Kind_TLS13) /= 0 then Kind_TLS13 else Kind_TLS12);
       if Kind /= Expect_Kind then
          return;  --  cross-version ticket
+      end if;
+      if Kind = Kind_TLS12 and then Secret_Len /= 48 then
+         return;  --  TLS 1.2 master_secret is always 48 bytes
       end if;
       SID_Len := N32 (Buf (Plain_SID_Len_Off));
       if SID_Len > 32 or Plain_Fixed_Len + SID_Len /= Len then
@@ -239,17 +253,26 @@ is
          else
             Plain.Peer_Sig_Scheme := Scheme_From_Wire (Sig_W);
             if Plain.Peer_Sig_Scheme = Scheme_None then
+               pragma Warnings (GNATProve, Off, "statement has no effect");
+               Sanitize (Plain.Secret);
+               pragma Warnings (GNATProve, On, "statement has no effect");
                Plain := (others => <>);
                return;
             end if;
          end if;
          if (PQ_Byte and 16#F0#) /= 0 then
+            pragma Warnings (GNATProve, Off, "statement has no effect");
+            Sanitize (Plain.Secret);
+            pragma Warnings (GNATProve, On, "statement has no effect");
             Plain := (others => <>);
             return;
          end if;
          Bits_To_PQ_Level (PQ_Byte and 16#03#, Plain.PQ_Auth, PQ_OK1);
          Bits_To_PQ_Level (Shift_Right (PQ_Byte, 2) and 16#03#, Plain.Client_PQ_Auth, PQ_OK2);
          if not PQ_OK1 or else not PQ_OK2 then
+            pragma Warnings (GNATProve, Off, "statement has no effect");
+            Sanitize (Plain.Secret);
+            pragma Warnings (GNATProve, On, "statement has no effect");
             Plain := (others => <>);
             return;
          end if;
@@ -405,7 +428,13 @@ is
       end if;
 
       --  Expiry / clock-skew check: scrub decrypted secret on rejection.
-      if Plain.Created_At > Now
+      --  Also fail closed on unset/epoch-zero timestamps (Created_At = 0 or
+      --  Now = 0) and zero Max_Age so clockless or misconfigured callers can
+      --  never honour unexpirable tickets.
+      if Max_Age = 0
+        or else Now = 0
+        or else Plain.Created_At = 0
+        or else Plain.Created_At > Now
         or else Now - Plain.Created_At > Unsigned_64 (Max_Age)
       then
          pragma Warnings (GNATProve, Off, "statement has no effect");
