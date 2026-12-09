@@ -185,8 +185,13 @@ is
    with
      Pre =>
        S.Version = TLS_1_2
+       and then S.HC.T12.Resuming
+       and then S.Auth.PSK_Resumed
        and then S.HC.Cfg.Get_Active_TEK /= null
        and then S.HC.Cfg.Get_TEK_By_Id /= null
+       and then S.HC.Cfg.Get_Time /= null
+       and then S.HC.Cfg.TLS12_Ticket_Lifetime > 0
+       and then (not S.HC.Cfg.Require_Client_Cert or else S.Auth.Resumed_Client_Auth)
        and then S.State = Wait_Client_Hello
        and then S.Role = Role_Server
        and then
@@ -234,10 +239,10 @@ is
         and then S.HC.T12.Peer_Ticket_Len <= Max_TLS12_Ticket_Len
         and then S.HC.Cfg.Get_Active_TEK /= null
         and then S.HC.Cfg.Get_TEK_By_Id /= null
-        --  No clock => we cannot enforce the RFC 5077 5.6 age window, so
-        --  we refuse to resume rather than honour a ticket of unknown
-        --  age. Falls through to a full handshake, which 3.4 permits.
+        --  No clock or zero ticket lifetime => refuse to resume rather than
+        --  honour a ticket of unknown age. Falls through to full handshake.
         and then S.HC.Cfg.Get_Time /= null
+        and then S.HC.Cfg.TLS12_Ticket_Lifetime > 0
       then
          declare
             Plain     : SPARKTLS.Tickets.Ticket_Plain;
@@ -248,11 +253,8 @@ is
             --  because the encrypted ticket integrity is unaffected,
             --  but operators MUST supply Cfg.Get_Time in production).
             Now       : constant Unsigned_64 :=
-              (if S.HC.Cfg.Get_Time /= null
-               then SPARKTLS.Tickets.To_Unix_Seconds (S.HC.Cfg.Get_Time.all)
-               else 0);
-            Max_Age   : constant Unsigned_32 :=
-              (if S.HC.Cfg.Get_Time /= null then S.HC.Cfg.TLS12_Ticket_Lifetime else 0);
+              SPARKTLS.Tickets.To_Unix_Seconds (S.HC.Cfg.Get_Time.all);
+            Max_Age   : constant Unsigned_32 := S.HC.Cfg.TLS12_Ticket_Lifetime;
             --  Fetch exactly the key the ticket names (O(1)), rather than
             --  trying every configured key in turn. A miss is not an error:
             --  RFC 5077 3.4 says fall through to a full handshake.
@@ -718,6 +720,7 @@ is
          if S.HC.T12.Ticket_Offered
            and then Cfg.Get_Active_TEK /= null
            and then Cfg.Get_Time /= null
+           and then Cfg.TLS12_Ticket_Lifetime > 0
          then
             declare
                Probe_ID  : Byte_Seq (0 .. 3) := (others => 0);
@@ -834,6 +837,8 @@ is
             end if;
          end if;
 
+         pragma Assert_And_Cut (S.State = Wait_Client_Hello and then S.Role = Role_Server);
+
          --  5. ServerHelloDone
          declare
             Done_Buf : Byte_Seq (0 .. 3);
@@ -852,7 +857,7 @@ is
          --  in one shot; otherwise abort without touching S.Output.
 
          pragma Assert (S.Role = Role_Server);
-         Set_State (S, Server_Hello_Sent);
+         S.State := Server_Hello_Sent;
          Result := (if Output_Pending (S) > 0 then Has_Output else Need_Input);
       end Flight;
 
@@ -925,6 +930,8 @@ is
                 Suite_CHACHA20_POLY1305_SHA256);
       begin
          SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+         S.Write_GCM_Prepared := False;
+         S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
          S.Client_App :=
            (Key => (others => 0), IV => (others => 0), Counter => 0, Suite => Int_Suite);
          S.Client_App.Key (0 .. Key_Len - 1) := CK;
@@ -1004,6 +1011,12 @@ is
       TEK     : in SPARKTLS.Tickets.Bytes_32;
       OK      : out Boolean;
       Err     : out Error_Code)
+   with
+     Pre =>
+       S.Negotiated_Suite in TLS12_Suite
+       and then Cfg.Get_Time /= null
+       and then Cfg.TLS12_Ticket_Lifetime > 0,
+     Post => S.State = S.State'Old
    is
       Nonce_Buf   : Byte_Seq (0 .. 11) := (others => 0);
       Plain       : SPARKTLS.Tickets.Ticket_Plain;
@@ -1118,7 +1131,10 @@ is
          --  unexpirable ticket is worse than no ticket. Have_TEK stays
          --  False, which gates both the SH session_ticket echo and NST.
          S.HC.T12.Ticket_Will_Issue := False;
-         if Cfg.Get_Active_TEK /= null and then Cfg.Get_Time /= null then
+         if Cfg.Get_Active_TEK /= null
+           and then Cfg.Get_Time /= null
+           and then Cfg.TLS12_Ticket_Lifetime > 0
+         then
             Cfg.Get_Active_TEK.all (Active_Key_ID, Active_TEK, Have_TEK);
             S.HC.T12.Ticket_Will_Issue := Have_TEK;
          end if;
@@ -1266,7 +1282,7 @@ is
          S.HC.CKE_Received_12 := True;
 
          --  Server flight is on the wire; await client CCS + Finished.
-         Set_State (S, Wait_Client_Finished);
+         S.State := Wait_Client_Finished;
          Result := (if Output_Pending (S) > 0 then Has_Output else Need_Input);
       end Flight;
 
@@ -1278,6 +1294,9 @@ is
 
    procedure Derive_Keys_12 (S : in out Session; Cfg : in Ready_Config)
    with
+     Pre  =>
+       S.Negotiated_Suite in TLS12_Suite
+       and then (if S.HC.Use_EMS then S.HC.EMS_Hash_Taken),
      --  Frame for the client-flight message pump: key derivation touches
      --  neither the state machine, the negotiated suite nor the
      --  configuration.
@@ -1285,6 +1304,7 @@ is
        S.State = S.State'Old
        and then S.Negotiated_Suite = S.Negotiated_Suite'Old
        and then S.HC.CKE_Received_12 = S.HC.CKE_Received_12'Old
+       and then EMS_PRF_Binding_RFC_7627_4 (S.HC)
    is
       use Key_Schedule_12;
       Use_384    : constant Boolean :=
@@ -1405,6 +1425,8 @@ is
          --  Verify the mapping matches the ghost function
 
          SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+         S.Write_GCM_Prepared := False;
+         S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
          S.Client_App :=
            (Key => (others => 0), IV => (others => 0), Counter => 0, Suite => Int_Suite);
          S.Client_App.Key (0 .. Key_Len - 1) := CK;
@@ -1934,7 +1956,9 @@ is
             return;
          end if;
       end;
-      if S.HC.Cfg not in Ready_Config then
+      if S.HC.Cfg not in Ready_Config
+        or else S.Negotiated_Suite not in TLS12_Suite
+      then
          --  Fail closed (Init's gate makes this unreachable).
          Send_Alert_And_Error (S, Internal_Error, Result);
          return;
@@ -2226,7 +2250,7 @@ is
          --  Bounds + Spans_Valid ride Pool_Entry's predicate.
          pragma Assert (D.Peer_Leaf.Present);
          S.Auth.Client_Cert_Presented := True;
-         Set_State (S, Wait_Client_Cert_Verify);
+         S.State := Wait_Client_Cert_Verify;
       elsif D.Peer_Leaf.DER_Len > 0 then
          Send_Alert_And_Error (S, Decode_Error, Result);
          return;
@@ -2234,7 +2258,7 @@ is
          Send_Alert_And_Error (S, Handshake_Failure, Result);
          return;
       else
-         Set_State (S, Wait_Client_Finished);
+         S.State := Wait_Client_Finished;
       end if;
       Result := OK;
    end Handle_Client_Certificate_Msg_12;
@@ -2523,7 +2547,7 @@ is
       end if;
 
       Append_Transcript (S.HC, Msg);
-      Set_State (S, Wait_Client_Finished);
+      S.State := Wait_Client_Finished;
       Result := OK;
    end Handle_Client_CertVerify_Msg_12;
 
@@ -2607,7 +2631,11 @@ is
    begin
       Verified := False;
       if Msg_Type /= HT_Finished then
-         Send_Alert_And_Error (S, Unexpected_Message, Result);
+         if S.HC.T12.Resuming then
+            Send_Encrypted_Alert_12 (S, Unexpected_Message, Result);
+         else
+            Send_Alert_And_Error (S, Unexpected_Message, Result);
+         end if;
          return;
       end if;
       if Plaintext (1) /= 0
@@ -2618,7 +2646,11 @@ is
          --  decrypt_error (alert 51). BoGo
          --  TrailingMessageData-ClientFinished expects this
          --  rather than decode_error.
-         Send_Alert_And_Error (S, Certificate_Verify_Failed, Result);
+         if S.HC.T12.Resuming then
+            Send_Encrypted_Alert_12 (S, Certificate_Verify_Failed, Result);
+         else
+            Send_Alert_And_Error (S, Certificate_Verify_Failed, Result);
+         end if;
          return;
       end if;
       --  RFC 5246 7.4.9: Finished is the last handshake
@@ -2653,9 +2685,13 @@ is
             if not Equal (Byte_Seq (Received), Byte_Seq (Exp)) then
                --  RFC 5246 7.4.9 / 7.2.1: Finished verify
                --  mismatch â fatal alert. Server WRITE state
-               --  is still plaintext (no CCS sent yet) so the
-               --  alert MUST be plaintext, not encrypted.
-               Send_Alert_And_Error (S, Handshake_Failure, Result);
+               --  Encrypted on abbreviated resume (server already sent CCS),
+               --  plaintext on full handshake (server CCS not sent yet).
+               if S.HC.T12.Resuming then
+                  Send_Encrypted_Alert_12 (S, Handshake_Failure, Result);
+               else
+                  Send_Alert_And_Error (S, Handshake_Failure, Result);
+               end if;
                return;
             end if;
          end;
@@ -2684,11 +2720,12 @@ is
       OK := True;
       if S.HC.T12.Ticket_Offered
         and then S.HC.Cfg.Get_Active_TEK /= null
-        --  Fail closed without a clock: Created_At would be 0 and the
+        --  Fail closed without a clock or when ticket issuance is disabled:
+        --  Created_At would be 0 and the decrypt-side age check would pass
+        --  forever, so the ticket would never expire. Issue none instead.
         and then S.HC.T12.Ticket_Will_Issue
-        --  decrypt-side age check would pass forever, so the ticket
-        --  would never expire. Issue none instead.
         and then S.HC.Cfg.Get_Time /= null
+        and then S.HC.Cfg.TLS12_Ticket_Lifetime > 0
       then
          declare
             use type SPARKTLS.Tickets.Bytes_4;
@@ -2967,39 +3004,68 @@ is
             S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
 
             if not DV then
-               Send_Alert_And_Error (S, Bad_Record_MAC, Result);
+               if S.HC.T12.Resuming then
+                  Send_Encrypted_Alert_12 (S, Bad_Record_MAC, Result);
+               else
+                  Send_Alert_And_Error (S, Bad_Record_MAC, Result);
+               end if;
                return;
             end if;
 
             if Used (D.Reasm) > 0 or else PL < 4 then
                if Used (D.Reasm) = 0 and then PL = 0 then
-                  Send_Alert_And_Error (S, Decode_Error, Result);
+                  if S.HC.T12.Resuming then
+                     Send_Encrypted_Alert_12 (S, Decode_Error, Result);
+                  else
+                     Send_Alert_And_Error (S, Decode_Error, Result);
+                  end if;
                   return;
                end if;
 
-               declare
-                  Take : constant HS_Msg_Len :=
-                    N32'Min (N32'Min (Wanted (D.Reasm), PL), Free_Space (D.Reasm));
-               begin
-                  if Take > 0 then
-                     Append (D.Reasm, Plaintext (0 .. Take - 1));
-                  end if;
-
-                  --  Finished is the last message of the client's flight;
-                  --  anything after it in the same record is unexpected.
-                  if Take /= PL then
+               --  Append ALL plaintext bytes from this record (not capped at
+               --  Wanted) so a valid < 4-byte header split followed by the
+               --  remaining 13..15 bytes of Finished succeeds cleanly, while
+               --  any excess bytes beyond Finished_12_Total_Len are still
+               --  caught immediately below as Unexpected_Message.
+               if PL > Free_Space (D.Reasm) then
+                  Reset (D.Reasm);
+                  if S.HC.T12.Resuming then
+                     Send_Encrypted_Alert_12 (S, Unexpected_Message, Result);
+                  else
                      Send_Alert_And_Error (S, Unexpected_Message, Result);
-                     return;
                   end if;
-               end;
+                  return;
+               end if;
+               if PL > 0 then
+                  Append (D.Reasm, Plaintext (0 .. PL - 1));
+               end if;
 
                if Header_Ready (D.Reasm) then
                   if Declared_Type (D.Reasm) /= HS_Msg_Wire (HT_Finished) then
-                     Send_Alert_And_Error (S, Unexpected_Message, Result);
+                     Reset (D.Reasm);
+                     if S.HC.T12.Resuming then
+                        Send_Encrypted_Alert_12 (S, Unexpected_Message, Result);
+                     else
+                        Send_Alert_And_Error (S, Unexpected_Message, Result);
+                     end if;
                      return;
                   end if;
                   if Declared_Size (D.Reasm) /= Finished_12_Total_Len then
-                     Send_Alert_And_Error (S, Certificate_Verify_Failed, Result);
+                     Reset (D.Reasm);
+                     if S.HC.T12.Resuming then
+                        Send_Encrypted_Alert_12 (S, Certificate_Verify_Failed, Result);
+                     else
+                        Send_Alert_And_Error (S, Certificate_Verify_Failed, Result);
+                     end if;
+                     return;
+                  end if;
+                  if Used (D.Reasm) > Finished_12_Total_Len then
+                     Reset (D.Reasm);
+                     if S.HC.T12.Resuming then
+                        Send_Encrypted_Alert_12 (S, Unexpected_Message, Result);
+                     else
+                        Send_Alert_And_Error (S, Unexpected_Message, Result);
+                     end if;
                      return;
                   end if;
                end if;
@@ -3013,7 +3079,12 @@ is
                   Full : constant Message_Bytes := Message (D.Reasm);
                begin
                   if Full'Length > N32 (Plaintext'Length) then
-                     Send_Alert_And_Error (S, Decode_Error, Result);
+                     Reset (D.Reasm);
+                     if S.HC.T12.Resuming then
+                        Send_Encrypted_Alert_12 (S, Decode_Error, Result);
+                     else
+                        Send_Alert_And_Error (S, Decode_Error, Result);
+                     end if;
                      return;
                   end if;
 
@@ -3187,37 +3258,16 @@ is
          return;
       end if;
 
-      --  RFC 5246 7.4.1.2 / RFC 5746: a TLS 1.2 server MAY refuse
-      --  client-initiated renegotiation. A Handshake record in the
-      --  Connected state is a renegotiation attempt  reply with a
-      --  no_renegotiation warning alert (level 1, desc 100) and
-      --  continue. BoGo Renegotiate-Server-Forbidden expects
-      --  "remote error: no renegotiation" specifically.
-      if Rec.Content = Records.Content_Handshake then
-         S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
-         declare
-            A : N32;
-         begin
-            Abort_Flight (S);
-            Records.TLS12.Build_Alert_Record_12
-              (Level       => 1,
-               Desc        => 100,
-               Keys        => S.Server_App,
-               Implicit_IV => S.Server_IV_12,
-               Output      => S.Output,
-               Bytes_Out   => A);
-            pragma Assert (A <= N32 (S.Output.Storage'Length));
-         end;
-         pragma Assert_And_Cut
-           (S.State in Connected | Closing
-            and then Auth_Invariant (S)
-            and then Policy_Invariant (S));
-         Result := (if Output_Pending (S) > 0 then Has_Output else OK);
-         return;
-      end if;
-
-      --  Only app_data and alert are valid encrypted record types
-      if Rec.Content not in Records.Content_Application_Data | Records.Content_Alert then
+      --  Only app_data, alert, and (for TLS 1.2 renegotiation refusal)
+      --  encrypted handshake records are valid after Connected. Every
+      --  handshake record MUST be AEAD-decrypted first so S.Client_App.Counter
+      --  stays synchronized and unauthenticated/forged records cannot elicit
+      --  encrypted no_renegotiation alerts or burn Server_App.Counter headroom.
+      if Rec.Content not in
+           Records.Content_Application_Data
+           | Records.Content_Alert
+           | Records.Content_Handshake
+      then
          S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
          Send_Encrypted_Alert_Connected_12 (S, Unexpected_Message, Result);
          return;
@@ -3290,9 +3340,14 @@ is
             pragma
               Assert_And_Cut
                 (S.State in Connected | Closing
+                 and then Session_Security_Invariant (S)
                  and then Auth_Invariant (S)
                  and then Policy_Invariant (S)
-                 and then Rec.Content in Records.Content_Application_Data | Records.Content_Alert
+                 and then Key_Invariant (S)
+                 and then Rec.Content in
+                            Records.Content_Application_Data
+                            | Records.Content_Alert
+                            | Records.Content_Handshake
                  and then PL <= N32 (Plaintext'Length)
                  and then Plaintext'First = 0
                  and then PL <= Max_Record_Plaintext
@@ -3300,6 +3355,42 @@ is
                  and then S.Empty_Records_Recvd <= Max_Empty_Records);
 
             case Rec.Content is
+               when Records.Content_Handshake =>
+                  --  RFC 5246 7.4.1.2 / RFC 5746: an authenticated ClientHello
+                  --  in Connected is a renegotiation attempt -> reply with an
+                  --  encrypted no_renegotiation warning alert (level 1, desc 100)
+                  --  and continue (BoGo Renegotiate-Server-Forbidden). Reject
+                  --  any other handshake message (including TLS 1.3 KeyUpdate)
+                  --  or any handshake record while Closing as fatal
+                  --  unexpected_message.
+                  if S.State = Closing
+                    or else PL = 0
+                    or else Plaintext (0) /= HS_Msg_Wire (HT_Client_Hello)
+                  then
+                     Send_Encrypted_Alert_Connected_12 (S, Unexpected_Message, Result);
+                  else
+                     declare
+                        A : N32;
+                     begin
+                        Abort_Flight (S);
+                        Records.TLS12.Build_Alert_Record_12
+                          (Level       => 1,
+                           Desc        => 100,
+                           Keys        => S.Server_App,
+                           Implicit_IV => S.Server_IV_12,
+                           Output      => S.Output,
+                           Bytes_Out   => A);
+                        pragma Assert (A <= N32 (S.Output.Storage'Length));
+                     end;
+                     pragma
+                       Assert_And_Cut
+                         (S.State in Connected | Closing
+                          and then Auth_Invariant (S)
+                          and then Policy_Invariant (S)
+                          and then Key_Invariant (S));
+                     Result := (if Output_Pending (S) > 0 then Has_Output else OK);
+                  end if;
+
                when Records.Content_Application_Data =>
                   if S.State = Closing and then PL > 0 then
                      Send_Encrypted_Alert_Connected_12 (S, Unexpected_Message, Result);
@@ -3312,6 +3403,8 @@ is
                      S.App_Data_Len := S.App_Data_Len + PL;
                      S.Empty_Records_Recvd := 0;
                      Result := Plaintext_Ready;
+                  elsif PL > 0 then
+                     Send_Encrypted_Alert_Connected_12 (S, Internal_Error, Result);
                   else
                      --  Check BEFORE incrementing: the counter then never exceeds the
                      --  cap, so the bound holds BY CONSTRUCTION rather than being
@@ -3361,7 +3454,8 @@ is
                      pragma Assert_And_Cut
                        (S.State in Connected | Closing
                         and then Auth_Invariant (S)
-                        and then Policy_Invariant (S));
+                        and then Policy_Invariant (S)
+                        and then Key_Invariant (S));
                      if Output_Pending (S) > 0 then
                         Result := Has_Output;
                      else

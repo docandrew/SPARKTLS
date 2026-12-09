@@ -13,7 +13,14 @@ is
       H256.Init (C2);
       H384.Init (C3);
       H512.Init (C5);
-      TS := (C256 => C2, C384 => C3, C512 => C5, Choice => Both, Has_Data => False);
+      TS :=
+        (C256      => C2,
+         C384      => C3,
+         C512      => C5,
+         Choice    => Both,
+         Has_Data  => False,
+         HRR_Done  => False,
+         Msg_Count => 0);
    end Start;
 
    procedure Append (TS : in out Transcript_State; Data : Byte_Seq) is
@@ -29,6 +36,9 @@ is
       end if;
       H512.Update (TS.C512, Data);
       TS.Has_Data := True;
+      if TS.Msg_Count < Natural'Last then
+         TS.Msg_Count := TS.Msg_Count + 1;
+      end if;
    end Append;
 
    procedure Select_Hash (TS : in out Transcript_State; C : Hash_Choice) is
@@ -119,6 +129,8 @@ is
                H384.Update (TS.C384, Byte_Seq (D3));
             end;
       end case;
+      TS.Has_Data := True;
+      TS.HRR_Done := True;
    end Reset_For_HRR;
 
    function Fresh return Transcript_State is
@@ -134,6 +146,8 @@ is
       H384.Init (TS.C384);
       H512.Init (TS.C512);
       TS.Choice := Both;
+      TS.HRR_Done := False;
+      TS.Msg_Count := 0;
    end Wipe;
 
 end SPARKTLS_Transcript;

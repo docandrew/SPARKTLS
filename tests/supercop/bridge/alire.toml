@@ -1,0 +1,9 @@
+name = "spark_supercop"
+version = "0.0.0"
+description = "C-ABI bridge exposing SPARK crypto crates to SUPERCOP"
+
+[[depends-on]]
+sparktls = "*"
+
+[[pins]]
+sparktls = { path = "../../.." }

@@ -108,7 +108,21 @@ is
        and then S.Role = Role_Server
        and then S.Input.Read_Pos = S.Input.Read_Pos'Old
        and then S.Input.Write_Pos = S.Input.Write_Pos'Old
-       and then S.Version = TLS_1_3;
+       and then S.Version = TLS_1_3
+       and then not S.HC.Using_PSK
+       and then not S.Auth.PSK_Resumed
+       and then not S.Auth.Resumed_Client_Auth
+       and then S.HC.Negotiated_Sig_Algo = Scheme_None
+       and then S.HC.Local_PQ_Auth = PQ_Auth_None
+       and then S.HC.Peer_PQ_Auth = PQ_Auth_None
+       and then (if Valid then
+                   S.Negotiated_Suite = S.Negotiated_Suite'Old
+                   and then S.HC.Legacy_Session_ID_Len = S.HC.Legacy_Session_ID_Len'Old
+                   and then S.HC.Legacy_Session_ID = S.HC.Legacy_Session_ID'Old
+                   and then S.HC.Client_Random = S.HC.Client_Random'Old
+                   and then S.HC.Has_TLS_1_3
+                   and then not S.HC.Early_Data_Offered
+                   and then S.HC.PSK.Offered = S.HC.PSK.Offered'Old);
 
    procedure Build_Server_Flight_After_Client_Hello_Retry
      (S      : in out Session;
@@ -352,7 +366,7 @@ is
       --  so report the error to the caller without putting bytes on the
       --  wire. This is a RUNTIME guard on purpose: shipped builds compile
       --  without -gnata, so the old precondition enforced nothing here.
-      if S.State in Idle | Closed | Error_State then
+      if S.State in Idle | Wait_Client_Hello | Wait_Client_Hello_Retry | Closed | Error_State then
          Enter_Error_State (S, Err);
          Result := Error_Alert;
          return;
@@ -412,14 +426,29 @@ is
       Parse_OK          : Boolean;
       Candidate_Version : TLS_Version;
       Candidate_12      : Supported_Suite := Suite_None;
+      CH1_Suite         : constant Supported_Suite := S.Negotiated_Suite;
+      CH1_SID_Len       : constant Session_ID_Length := S.HC.Legacy_Session_ID_Len;
+      CH1_SID           : constant Bytes_32 := S.HC.Legacy_Session_ID;
+      CH1_Random        : constant Bytes_32 := S.HC.Client_Random;
       CH1_Hash          : constant Unsigned_32 := S.HC.CH_Ext_Hash;
       CH1_PSK_Offered   : constant Boolean := S.HC.PSK.Offered;
    begin
       Valid := False;
       Err := Illegal_Parameter;
 
-      --  Reset for CH2 parsing. Seen_Ext_Count + Tags also reset:
-      --  duplicate-extension checks are intra-ClientHello, not CH1 vs CH2.
+      --  Reset ALL CH1-derived parser fields before parsing CH2 so stale
+      --  CH1 state (Has_TLS_1_3, Peer_Sig_Algos, ALPN, SNI, CA names, PSK,
+      --  or Auth/PQ flags) can never leak across HelloRetryRequest.
+      S.HC.Has_TLS_1_3 := False;
+      S.HC.Saw_Supported_Versions := False;
+      S.HC.SV_Has_Acceptable := False;
+      S.HC.SV_Has_TLS_1_2 := False;
+      S.HC.Peer_Sig_Algo_Count := 0;
+      S.HC.Peer_Sig_Algos := (others => Scheme_None);
+      S.HC.Client_ALPN := (Len => 0, Data => (others => ' '));
+      S.HC.Client_ALPN_Count := 0;
+      S.HC.Peer_SNI := (Len => 0, Data => (others => ' '));
+      S.HC.Peer_CA_Len := 0;
       S.HC.Client_Saw_Key_Share := False;
       S.HC.Client_Has_X25519 := False;
       S.HC.Client_Has_P256 := False;
@@ -445,6 +474,11 @@ is
       --  different or absent identity kept CH1's PSK and its binder length
       --  (BoGo Resume-Server-OmitAllPSKsOnSecondClientHello).
       S.HC.Using_PSK := False;
+      S.Auth.PSK_Resumed := False;
+      S.Auth.Resumed_Client_Auth := False;
+      S.HC.Negotiated_Sig_Algo := Scheme_None;
+      S.HC.Local_PQ_Auth := PQ_Auth_None;
+      S.HC.Peer_PQ_Auth := PQ_Auth_None;
       S.HC.PSK.Offered := False;
       S.HC.PSK.Offer_ID_Len := 0;
       S.HC.PSK.Offer_Age := 0;
@@ -454,9 +488,11 @@ is
       S.HC.PSK.Has_DHE_KE := False;
       S.HC.PSK.Saw_KE_Modes := False;
       S.HC.PSK.Binders_Block_Len := 0;
-      S.HC.PSK.Value := (others => 0);
+      pragma Warnings (GNATProve, Off, "statement has no effect");
+      Sanitize (S.HC.PSK.Value);
+      Sanitize (S.HC.PSK.Binder);
+      pragma Warnings (GNATProve, On, "statement has no effect");
       S.HC.PSK.Value_Len := 0;
-      S.HC.PSK.Binder := (others => 0);
       S.HC.Early_Data_Offered := False;
       pragma Assert (S.HC.Legacy_Session_ID_Len in 0 .. 32);
 
@@ -468,6 +504,12 @@ is
          Msg,
          Candidate_Version,
          Parse_OK);
+      --  Parse_Client_Hello only fills parser fields; re-pin CH2 reset state
+      --  explicitly so GNATprove retains the postcondition frame across the call.
+      S.HC.Using_PSK := False;
+      S.HC.Negotiated_Sig_Algo := Scheme_None;
+      S.HC.Local_PQ_Auth := PQ_Auth_None;
+      S.HC.Peer_PQ_Auth := PQ_Auth_None;
 
       if not Parse_OK then
          --  A CH2 that fails to PARSE gets the parser's own alert, as CH1
@@ -488,7 +530,21 @@ is
       pragma Assert (S.State = Wait_Client_Hello_Retry);
       if Candidate_Version /= TLS_1_3
         or else S.Version /= TLS_1_3
+        or else not S.HC.Has_TLS_1_3
         or else S.Negotiated_Suite not in TLS13_Suite
+      then
+         return;
+      end if;
+
+      --  RFC 8446 4.1.4 / 4.4.1: CH2 MUST negotiate the exact same cipher
+      --  suite selected in HRR (otherwise S.HC.TS is locked to CH1's digest).
+      --  RFC 8446 4.1.2: CH2 MUST carry the same legacy_session_id and
+      --  client_random as CH1, and MUST remove early_data.
+      if S.Negotiated_Suite /= CH1_Suite
+        or else S.HC.Legacy_Session_ID_Len /= CH1_SID_Len
+        or else S.HC.Legacy_Session_ID /= CH1_SID
+        or else S.HC.Client_Random /= CH1_Random
+        or else S.HC.Early_Data_Offered
       then
          return;
       end if;
@@ -500,11 +556,41 @@ is
       end if;
 
       --  RFC 8446 4.1.2: CH2 may UPDATE pre_shared_key (new binders), not
-      --  drop it. BoGo Resume-Server-OmitAllPSKsOnSecondClientHello expects
-      --  missing_extension.
+      --  drop it (BoGo Resume-Server-OmitAllPSKsOnSecondClientHello expects
+      --  missing_extension) and not add it if CH1 did not offer it.
       if CH1_PSK_Offered and then not S.HC.PSK.Offered then
          Err := Missing_Extension;
          return;
+      end if;
+      if not CH1_PSK_Offered and then S.HC.PSK.Offered then
+         return;
+      end if;
+
+      --  RFC 8446 4.2.8: CH2 key_share MUST contain a single entry matching
+      --  HRR_Selected_Group (illegal_parameter otherwise).
+      if S.HC.HRR_Selected_Group /= Group_None then
+         declare
+            KS_Count : constant Natural :=
+              (if S.HC.Client_Has_X25519 then 1 else 0)
+              + (if S.HC.Client_Has_P256 then 1 else 0)
+              + (if S.HC.Client_Has_P384 then 1 else 0)
+              + (if S.HC.Client_Has_X25519MLKEM768 then 1 else 0)
+              + (if S.HC.Client_Has_MLKEM768 then 1 else 0)
+              + (if S.HC.Client_Has_MLKEM1024 then 1 else 0);
+            Matches  : constant Boolean :=
+              (case S.HC.HRR_Selected_Group is
+                 when Group_X25519        => S.HC.Client_Has_X25519,
+                 when Group_Secp256r1     => S.HC.Client_Has_P256,
+                 when Group_Secp384r1     => S.HC.Client_Has_P384,
+                 when Group_X25519MLKEM768 => S.HC.Client_Has_X25519MLKEM768,
+                 when Group_MLKEM768      => S.HC.Client_Has_MLKEM768,
+                 when Group_MLKEM1024     => S.HC.Client_Has_MLKEM1024,
+                 when Group_None          => False);
+         begin
+            if KS_Count /= 1 or else not Matches then
+               return;
+            end if;
+         end;
       end if;
 
       Valid := True;
@@ -592,14 +678,17 @@ is
          declare
             T : constant N32 := N32 (Msg'Length) - S.HC.PSK.Binders_Block_Len;
          begin
-            SPARKTLS_Transcript.Suffix_256
-              (S.HC.TS,
-               Msg (Msg'First .. Msg'First + T - 1),
-               SPARKTLSCrypto.Hashing.SHA256.Digest (S.HC.PSK.Binder_Hash_256));
-            SPARKTLS_Transcript.Suffix_384
-              (S.HC.TS,
-               Msg (Msg'First .. Msg'First + T - 1),
-               SPARKTLSCrypto.Hashing.SHA384.Digest (S.HC.PSK.Binder_Hash_384));
+            if S.Negotiated_Suite = Suite_AES_256_GCM_SHA384 then
+               SPARKTLS_Transcript.Suffix_384
+                 (S.HC.TS,
+                  Msg (Msg'First .. Msg'First + T - 1),
+                  SPARKTLSCrypto.Hashing.SHA384.Digest (S.HC.PSK.Binder_Hash_384));
+            else
+               SPARKTLS_Transcript.Suffix_256
+                 (S.HC.TS,
+                  Msg (Msg'First .. Msg'First + T - 1),
+                  SPARKTLSCrypto.Hashing.SHA256.Digest (S.HC.PSK.Binder_Hash_256));
+            end if;
             S.HC.PSK.Binder_Hash_Taken := True;
          end;
       end if;
@@ -884,9 +973,14 @@ is
          return;
       end if;
 
-      --  RFC 8446 4.4.1 via the streaming ADT: select the digest the
-      --  HRR names, then replace the transcript with the synthetic
-      --  message_hash of ClientHello1.
+      --  RFC 8446 4.4.1 via the streaming ADT: monotonic hash selection and
+      --  at-most-once replacement with the synthetic message_hash of CH1.
+      if SPARKTLS_Transcript."/="
+           (SPARKTLS_Transcript.Selected (S.HC.TS), SPARKTLS_Transcript.Both)
+        or else SPARKTLS_Transcript.HRR_Reset (S.HC.TS)
+      then
+         return;
+      end if;
       SPARKTLS_Transcript.Select_Hash
         (S.HC.TS,
          (if S.Negotiated_Suite = Suite_AES_256_GCM_SHA384 then SPARKTLS_Transcript.Only_384
@@ -951,14 +1045,29 @@ is
          --  Callback facts on the FORMAL: the caller's guard tests
          --  the same object, so the discharge is local. (The old
          --  S.HC.Cfg form was unprovable across the view copy.)
+       and then S.Negotiated_Suite in TLS13_Suite
        and then Cfg.Get_TEK_By_Id /= null
+       and then Cfg.Get_Time /= null
        and then S.HC.PSK.Binder_Len <= Max_HS_Msg,
      Post =>
        (if not Rejected
         then
           S.State = S.State'Old
-          and S.Role = S.Role'Old
-          and S.Negotiated_Suite = S.Negotiated_Suite'Old)
+          and then S.Role = S.Role'Old
+          and then S.Negotiated_Suite = S.Negotiated_Suite'Old
+          and then (if S.HC.Using_PSK then
+                      S.Auth.PSK_Resumed
+                      and then S.HC.PSK.Has_DHE_KE
+                      and then S.HC.PSK.Value_Len = Suite_Hash_Len (S.Negotiated_Suite)
+                      and then S.HC.PSK.Binder_Len = S.HC.PSK.Value_Len
+                      and then (not Cfg.Require_Client_Cert or else S.Auth.Resumed_Client_Auth)
+                      and then PQ_Auth_Satisfies_Policy (Cfg.PQ_Policy, S.HC.Local_PQ_Auth)
+                      and then (Cfg.PQ_Policy = PQ_Preferred
+                                or else Is_PQ_Sig_Scheme (S.HC.Negotiated_Sig_Algo))
+                      and then (if Cfg.Require_Client_Cert or else S.Auth.Resumed_Client_Auth
+                                then PQ_Auth_Satisfies_Policy (Cfg.PQ_Policy, S.HC.Peer_PQ_Auth))
+                    else
+                      not S.Auth.PSK_Resumed and then not S.Auth.Resumed_Client_Auth))
        and then (if Rejected
                  then
                    S.State = Error_State
@@ -984,6 +1093,9 @@ is
       Rejected := False;
       Result := OK;
       Found := False;
+      S.HC.Using_PSK := False;
+      S.Auth.PSK_Resumed := False;
+      S.Auth.Resumed_Client_Auth := False;
       PSK := (others => 0);
       PSK_Len := 0;
       Suite := 0;
@@ -1008,9 +1120,7 @@ is
             TEK          : Byte_Seq (0 .. 31) := (others => 0);
             TEK_Found    : Boolean := False;
             Now          : constant Unsigned_64 :=
-              (if Cfg.Get_Time /= null
-               then SPARKTLS.Tickets.To_Unix_Seconds (Cfg.Get_Time.all)
-               else 0);
+              SPARKTLS.Tickets.To_Unix_Seconds (Cfg.Get_Time.all);
             Plain        : SPARKTLS.Tickets.Ticket_Plain;
             Open_OK      : Boolean := False;
          begin
@@ -1024,22 +1134,18 @@ is
                   Expect_Kind => SPARKTLS.Tickets.Kind_TLS13,
                   Plain       => Plain,
                   Status      => Open_OK);
-               --  The ticket key has done its work; the ring keeps the
-               --  live copy.
-               pragma Warnings (GNATProve, Off, "statement has no effect");
-               Sanitize (TEK);
-               pragma Warnings (GNATProve, On, "statement has no effect");
                if Open_OK then
                   declare
                      Cur_SNI : SPARKTLS.Tickets.Bytes_32;
                   begin
                      --  A ticket resumes only under the SNI it was
                      --  issued for (RFC 6066 3; RFC 8446 4.6.1 default),
-                     --  unless it was issued with resumption_across_names.
-                     --  A mismatch is a decline (full handshake), not an
-                     --  error.
+                     --  unless BOTH the ticket AND this listener's current
+                     --  policy allow resumption_across_names.
                      SPARKTLS.Tickets.Hash_Server_Name (S.HC.Peer_SNI, Cur_SNI);
-                     if Plain.Across_Names or else Cur_SNI = Plain.SNI_Hash then
+                     if (Plain.Across_Names and then Cfg.TLS13_Resumption_Across_Names)
+                       or else Cur_SNI = Plain.SNI_Hash
+                     then
                         PSK            := Plain.Secret;
                         PSK_Len        := Plain.Secret_Len;
                         Suite          := Plain.Suite;
@@ -1058,8 +1164,7 @@ is
                         --  the obfuscated value with the sealed age_add
                         --  (mod 2^32); tolerance covers RTT and clock skew.
                         S.HC.PSK.Age_Fresh := False;
-                        if Cfg.Get_Time /= null
-                          and then Now >= Plain.Created_At
+                        if Now >= Plain.Created_At
                           and then Now - Plain.Created_At <= 604_800
                         then
                            declare
@@ -1078,19 +1183,22 @@ is
                   end;
                end if;
             end if;
-            --  The resumption secret now lives in PSK / S.HC (scrubbed
-            --  with the handshake context); drop the stack copy.
+            --  The ticket key and plaintext secret have done their work;
+            --  scrub both unconditionally (even if TEK_Found = False).
             pragma Warnings (GNATProve, Off, "statement has no effect");
+            Sanitize (TEK);
             Sanitize (Plain.Secret);
             pragma Warnings (GNATProve, On, "statement has no effect");
          end;
       end if;
 
       --  The opened ticket names its own suite; decline it unless it
-      --  matches what we just negotiated (RFC 8446 4.2.11 hash binding).
-      --  PSK_Len is already guaranteed 32 | 48 by Decrypt_Ticket's
-      --  postcondition, which the S.HC.PSK.Value_Len assignment relies on.
-      if Found and then (Suite /= Wire_Of (S.Negotiated_Suite) or else PSK_Len not in 32 | 48) then
+      --  matches what we just negotiated AND its PSK length matches the
+      --  negotiated suite's hash width (RFC 8446 4.2.11 hash binding).
+      if Found
+        and then (Suite /= Wire_Of (S.Negotiated_Suite)
+                  or else PSK_Len /= Suite_Hash_Len (S.Negotiated_Suite))
+      then
          Found := False;
       end if;
 
@@ -1107,7 +1215,8 @@ is
 
       --  Under PQ_Required / PQ_Pure_Only, decline any ticket whose original
       --  handshake did not satisfy this listener's PQ authentication policy
-      --  (both server auth and, when mTLS is required, client auth).
+      --  (both server auth and, whenever mTLS is required OR the ticket claims
+      --  client auth, client auth).
       if Found
         and then (not PQ_Auth_Satisfies_Policy (Cfg.PQ_Policy, Ticket_PQ_Auth)
                   or else (Cfg.PQ_Policy /= PQ_Preferred
@@ -1116,7 +1225,7 @@ is
          Found := False;
       end if;
       if Found
-        and then Cfg.Require_Client_Cert
+        and then (Cfg.Require_Client_Cert or else Client_Auth)
         and then not PQ_Auth_Satisfies_Policy (Cfg.PQ_Policy, Ticket_Cli_PQ)
       then
          Found := False;
@@ -1130,7 +1239,7 @@ is
          Found := False;
       end if;
       pragma Assert (if Found then Suite = Wire_Of (S.Negotiated_Suite));
-      pragma Assert (if Found then PSK_Len in 32 | 48);
+      pragma Assert (if Found then PSK_Len = Suite_Hash_Len (S.Negotiated_Suite));
 
       --  Unresolvable identity: decline it and fall through to a full
       --  handshake (RFC 8446 4.2.11 permits declining any identity; RFC
@@ -1138,15 +1247,20 @@ is
       --  ticket offered at 1.3, an unknown TEK, a forged or expired ticket,
       --  and a suite/client-auth mismatch handled above.
       if not Found then
+         pragma Warnings (GNATProve, Off, "statement has no effect");
+         Sanitize (PSK);
+         pragma Warnings (GNATProve, On, "statement has no effect");
          return;
       end if;
 
-      --  Resolvable identity but no usable binder (Binder_Len = 0 means the
-      --  offered binder was not the hash length; the parser deferred the
-      --  decision to here). A real ticket with a bad binder is fatal --
-      --  BoRingSSL's decrypt_error convention (BoGo
-      --  Resume-Server-BinderWrongLength).
-      if S.HC.PSK.Binder_Len = 0 then
+      --  Resolvable identity but binder length does not match the PSK's hash
+      --  length (e.g., Binder_Len = 0 or a 48-byte binder for a 32-byte PSK):
+      --  fatal decrypt_error per BoringSSL convention (BoGo
+      --  Resume-Server-BinderWrongLength) and RFC 8446 4.2.11.2.
+      if S.HC.PSK.Binder_Len /= PSK_Len then
+         pragma Warnings (GNATProve, Off, "statement has no effect");
+         Sanitize (PSK);
+         pragma Warnings (GNATProve, On, "statement has no effect");
          Send_Alert_And_Error (S, Certificate_Verify_Failed, Result);
          Rejected := True;
          return;
@@ -1176,6 +1290,10 @@ is
                   HMAC384.HMAC_SHA_384
                     (Output => Expected, M => Trunc_Hash, K => Byte_Seq (Finished_Key));
                   Binder_OK := Equal (Expected, Bytes_48 (S.HC.PSK.Binder));
+                  pragma Warnings (GNATProve, Off, "statement has no effect");
+                  Sanitize (Byte_Seq (Binder_Key));
+                  Sanitize (Byte_Seq (Finished_Key));
+                  pragma Warnings (GNATProve, On, "statement has no effect");
                end;
             else
                declare
@@ -1189,6 +1307,10 @@ is
                   Key_Schedule.Derive_Finished_Key (Finished_Key, Byte_Seq (Binder_Key));
                   HMAC_SHA_256 (Output => Expected, M => Trunc_Hash, K => Byte_Seq (Finished_Key));
                   Binder_OK := Equal (Expected, Bytes_32 (S.HC.PSK.Binder (0 .. 31)));
+                  pragma Warnings (GNATProve, Off, "statement has no effect");
+                  Sanitize (Byte_Seq (Binder_Key));
+                  Sanitize (Byte_Seq (Finished_Key));
+                  pragma Warnings (GNATProve, On, "statement has no effect");
                end;
             end if;
          end if;
@@ -1209,6 +1331,9 @@ is
             Send_Alert_And_Error (S, Certificate_Verify_Failed, Result);
             Rejected := True;
          end if;
+         pragma Warnings (GNATProve, Off, "statement has no effect");
+         Sanitize (PSK);
+         pragma Warnings (GNATProve, On, "statement has no effect");
       end;
    end Verify_PSK_Binder;
 
@@ -1893,10 +2018,11 @@ is
          end if;
 
          --  PSK resumption: verify binder, install if valid, fatal-alert
-         --  on mismatch. Sets S.HC.Using_PSK on success. Stateless tickets
-         --  (RFC 5077): the offered identity is a sealed ticket we open
-         --  with the TEK ring, so Get_TEK_By_Id is the only callback needed.
-         if S.HC.PSK.Offered and then Cfg.Get_TEK_By_Id /= null
+         --  on mismatch. Sets S.HC.Using_PSK on success. Fail closed without
+         --  a clock (RFC 8446 4.6.1: ticket lifetime cannot be enforced).
+         if S.HC.PSK.Offered
+           and then Cfg.Get_TEK_By_Id /= null
+           and then Cfg.Get_Time /= null
          then
             declare
                Rejected : Boolean;
@@ -2108,6 +2234,8 @@ is
                S.Exporter_Server_Random := S.HC.Server_Random;
 
                SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+               S.Write_GCM_Prepared := False;
+               S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
                Set_Traffic_Keys
                  (S.Client_App, Bytes_48 (Byte_Seq (Client_App_Sec)), Suite);
                Set_Traffic_Keys
@@ -2147,6 +2275,8 @@ is
                CS48 (0 .. 31) := Bytes_32 (Byte_Seq (Client_App_Sec));
                SS48 (0 .. 31) := Bytes_32 (Byte_Seq (Server_App_Sec));
                SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
+               S.Write_GCM_Prepared := False;
+               S.Write_Key_Epoch := S.Write_Key_Epoch + 1;
                Set_Traffic_Keys (S.Client_App, CS48, Suite);
                Set_Traffic_Keys (S.Server_App, SS48, Suite);
 
@@ -2864,6 +2994,11 @@ is
                   end if;
                   return;
                end if;
+               if Frag_Len - Records.Tag_Size > Max_Record_Plaintext + 1 then
+                  S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
+                  Send_Encrypted_Alert (S, Record_Overflow, Result);
+                  return;
+               end if;
 
                Records.Decrypt_Record
                  (Encrypted  => Encrypted,
@@ -2877,18 +3012,9 @@ is
                S.Input.Read_Pos := S.Input.Read_Pos + Rec.Record_Len;
 
                if not Dec_Valid then
-                  declare
-                     Ignored_A : N32;
-                  begin
-                     Abort_Flight (S);
-                     Records.Build_Alert_Record (2, AD_Unexpected_Message, S.Server_App, S.Output, Ignored_A);
-                  end;
-                  Enter_Error_State (S, Unexpected_Message);
-                  if Output_Pending (S) > 0 then
-                     Result := Has_Output;
-                  else
-                     Result := Error_Alert;
-                  end if;
+                  --  RFC 8446 5.2: AEAD decryption failure MUST emit fatal
+                  --  bad_record_mac.
+                  Send_Encrypted_Alert (S, Bad_Record_MAC, Result);
                   return;
                end if;
 
@@ -2967,6 +3093,10 @@ is
                   if S.State = Connected and then Pos < Plain_Len_Const then
                      Fail_With_App_Alert (S, AD_Unexpected_Message, Unexpected_Message, Result);
                   end if;
+                  pragma
+                    Assert_And_Cut
+                      (Session_Security_Invariant (S)
+                       and then (if S.State = Error_State then Result /= Plaintext_Ready));
                end;
             end;
 
@@ -3085,7 +3215,10 @@ is
      Pre => Nonce'First = 0 and then Nonce'Last in 1 .. 254
             and then Ticket'First = 0
             and then Ticket'Last >= SPARKTLS.Tickets.Max_Ticket_Wire_Len - 1,
-     Post => Ticket_Len in 0 .. SPARKTLS.Tickets.Max_Ticket_Wire_Len
+     Post =>
+       Ticket_Len in 0 .. SPARKTLS.Tickets.Max_Ticket_Wire_Len
+       and then (if S.HC.Cfg.Get_Time = null or else S.HC.Cfg.Get_Active_TEK = null
+                 then Ticket_Len = 0)
    is
       PSK_Sealed : Bytes_48 := (others => 0);
       Sec_Len    : N32 := 32;
@@ -3107,6 +3240,10 @@ is
             PSK_Sealed := Bytes_48 (PSK_Out);
             S.Res_Master := Bytes_48 (Res_Master);
             pragma Warnings (On, "value conversion implemented by copy");
+            pragma Warnings (GNATProve, Off, "statement has no effect");
+            Sanitize (Byte_Seq (Res_Master));
+            Sanitize (Byte_Seq (PSK_Out));
+            pragma Warnings (GNATProve, On, "statement has no effect");
             Sec_Len := 48;
             S.Res_Master_Len := 48;
          end;
@@ -3126,15 +3263,19 @@ is
                PSK_Sealed (I) := PSK_Out (I);
                S.Res_Master (I) := Res_Master (I);
             end loop;
+            pragma Warnings (GNATProve, Off, "statement has no effect");
+            Sanitize (Byte_Seq (Res_Master));
+            Sanitize (Byte_Seq (PSK_Out));
+            pragma Warnings (GNATProve, On, "statement has no effect");
             Sec_Len := 32;
             S.Res_Master_Len := 32;
          end;
    end case;
 
-      --  Seal the PSK into a stateless ticket under the active TEK. The
-      --  same AES-256-GCM machinery TLS 1.2 tickets use; the Kind tag
-      --  stops it being replayed against a 1.2 session.
-      if S.HC.Cfg.Get_Active_TEK /= null then
+      --  Seal the PSK into a stateless ticket under the active TEK. Fail
+      --  closed without a clock (RFC 8446 4.6.1: an untimestamped ticket
+      --  cannot enforce its 7-day / 3600 s maximum lifetime).
+      if S.HC.Cfg.Get_Active_TEK /= null and then S.HC.Cfg.Get_Time /= null then
          declare
             Key_ID     : Byte_Seq (0 .. 3) := (others => 0);
             TEK        : Byte_Seq (0 .. 31) := (others => 0);
@@ -3142,41 +3283,42 @@ is
             AEAD_Nonce : Byte_Seq (0 .. 11) := (others => 0);
             Plain      : SPARKTLS.Tickets.Ticket_Plain;
             Rand_OK    : Boolean := False;
+            Now_Sec    : constant Unsigned_64 :=
+              SPARKTLS.Tickets.To_Unix_Seconds (S.HC.Cfg.Get_Time.all);
          begin
-            S.HC.Cfg.Get_Active_TEK.all (Key_ID, TEK, Have_TEK);
-            if Have_TEK then
-               --  No nonce, no ticket: a dead generator skips the NST rather
-               --  than sealing under a zero nonce (Ticket_Len stays 0).
-               Draw (AEAD_Nonce, Rand_OK);
-            end if;
-            if Have_TEK and then Rand_OK then
-               Plain.Secret      := PSK_Sealed;
-               Plain.Secret_Len  := Sec_Len;
-               Plain.Suite       := Wire_Of (S.Negotiated_Suite);
-               Plain.Created_At  :=
-                 (if S.HC.Cfg.Get_Time /= null
-                  then SPARKTLS.Tickets.To_Unix_Seconds (S.HC.Cfg.Get_Time.all)
-                  else 0);
-               Plain.Kind            := SPARKTLS.Tickets.Kind_TLS13;
-               Plain.Client_Auth     := Client_Auth;
-               Plain.Peer_Sig_Scheme := S.HC.Negotiated_Sig_Algo;
-               Plain.PQ_Auth         := S.HC.Local_PQ_Auth;
-               Plain.Client_PQ_Auth  := (if Client_Auth then S.HC.Peer_PQ_Auth else PQ_Auth_None);
-               --  Also sealed: the NST's ticket_age_add (RFC 8446 4.2.11
-               --  age recovery on resume), the SNI this ticket is issued
-               --  under (RFC 6066 3 / RFC 8446 4.6.1), and whether the
-               --  ticket_flags resumption_across_names bit we emit lets it
-               --  resume under another name.
-               Plain.Age_Add      := Age_Add;
-               Plain.Across_Names := S.HC.Cfg.TLS13_Resumption_Across_Names;
-               SPARKTLS.Tickets.Hash_Server_Name (S.HC.Peer_SNI, Plain.SNI_Hash);
-               SPARKTLS.Tickets.Encrypt_Ticket
-                 (Plain      => Plain,
-                  Key_ID     => SPARKTLS.Tickets.Bytes_4 (Key_ID),
-                  TEK        => SPARKTLS.Tickets.Bytes_32 (TEK),
-                  Nonce      => SPARKTLS.Tickets.Bytes_12 (AEAD_Nonce),
-                  Ticket     => Ticket,
-                  Ticket_Len => Ticket_Len);
+            if Now_Sec > 0 then
+               S.HC.Cfg.Get_Active_TEK.all (Key_ID, TEK, Have_TEK);
+               if Have_TEK then
+                  --  No nonce, no ticket: a dead generator skips the NST rather
+                  --  than sealing under a zero nonce (Ticket_Len stays 0).
+                  Draw (AEAD_Nonce, Rand_OK);
+               end if;
+               if Have_TEK and then Rand_OK then
+                  Plain.Secret      := PSK_Sealed;
+                  Plain.Secret_Len  := Sec_Len;
+                  Plain.Suite       := Wire_Of (S.Negotiated_Suite);
+                  Plain.Created_At  := Now_Sec;
+                  Plain.Kind            := SPARKTLS.Tickets.Kind_TLS13;
+                  Plain.Client_Auth     := Client_Auth;
+                  Plain.Peer_Sig_Scheme := S.HC.Negotiated_Sig_Algo;
+                  Plain.PQ_Auth         := S.HC.Local_PQ_Auth;
+                  Plain.Client_PQ_Auth  := (if Client_Auth then S.HC.Peer_PQ_Auth else PQ_Auth_None);
+                  --  Also sealed: the NST's ticket_age_add (RFC 8446 4.2.11
+                  --  age recovery on resume), the SNI this ticket is issued
+                  --  under (RFC 6066 3 / RFC 8446 4.6.1), and whether the
+                  --  ticket_flags resumption_across_names bit we emit lets it
+                  --  resume under another name.
+                  Plain.Age_Add      := Age_Add;
+                  Plain.Across_Names := S.HC.Cfg.TLS13_Resumption_Across_Names;
+                  SPARKTLS.Tickets.Hash_Server_Name (S.HC.Peer_SNI, Plain.SNI_Hash);
+                  SPARKTLS.Tickets.Encrypt_Ticket
+                    (Plain      => Plain,
+                     Key_ID     => SPARKTLS.Tickets.Bytes_4 (Key_ID),
+                     TEK        => SPARKTLS.Tickets.Bytes_32 (TEK),
+                     Nonce      => SPARKTLS.Tickets.Bytes_12 (AEAD_Nonce),
+                     Ticket     => Ticket,
+                     Ticket_Len => Ticket_Len);
+               end if;
             end if;
             --  Sealed: the stack copies of the key and the secret go.
             pragma Warnings (GNATProve, Off, "statement has no effect");
@@ -3185,6 +3327,9 @@ is
             pragma Warnings (GNATProve, On, "statement has no effect");
          end;
       end if;
+      pragma Warnings (GNATProve, Off, "statement has no effect");
+      Sanitize (PSK_Sealed);
+      pragma Warnings (GNATProve, On, "statement has no effect");
    end Store_Resumption_Secrets;
 
    --  NewSessionTicket (RFC 8446 4.6.1): issued only when the client
@@ -3423,6 +3568,8 @@ is
          S.Negotiated_Group :=
            (if S.HC.KE.Negotiated then S.HC.KE.Curve else Group_None);
          S.Negotiated_Sig_Scheme := S.HC.Negotiated_Sig_Algo;
+         S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
+         S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
          declare
             Connected_OK : Boolean;
          begin
@@ -3590,6 +3737,7 @@ is
             --  Bounded to defend against a buggy/malicious
             --  peer streaming garbage indefinitely.
             if S.HC.Early_Data_Offered
+              and then S.HC.Client_HS.Counter = 0
               and then Used (D.Reasm) = 0
               and then S.HC.Skipped_Early_Data_Records < 32
             then
@@ -3866,6 +4014,7 @@ is
        and then S.State = S.State'Old
        and then Auth_Invariant (S) = Auth_Invariant (S)'Old
        and then Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and then Key_Invariant (S) = Key_Invariant (S)'Old
        and then Has_Plaintext (S) = Has_Plaintext (S)'Old;
 
    procedure Reset_Post_HS_Reasm (S : in out Session) is
@@ -3885,11 +4034,20 @@ is
    with
      Pre  =>
        Msg'First = 0
-       and then S.App_Secret_Len in 32 | 48
+       and then S.Version = TLS_1_3
+       and then S.State in Connected | Closing
+       and then S.Negotiated_Suite = Suite
+       and then S.App_Secret_Len
+                = (if Suite = Suite_AES_256_GCM_SHA384 then 48 else 32)
        and then Session_Security_Invariant (S),
      Post =>
        Session_Security_Invariant (S)
-       and then (if S.State = Error_State then Result /= Plaintext_Ready);
+       and then (if S.State = Error_State then Result /= Plaintext_Ready)
+       and then (if Result = OK
+                 then S.Client_App.Counter = 0
+                      and then S.Server_App = S.Server_App'Old
+                      and then S.Server_App_Secret = S.Server_App_Secret'Old
+                      and then SPARKTLSCrypto.AES_GCM."=" (S.Write_GCM, S.Write_GCM'Old));
 
    procedure Process_Key_Update_Message
      (S      : in out Session;
@@ -3939,11 +4097,19 @@ is
       S.Key_Updates_Recvd := S.Key_Updates_Recvd + 1;
 
       --  Rotate the read direction; the peer has already switched.
+      Lemma_Key_Invariant_Held
+        (S.Role, S.Version, S.Negotiated_Suite, S.Client_App.Suite, S.Server_App.Suite,
+         S.App_Secret_Len, S.Key_Update_Pending, S.Write_GCM_Prepared,
+         S.Write_Key_Epoch, S.Write_GCM_Epoch);
       Key_Update.Update_Secret
         (Secret => S.Client_App_Secret,
          Len    => S.App_Secret_Len,
          TK     => S.Client_App,
          Suite  => Suite);
+      Lemma_Key_Invariant_Held
+        (S.Role, S.Version, S.Negotiated_Suite, S.Client_App.Suite, S.Server_App.Suite,
+         S.App_Secret_Len, S.Key_Update_Pending, S.Write_GCM_Prepared,
+         S.Write_Key_Epoch, S.Write_GCM_Epoch);
 
       if not Request then
          Result := OK;
@@ -3961,7 +4127,15 @@ is
       --  KeyUpdate-Requested pins: a KeyUpdate sent on its own is rejected
       --  there as unsolicited. tlsfuzzer models the other legal timing
       --  (reply first, then data); see tests/protocol/run.sh keyupdate.
+      Lemma_Key_Invariant_Held
+        (S.Role, S.Version, S.Negotiated_Suite, S.Client_App.Suite, S.Server_App.Suite,
+         S.App_Secret_Len, S.Key_Update_Pending, S.Write_GCM_Prepared,
+         S.Write_Key_Epoch, S.Write_GCM_Epoch);
       S.Key_Update_Pending := True;
+      Lemma_Key_Invariant_Held
+        (S.Role, S.Version, S.Negotiated_Suite, S.Client_App.Suite, S.Server_App.Suite,
+         S.App_Secret_Len, S.Key_Update_Pending, S.Write_GCM_Prepared,
+         S.Write_Key_Epoch, S.Write_GCM_Epoch);
       Result := OK;
    end Process_Key_Update_Message;
 
@@ -3982,11 +4156,14 @@ is
    begin
       Was_Key_Update := Msg (0) = Key_Update.HS_Key_Update;
       if Msg (0) = Key_Update.HS_Key_Update then
-         if S.App_Secret_Len in 32 | 48
-           and then S.Client_App.Suite in TLS13_Suite
+         if S.Version = TLS_1_3
+           and then S.State in Connected | Closing
+           and then S.Negotiated_Suite in TLS13_Suite
+           and then S.App_Secret_Len
+                    = Expected_App_Secret_Len (S.Version, S.Negotiated_Suite)
          then
             Process_Key_Update_Message
-              (S, Msg, TLS13_Suite (S.Client_App.Suite), Result);
+              (S, Msg, TLS13_Suite (S.Negotiated_Suite), Result);
          else
             --  TLS 1.3 only; a TLS 1.2 session has no retained secret.
             Send_Encrypted_Alert (S, Unexpected_Message, Result);
@@ -4038,6 +4215,7 @@ is
                  (S.Post_HS, Plaintext (Plaintext'First + Pos .. Plaintext'First + Pos + Take - 1));
                Pos := Pos + Take;
             end if;
+            pragma Assert (Session_Security_Invariant (S));
 
             if Message_Too_Large (S.Post_HS) or else (Take = 0 and then not Has_Message (S.Post_HS))
             then
@@ -4235,6 +4413,28 @@ is
             return;
          end if;
 
+         --  RFC 8446 5.4: TLSPlaintext.content after type+pad strip
+         --  is at most 2^14 bytes.
+         if Plain_Len > Max_Record_Plaintext then
+            Send_Encrypted_Alert (S, Record_Overflow, Result);
+            return;
+         end if;
+
+         pragma
+           Assert_And_Cut
+             (S.State in Connected | Closing
+              and then Session_Security_Invariant (S)
+              and then Auth_Invariant (S)
+              and then Policy_Invariant (S)
+              and then Key_Invariant (S)
+              and then Plaintext'First = 0
+              and then Plaintext'Last < IO_Buffer_Capacity
+              and then Plain_Len <= Max_Record_Plaintext
+              and then Plain_Len <= N32 (Plaintext'Length)
+              and then S.App_Data_Len <= Max_Record_Plaintext
+              and then S.Warning_Alerts_Recvd <= Max_Warning_Alerts
+              and then S.Empty_Records_Recvd <= Max_Empty_Records);
+
          case Inner_Type is
             when 16#17# =>
                --  Application data
@@ -4254,6 +4454,8 @@ is
                   S.App_Data_Len := S.App_Data_Len + Plain_Len;
                   S.Empty_Records_Recvd := 0;
                   Result := Plaintext_Ready;
+               elsif Plain_Len > 0 then
+                  Send_Encrypted_Alert (S, Internal_Error, Result);
                else
                   --  Empty plaintext record  count + cap (BoGo
                   --  SendEmptyRecords / TOO_MANY_EMPTY_FRAGMENTS).
@@ -4296,7 +4498,7 @@ is
                elsif S.State in Connected | Closing then
                   Process_Post_HS_Handshake_Bytes (S, Plaintext, Plain_Len, Result);
                else
-                  Result := OK;
+                  Send_Encrypted_Alert (S, Unexpected_Message, Result);
                end if;
 
             when 16#15# =>
@@ -4355,6 +4557,12 @@ is
                      end;
                      Set_State (S, Closing);
                   end if;
+                  pragma
+                    Assert
+                      (S.State in Connected | Closing
+                       and then Auth_Invariant (S)
+                       and then Policy_Invariant (S)
+                       and then Key_Invariant (S));
                   if Output_Pending (S) > 0 then
                      Result := Has_Output;
                   else

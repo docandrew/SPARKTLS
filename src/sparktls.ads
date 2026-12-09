@@ -1043,7 +1043,7 @@ is
       Counter : Record_Counter := 0;
       --  Closed enum (#118): the membership predicate this used to carry
       --  is now true by construction.
-      Suite   : Supported_Suite := Suite_CHACHA20_POLY1305_SHA256;
+      Suite   : Supported_Suite := Suite_None;
    end record;
 
    --  RFC 8446 5.5 "Limits on Key Usage". For AES-GCM the guidance is at
@@ -3267,7 +3267,8 @@ is
    function Traffic_Keys_Zeroed (K : Traffic_Keys) return Boolean
    is (K.Key = Bytes_32'(others => 0)
        and K.IV = Bytes_12'(others => 0)
-       and K.Counter = 0)
+       and K.Counter = 0
+       and K.Suite = Suite_None)
    with Ghost;
    function Session_Secrets_Zeroed (S : Session) return Boolean
    with Ghost;
@@ -3300,6 +3301,8 @@ is
    --      signature scheme (PQ/Verify_Sig_Algos) to satisfy Config policy.
    function Auth_Invariant (S : Session) return Boolean;
    function Policy_Invariant (S : Session) return Boolean;
+   function Key_Invariant (S : Session) return Boolean
+   with Ghost;
    function Session_Security_Invariant (S : Session) return Boolean
    with Ghost;
 
@@ -3360,7 +3363,7 @@ is
      Pre =>
        To /= Error_State
        and then (if To = Connected
-                 then Auth_Invariant (S) and then Policy_Invariant (S))
+                 then Auth_Invariant (S) and then Policy_Invariant (S) and then Key_Invariant (S))
        and then (if To = Closing then State (S) in Connected | Closing),
      Post =>
        State (S) = To
@@ -3384,7 +3387,8 @@ is
        and App_Data_Len (S) = App_Data_Len (S)'Old
        and Same_Auth_State (S, S'Old)
        and Auth_Invariant (S) = Auth_Invariant (S)'Old
-       and Policy_Invariant (S) = Policy_Invariant (S)'Old;
+       and Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and Key_Invariant (S) = Key_Invariant (S)'Old;
 
    --  Flight protocol. A handshake flight is built record by record straight
    --  into S.Output. Begin_Flight marks Write_Pos; if the flight fails,
@@ -3411,6 +3415,7 @@ is
      and Same_Auth_State (S, S'Old)
      and Auth_Invariant (S) = Auth_Invariant (S)'Old
      and Policy_Invariant (S) = Policy_Invariant (S)'Old
+     and Key_Invariant (S) = Key_Invariant (S)'Old
      and Has_Plaintext (S) = Has_Plaintext (S)'Old;
    procedure Abort_Flight (S : in out Session)
    with Post => State (S) = State (S)'Old and Role (S) = Role (S)'Old and Last_Error (S) = Last_Error (S)'Old
@@ -3431,6 +3436,7 @@ is
      and Same_Auth_State (S, S'Old)
      and Auth_Invariant (S) = Auth_Invariant (S)'Old
      and Policy_Invariant (S) = Policy_Invariant (S)'Old
+     and Key_Invariant (S) = Key_Invariant (S)'Old
      and Has_Plaintext (S) = Has_Plaintext (S)'Old;
    procedure End_Flight (S : in out Session; Failed : Boolean)
    with
@@ -3441,6 +3447,7 @@ is
        and Same_Auth_State (S, S'Old)
        and Auth_Invariant (S) = Auth_Invariant (S)'Old
        and Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and Key_Invariant (S) = Key_Invariant (S)'Old
        and Has_Plaintext (S) = Has_Plaintext (S)'Old;
 
    --  Push received ciphertext bytes into the session's input buffer.
@@ -3616,11 +3623,14 @@ is
    --  no-op there.
    procedure Request_Key_Update (S : in out Session)
    with
-     Pre  => State (S) = Connected,
+     Pre  => State (S) = Connected and Session_Security_Invariant (S),
      Post =>
        State (S) = Connected
+       and Session_Security_Invariant (S)
        and Auth_Invariant (S) = Auth_Invariant (S)'Old
-       and Policy_Invariant (S) = Policy_Invariant (S)'Old;
+       and Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and (if Get_Version (S) = TLS_1_3 and then not Key_Update_Pending (S)
+            then Write_Counter (S) = 0);
 
    --  Drop a session whose transport went away: the peer disconnected, a
    --  timeout fired, or the application is giving up on it. Advance frees
@@ -3647,6 +3657,7 @@ is
      Pre  =>
        State (S) = Connected
        and In_App_Key_Phase (State (S))
+       and Session_Security_Invariant (S)
        and Auth_Invariant (S)
        and Policy_Invariant (S)
        and Plaintext'First = 0
@@ -3655,12 +3666,13 @@ is
        and not Write_Limit_Reached (S),
      Post =>
        Bytes_Written <= N32 (Plaintext'Length)
+       and Session_Security_Invariant (S)
        and Auth_Invariant (S)
        and Policy_Invariant (S)
        and (if Bytes_Written > 0
             then
               not Key_Update_Pending (S)
-              and Write_Counter (S) <= Rekey_After_Records);
+              and Write_Counter (S) <= Rekey_After_Records - Rekey_Margin);
 
    ----------------------------------------------------------------------------
    --  To_Name
@@ -3808,11 +3820,17 @@ private
       Server_App_Secret : Bytes_48 := (others => 0);
       App_Secret_Len    : N32 range 0 .. 48 := 0;  --  0 = none, else 32 (SHA-256)/48 (384)
 
+      --  Epochs tying the prepared Write_GCM schedule to the currently
+      --  installed write traffic key (RFC 8446 4.6.3 / 5.3).
+      Write_GCM_Prepared : Boolean     := False;
+      Write_Key_Epoch    : Unsigned_64 := 0;
+      Write_GCM_Epoch    : Unsigned_64 := 0;
+
       --  RFC 8446 4.6.3 does not bound how often a peer may request a
       --  rekey, and each one costs a KDF plus key re-derivation. Counted
       --  so a peer cannot use KeyUpdate as a cheap asymmetric DoS, in the
       --  same shape as the warning-alert and empty-record flood caps.
-      Key_Updates_Recvd : Natural := 0;
+      Key_Updates_Recvd : Natural range 0 .. Max_Key_Updates := 0;
 
       --  RFC 8446 4.6.3: a peer's request_update obliges us to send a
       --  KeyUpdate "prior to sending its next Application Data record" --
@@ -3898,6 +3916,40 @@ private
           or else Sig_Scheme_In_List
                     (Scheme, Policy.Verify_Sig_Algos, Policy.Verify_Sig_Algo_Count));
 
+   --  Body-completed PQ auth policy check (scalar arguments only so mutations
+   --  to Session buffers/keys leave Policy_Invariant syntactically unchanged).
+   function PQ_Auth_Policy_Held
+     (Version             : TLS_Version;
+      Role                : TLS_Role;
+      PQ_Policy           : Post_Quantum_Policy;
+      Sig                 : Maybe_Sig_Scheme;
+      Local_PQ            : PQ_Auth_Level;
+      Peer_PQ             : PQ_Auth_Level;
+      Resumed_Client_Auth : Boolean) return Boolean;
+
+   procedure Lemma_PQ_Auth_Policy_Held
+     (Version             : TLS_Version;
+      Role                : TLS_Role;
+      PQ_Policy           : Post_Quantum_Policy;
+      Sig                 : Maybe_Sig_Scheme;
+      Local_PQ            : PQ_Auth_Level;
+      Peer_PQ             : PQ_Auth_Level;
+      Resumed_Client_Auth : Boolean)
+   with
+     Ghost,
+     Global => null,
+     Post   =>
+       PQ_Auth_Policy_Held
+         (Version, Role, PQ_Policy, Sig, Local_PQ, Peer_PQ, Resumed_Client_Auth)
+       = (Version /= TLS_1_3
+          or else PQ_Policy = PQ_Preferred
+          or else (Is_PQ_Sig_Scheme (Sig)
+                   and then (if Role = Role_Client
+                             then PQ_Auth_Satisfies_Policy (PQ_Policy, Peer_PQ)
+                             else PQ_Auth_Satisfies_Policy (PQ_Policy, Local_PQ)
+                               and then (if Resumed_Client_Auth
+                                         then PQ_Auth_Satisfies_Policy (PQ_Policy, Peer_PQ)))));
+
    --  Capture configured policy knobs onto Session at Configure time.
    procedure Init_Policy_Snapshot (S : in out Session; Cfg : Config)
    with
@@ -3919,7 +3971,11 @@ private
    with
      Post =>
        (if OK
-        then S.State = Connected and Auth_Invariant (S) and Policy_Invariant (S)
+        then
+          S.State = Connected
+          and Auth_Invariant (S)
+          and Policy_Invariant (S)
+          and Key_Invariant (S)
         else S.State = Error_State and Error_State_Scrubbed (S) and not Has_Plaintext (S));
 
    --  The one way into Error_State. Records Err, enters Error_State and
@@ -4002,54 +4058,223 @@ private
    function Same_Auth_State (A, B : Session) return Boolean
    is (A.Auth = B.Auth and then A.Negotiated_Sig_Scheme = B.Negotiated_Sig_Scheme);
 
+   --  Body-completed authentication invariant (scalar/auth args only so
+   --  mutations to IO/counter/App_Data/HC fields leave Auth_Invariant
+   --  syntactically unchanged without inlining into every child VC).
+   function Auth_Invariant_Held
+     (Role        : TLS_Role;
+      Auth        : Auth_Evidence;
+      Skip_Verify : Boolean;
+      Req_Client  : Boolean) return Boolean;
+
+   procedure Lemma_Auth_Invariant_Held
+     (Role        : TLS_Role;
+      Auth        : Auth_Evidence;
+      Skip_Verify : Boolean;
+      Req_Client  : Boolean)
+   with
+     Ghost,
+     Global => null,
+     Post   =>
+       Auth_Invariant_Held (Role, Auth, Skip_Verify, Req_Client)
+       = (Auth.Finished_Verified
+          and then
+            (if Role = Role_Client then
+               Auth.PSK_Resumed
+               or else (Auth.Cert_Verify_Valid
+                        and then (Auth.Cert_Chain_Verified or else Skip_Verify))
+             else
+               (if Req_Client then
+                  (Auth.PSK_Resumed and then Auth.Resumed_Client_Auth)
+                  or else (Auth.Client_Cert_Verify_OK
+                           and then (Auth.Client_Cert_Chain_Valid or else Skip_Verify)))
+               and then
+                 (if Auth.Client_Cert_Presented then
+                    Auth.Client_Cert_Verify_OK
+                    and then (Auth.Client_Cert_Chain_Valid or else Skip_Verify))));
+
    function Auth_Invariant (S : Session) return Boolean
-   is (S.Auth.Finished_Verified
-       and then
-         (if S.Role = Role_Client then
-            S.Auth.PSK_Resumed
-            or else (S.Auth.Cert_Verify_Valid
-                     and then (S.Auth.Cert_Chain_Verified or else S.Policy.Skip_Verify))
-          else
-            (if S.Policy.Require_Client_Cert then
-               (S.Auth.PSK_Resumed and then S.Auth.Resumed_Client_Auth)
-               or else (S.Auth.Client_Cert_Verify_OK
-                        and then (S.Auth.Client_Cert_Chain_Valid or else S.Policy.Skip_Verify)))
-            and then
-              (if S.Auth.Client_Cert_Presented then
-                 S.Auth.Client_Cert_Verify_OK
-                 and then (S.Auth.Client_Cert_Chain_Valid or else S.Policy.Skip_Verify))));
+   is (Auth_Invariant_Held
+         (S.Role, S.Auth, S.Policy.Skip_Verify, S.Policy.Require_Client_Cert));
+
+   --  Body-completed policy invariant (policy/negotiation fields only so
+   --  mutations to IO/counter/App_Data/HC/ticket fields leave Policy_Invariant
+   --  syntactically unchanged without inlining into every child VC).
+   function Policy_Invariant_Held
+     (Role                  : TLS_Role;
+      Version               : TLS_Version;
+      Suite                 : Supported_Suite;
+      Use_EMS               : Boolean;
+      Negotiated_Group      : Maybe_ECDHE_Group;
+      Negotiated_Sig_Scheme : Maybe_Sig_Scheme;
+      Local_PQ_Auth         : PQ_Auth_Level;
+      Peer_PQ_Auth          : PQ_Auth_Level;
+      PSK_Resumed           : Boolean;
+      Client_Cert_Presented : Boolean;
+      Client_Sig_Scheme     : Maybe_Sig_Scheme;
+      Resumed_Client_Auth   : Boolean;
+      Policy                : Policy_Snapshot) return Boolean;
+
+   procedure Lemma_Policy_Invariant_Held
+     (Role                  : TLS_Role;
+      Version               : TLS_Version;
+      Suite                 : Supported_Suite;
+      Use_EMS               : Boolean;
+      Negotiated_Group      : Maybe_ECDHE_Group;
+      Negotiated_Sig_Scheme : Maybe_Sig_Scheme;
+      Local_PQ_Auth         : PQ_Auth_Level;
+      Peer_PQ_Auth          : PQ_Auth_Level;
+      PSK_Resumed           : Boolean;
+      Client_Cert_Presented : Boolean;
+      Client_Sig_Scheme     : Maybe_Sig_Scheme;
+      Resumed_Client_Auth   : Boolean;
+      Policy                : Policy_Snapshot)
+   with
+     Ghost,
+     Global => null,
+     Post   =>
+       Policy_Invariant_Held
+         (Role, Version, Suite, Use_EMS, Negotiated_Group, Negotiated_Sig_Scheme,
+          Local_PQ_Auth, Peer_PQ_Auth, PSK_Resumed, Client_Cert_Presented,
+          Client_Sig_Scheme, Resumed_Client_Auth, Policy)
+       = (Version in TLS_1_2 | TLS_1_3
+          and then (if Policy.Versions = TLS_1_3_Only or else Policy.PQ_Policy /= PQ_Preferred
+                    then Version = TLS_1_3)
+          and then (if Policy.Versions = TLS_1_2_Only
+                    then Version = TLS_1_2)
+          and then Suite /= Suite_None
+          and then Suite_Allowed (Policy.Algorithms, Suite)
+          and then (if Version = TLS_1_3
+                    then Suite in TLS13_Suite
+                    else Suite in TLS12_Suite)
+          and then (if Version = TLS_1_2 and then Policy.Algorithms = FIPS
+                    then Use_EMS)
+          and then (if Version = TLS_1_3 or else not PSK_Resumed
+                    then Negotiated_Group /= Group_None
+                      and then Group_Allowed (Policy.Algorithms, Negotiated_Group)
+                      and then Group_Allowed_For_PQ (Policy.PQ_Policy, Negotiated_Group)
+                      and then (if not Policy.Offer_Post_Quantum
+                                then not Is_PQ_Group (Negotiated_Group)))
+          and then (if Role = Role_Client and then not PSK_Resumed
+                    then Negotiated_Sig_Scheme /= Scheme_None
+                      and then Sig_Scheme_Allowed_For_PQ (Policy.PQ_Policy, Negotiated_Sig_Scheme)
+                      and then Verify_Sig_Allowed (Negotiated_Sig_Scheme, Policy))
+          and then (if Role = Role_Server and then Client_Cert_Presented
+                    then Client_Sig_Scheme /= Scheme_None
+                      and then Sig_Scheme_Allowed_For_PQ (Policy.PQ_Policy, Client_Sig_Scheme)
+                      and then Verify_Sig_Allowed (Client_Sig_Scheme, Policy))
+          and then PQ_Auth_Policy_Held
+                     (Version,
+                      Role,
+                      Policy.PQ_Policy,
+                      Negotiated_Sig_Scheme,
+                      Local_PQ_Auth,
+                      Peer_PQ_Auth,
+                      Resumed_Client_Auth));
 
    function Policy_Invariant (S : Session) return Boolean
-   is (S.Version in TLS_1_2 | TLS_1_3
-       and then (if S.Policy.Versions = TLS_1_3_Only or else S.Policy.PQ_Policy /= PQ_Preferred
-                 then S.Version = TLS_1_3)
-       and then (if S.Policy.Versions = TLS_1_2_Only
-                 then S.Version = TLS_1_2)
-       and then S.Negotiated_Suite /= Suite_None
-       and then Suite_Allowed (S.Policy.Algorithms, S.Negotiated_Suite)
-       and then (if S.Version = TLS_1_3
-                 then S.Negotiated_Suite in TLS13_Suite
-                 else S.Negotiated_Suite in TLS12_Suite)
-       and then (if S.Version = TLS_1_2 and then S.Policy.Algorithms = FIPS
-                 then S.Use_EMS)
-       and then (if S.Version = TLS_1_3 or else not S.Auth.PSK_Resumed
-                 then S.Negotiated_Group /= Group_None
-                   and then Group_Allowed (S.Policy.Algorithms, S.Negotiated_Group)
-                   and then Group_Allowed_For_PQ (S.Policy.PQ_Policy, S.Negotiated_Group)
-                   and then (if not S.Policy.Offer_Post_Quantum
-                             then not Is_PQ_Group (S.Negotiated_Group)))
-       and then (if S.Role = Role_Client and then not S.Auth.PSK_Resumed
-                 then S.Negotiated_Sig_Scheme /= Scheme_None
-                   and then Sig_Scheme_Allowed_For_PQ (S.Policy.PQ_Policy, S.Negotiated_Sig_Scheme)
-                   and then Verify_Sig_Allowed (S.Negotiated_Sig_Scheme, S.Policy))
-       and then (if S.Role = Role_Server and then S.Auth.Client_Cert_Presented
-                 then S.Auth.Client_Sig_Scheme /= Scheme_None
-                   and then Sig_Scheme_Allowed_For_PQ (S.Policy.PQ_Policy, S.Auth.Client_Sig_Scheme)
-                   and then Verify_Sig_Allowed (S.Auth.Client_Sig_Scheme, S.Policy)));
+   is (Policy_Invariant_Held
+         (S.Role,
+          S.Version,
+          S.Negotiated_Suite,
+          S.Use_EMS,
+          S.Negotiated_Group,
+          S.Negotiated_Sig_Scheme,
+          S.Local_PQ_Auth,
+          S.Peer_PQ_Auth,
+          S.Auth.PSK_Resumed,
+          S.Auth.Client_Cert_Presented,
+          S.Auth.Client_Sig_Scheme,
+          S.Auth.Resumed_Client_Auth,
+          S.Policy));
+
+   function Session_Ticket_Well_Formed (T : Session_Ticket) return Boolean
+   is (not T.Valid
+       or else (T.Ticket_Len in 1 .. Max_Ticket_Len
+                and then T.PSK_Len in 32 | 48
+                and then Valid_Ticket_Lifetime (T.Lifetime)
+                and then T.Lifetime > 0))
+   with Ghost;
+
+   --  Internal AEAD suite corresponding to a negotiated TLS 1.2/1.3 suite.
+   function Internal_AEAD_Suite (S : Supported_Suite) return Supported_Suite
+   is (case S is
+         when Suite_AES_128_GCM_SHA256
+            | Suite_ECDHE_RSA_AES128_GCM_SHA256
+            | Suite_ECDHE_ECDSA_AES128_GCM_SHA256 => Suite_AES_128_GCM_SHA256,
+         when Suite_AES_256_GCM_SHA384
+            | Suite_ECDHE_RSA_AES256_GCM_SHA384
+            | Suite_ECDHE_ECDSA_AES256_GCM_SHA384 => Suite_AES_256_GCM_SHA384,
+         when Suite_CHACHA20_POLY1305_SHA256
+            | Suite_ECDHE_RSA_CHACHA20_SHA256
+            | Suite_ECDHE_ECDSA_CHACHA20_SHA256   => Suite_CHACHA20_POLY1305_SHA256,
+         when Suite_None                          => Suite_None);
+
+   function Expected_App_Secret_Len (V : TLS_Version; S : Supported_Suite) return N32
+   is (if V /= TLS_1_3 then 0
+       elsif S = Suite_AES_256_GCM_SHA384 then 48
+       elsif S in Suite_AES_128_GCM_SHA256 | Suite_CHACHA20_POLY1305_SHA256 then 32
+       else 0);
+
+   --  Body-completed key-separation & Write_GCM epoch predicate (scalar args
+   --  only so mutations to IO/counter/App_Data/HC fields leave Key_Invariant
+   --  syntactically unchanged across child units without inlining case/AES_GCM
+   --  theories into every VC).
+   function Key_Invariant_Held
+     (Role            : TLS_Role;
+      Version         : TLS_Version;
+      Suite           : Supported_Suite;
+      Client_Suite    : Supported_Suite;
+      Server_Suite    : Supported_Suite;
+      App_Secret_Len  : N32;
+      Key_Update_Pend : Boolean;
+      Write_GCM_Prep  : Boolean;
+      Write_Key_Epoch : Unsigned_64;
+      Write_GCM_Epoch : Unsigned_64) return Boolean;
+
+   procedure Lemma_Key_Invariant_Held
+     (Role            : TLS_Role;
+      Version         : TLS_Version;
+      Suite           : Supported_Suite;
+      Client_Suite    : Supported_Suite;
+      Server_Suite    : Supported_Suite;
+      App_Secret_Len  : N32;
+      Key_Update_Pend : Boolean;
+      Write_GCM_Prep  : Boolean;
+      Write_Key_Epoch : Unsigned_64;
+      Write_GCM_Epoch : Unsigned_64)
+   with
+     Ghost,
+     Post =>
+       Key_Invariant_Held
+         (Role, Version, Suite, Client_Suite, Server_Suite, App_Secret_Len,
+          Key_Update_Pend, Write_GCM_Prep, Write_Key_Epoch, Write_GCM_Epoch)
+       = (Client_Suite = Internal_AEAD_Suite (Suite)
+          and then Server_Suite = Internal_AEAD_Suite (Suite)
+          and then App_Secret_Len = Expected_App_Secret_Len (Version, Suite)
+          and then (if Version = TLS_1_2 then not Key_Update_Pend)
+          and then (if Write_GCM_Prep then
+                       Version = TLS_1_3
+                       and then Write_GCM_Epoch = Write_Key_Epoch
+                       and then (if Role = Role_Client then Client_Suite else Server_Suite)
+                                  in Suite_AES_128_GCM_SHA256 | Suite_AES_256_GCM_SHA384));
+
+   function Key_Invariant (S : Session) return Boolean
+   is (Key_Invariant_Held
+         (S.Role,
+          S.Version,
+          S.Negotiated_Suite,
+          S.Client_App.Suite,
+          S.Server_App.Suite,
+          S.App_Secret_Len,
+          S.Key_Update_Pending,
+          S.Write_GCM_Prepared,
+          S.Write_Key_Epoch,
+          S.Write_GCM_Epoch));
 
    function Session_Security_Invariant (S : Session) return Boolean
    is ((if S.State in Connected | Closing
-        then Auth_Invariant (S) and then Policy_Invariant (S))
+        then Auth_Invariant (S) and then Policy_Invariant (S) and then Key_Invariant (S))
        and then (if S.State = Error_State then not Has_Plaintext (S)));
 
    function App_Data_Len (S : Session) return N32

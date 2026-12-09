@@ -600,6 +600,387 @@ begin
       end if;
    end;
 
+   ---------------------------------------------------------------------------
+   --  10. Round 2 Family 1: TLS 1.3 server with Get_Time = null fails closed
+   --      on ticket issuance AND ticket resumption; client future-dated ticket
+   --      rejected; client scrubs S.Ticket after SH.
+   ---------------------------------------------------------------------------
+   declare
+      C_Cfg, S_Cfg : Config;
+      T_Valid      : Session_Ticket;
+   begin
+      C_Cfg.Versions := TLS_1_3_Only;
+      C_Cfg.Server_Name := To_Name ("localhost");
+      C_Cfg.Skip_Verify := True;
+      C_Cfg.Offer_Post_Quantum := False;
+      C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+      S_Cfg.Versions := TLS_1_3_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Offer_Post_Quantum := False;
+      S_Cfg.Get_Active_TEK := SPARKTLS.Ticket_Keys.Get_Active_TEK'Access;
+      S_Cfg.Get_TEK_By_Id  := SPARKTLS.Ticket_Keys.Get_TEK_By_Id'Access;
+      S_Cfg.Get_Time := null;  --  missing clock!
+
+      --  10a. Server with Get_Time = null issues NO TLS 1.3 NST
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         Check ("r2-F1: TLS 1.3 server with Get_Time=null connects but issues no ticket",
+                State (Cli) = Connected
+                and then State (Srv) = Connected
+                and then not SPARKTLS.Client.Has_Session_Ticket (Cli));
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+
+      --  Mint a valid ticket with clock enabled
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         if SPARKTLS.Client.Has_Session_Ticket (Cli) then
+            T_Valid := SPARKTLS.Client.Get_Session_Ticket (Cli);
+         end if;
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+      Check ("r2-F1 setup: valid TLS 1.3 ticket minted", T_Valid.Valid);
+
+      --  10b. Server with Get_Time = null declines PSK resumption + client
+      --       scrubs old S.Ticket after SH (so Has_Session_Ticket = False!)
+      if T_Valid.Valid then
+         S_Cfg.Get_Time := null;
+         C_Cfg.Resume_Ticket := T_Valid;
+         declare
+            Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+            Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+         begin
+            Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+            Check ("r2-F1: TLS 1.3 server with Get_Time=null declines resume & client scrubs S.Ticket",
+                   State (Cli) = Connected
+                   and then State (Srv) = Connected
+                   and then not SPARKTLS.Client.Was_Resumed (Cli)
+                   and then not SPARKTLS.Client.Has_Session_Ticket (Cli));
+            Drop (Cli, Test_Pool.Handshakes);
+            Drop (Srv, Test_Pool.Handshakes);
+         end;
+
+         --  10c. Client rejects future-dated ticket (Received_At > Now)
+         S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+         declare
+            T_Future : Session_Ticket := T_Valid;
+         begin
+            T_Future.Received_At := T_Valid.Received_At + 3600;
+            C_Cfg.Resume_Ticket := T_Future;
+            declare
+               Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+               Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+            begin
+               Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+               Check ("r2-F1: client refuses to resume future-dated ticket",
+                      State (Cli) = Connected
+                      and then not SPARKTLS.Client.Was_Resumed (Cli));
+               Drop (Cli, Test_Pool.Handshakes);
+               Drop (Srv, Test_Pool.Handshakes);
+            end;
+         end;
+      end if;
+   end;
+
+   ---------------------------------------------------------------------------
+   --  11. Round 2 Family 1: TLS 1.2 Was_Resumed + TLS12_Ticket_Lifetime = 0
+   ---------------------------------------------------------------------------
+   declare
+      C_Cfg, S_Cfg : Config;
+      T12          : Session_Ticket_12;
+   begin
+      C_Cfg.Versions := TLS_1_2_Only;
+      C_Cfg.Server_Name := To_Name ("localhost");
+      C_Cfg.Skip_Verify := True;
+      C_Cfg.Offer_Post_Quantum := False;
+      C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+      S_Cfg.Versions := TLS_1_2_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Offer_Post_Quantum := False;
+      S_Cfg.Get_Active_TEK := SPARKTLS.Ticket_Keys.Get_Active_TEK'Access;
+      S_Cfg.Get_TEK_By_Id  := SPARKTLS.Ticket_Keys.Get_TEK_By_Id'Access;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+      S_Cfg.TLS12_Ticket_Lifetime := 0;
+
+      --  11a. TLS12_Ticket_Lifetime = 0 disables TLS 1.2 ticket issuance
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         Check ("r2-F1: TLS12_Ticket_Lifetime=0 issues no TLS 1.2 ticket",
+                State (Cli) = Connected
+                and then not SPARKTLS.Client.Has_TLS12_Ticket (Cli));
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+
+      --  11b. TLS 1.2 ticket resume sets Was_Resumed = True on client
+      S_Cfg.TLS12_Ticket_Lifetime := 3600;
+      declare
+         Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      begin
+         Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+         if SPARKTLS.Client.Has_TLS12_Ticket (Cli) then
+            T12 := SPARKTLS.Client.Get_TLS12_Ticket (Cli);
+         end if;
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+      Check ("r2-F1 setup: valid TLS 1.2 ticket minted", T12.Valid);
+
+      if T12.Valid then
+         C_Cfg.TLS12_Resume_Ticket := T12;
+         declare
+            Cli : Client_Session := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+            Srv : Server_Session := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+         begin
+            Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+            Check ("r2-F1: TLS 1.2 abbreviated resume sets Client.Was_Resumed = True",
+                   State (Cli) = Connected
+                   and then State (Srv) = Connected
+                   and then SPARKTLS.Client.Was_Resumed (Cli));
+            Drop (Cli, Test_Pool.Handshakes);
+            Drop (Srv, Test_Pool.Handshakes);
+         end;
+      end if;
+   end;
+
+   ---------------------------------------------------------------------------
+   --  12. Round 2 Family 2: TLS 1.2 server Process_Connected_12 rejects
+   --      forged/unauthenticated Content_Handshake with Bad_Record_MAC
+   --      (instead of replying no_renegotiation and desyncing counters)
+   ---------------------------------------------------------------------------
+   declare
+      C_Cfg, S_Cfg : Config;
+      Cli          : Client_Session;
+      Srv          : Server_Session;
+      S_Out        : Byte_Seq (0 .. 65535);
+      S_N          : N32;
+      S_Act        : Action;
+      --  Unauthenticated forged TLS 1.2 Content_Handshake record (32 garbage bytes)
+      Forged_Body  : constant Byte_Seq (0 .. 31) := (0 => 16#01#, others => 16#55#);
+      Forged_Rec   : constant Byte_Seq := Wrap_TLS_Record (16#16#, Forged_Body);
+   begin
+      C_Cfg.Versions := TLS_1_2_Only;
+      C_Cfg.Skip_Verify := True;
+      C_Cfg.Offer_Post_Quantum := False;
+      C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+      S_Cfg.Versions := TLS_1_2_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Offer_Post_Quantum := False;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+      Cli := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+      Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+      Run_Handshake (Cli, Srv, Test_Pool.Handshakes);
+      Check ("r2-F2 setup: TLS 1.2 Connected",
+             State (Cli) = Connected and then State (Srv) = Connected);
+
+      Feed_All (Srv, Forged_Rec);
+      Step_Server (Srv, Test_Pool.Handshakes, S_Out, S_N, S_Act);
+      Check ("r2-F2: forged TLS 1.2 Content_Handshake rejected with Bad_Record_MAC",
+             State (Srv) = Error_State and then Last_Error (Srv) = Bad_Record_MAC);
+
+      Drop (Cli, Test_Pool.Handshakes);
+      Drop (Srv, Test_Pool.Handshakes);
+   end;
+
+   ---------------------------------------------------------------------------
+   --  13. Round 2 Family 3: TLS 1.3 server rejects CH2 Client_Random mutation
+   --      and Legacy_Session_ID mutation after HelloRetryRequest
+   ---------------------------------------------------------------------------
+   for Mut_Mode in 1 .. 2 loop
+      declare
+         C_Cfg, S_Cfg : Config;
+         Cli          : Client_Session;
+         Srv          : Server_Session;
+         C_Out, S_Out : Byte_Seq (0 .. 65535);
+         C_N, S_N     : N32;
+         C_Act, S_Act : Action;
+      begin
+         --  Client (FIPS) sends supported_groups=[P-256, P-384] and key_share=[P-256].
+         --  In CH1 on the wire, replace 0x0017 (P-256) with GREASE 0x0A0A so Server
+         --  must emit HRR(P-384), which Client accepts to emit genuine CH2(P-384).
+         C_Cfg.Versions := TLS_1_3_Only;
+         C_Cfg.Skip_Verify := True;
+         C_Cfg.Offer_Post_Quantum := False;
+         C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+         S_Cfg.Versions := TLS_1_3_Only;
+         S_Cfg.Local := Id'Unchecked_Access;
+         S_Cfg.Offer_Post_Quantum := False;
+         S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+         Cli := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+         Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+
+         --  CH1 -> rewrite P-256 (00 17) in supported_groups & key_share to 0A 0A
+         Step_Client (Cli, Test_Pool.Handshakes, C_Out, C_N, C_Act);
+         for I in N32 range 45 .. C_N - 6 loop
+            --  supported_groups extension: 00 0A 00 06 00 04 00 17 00 18
+            if C_Out (I) = 16#00# and then C_Out (I + 1) = 16#0A#
+              and then C_Out (I + 2) = 16#00# and then C_Out (I + 3) = 16#06#
+              and then C_Out (I + 6) = 16#00# and then C_Out (I + 7) = 16#17#
+            then
+               C_Out (I + 6) := 16#0A#;
+               C_Out (I + 7) := 16#0A#;
+            end if;
+            --  key_share extension: 00 33 <ext_len> <ks_len> 00 17 00 41 ...
+            if C_Out (I) = 16#00# and then C_Out (I + 1) = 16#33#
+              and then C_Out (I + 6) = 16#00# and then C_Out (I + 7) = 16#17#
+            then
+               C_Out (I + 6) := 16#0A#;
+               C_Out (I + 7) := 16#0A#;
+            end if;
+         end loop;
+         Feed_All (Srv, C_Out (0 .. C_N - 1));
+         Step_Server (Srv, Test_Pool.Handshakes, S_Out, S_N, S_Act);
+         Feed_All (Cli, S_Out (0 .. S_N - 1));
+         Step_Client (Cli, Test_Pool.Handshakes, C_Out, C_N, C_Act);
+
+         --  Locate CH2 handshake record (skip optional leading 6-byte CCS record)
+         declare
+            Off : N32 := 0;
+         begin
+            while Off + 5 <= C_N and then C_Out (Off) = 16#14# loop
+               Off := Off + 5 + N32 (C_Out (Off + 3)) * 256 + N32 (C_Out (Off + 4));
+            end loop;
+            Check ((if Mut_Mode = 1 then "r2-F3 HRR random setup: CH2 found"
+                    else "r2-F3 HRR session_id setup: CH2 found"),
+                   Off + 5 + 4 + 2 + 32 + 1 <= C_N
+                   and then C_Out (Off) = 16#16#
+                   and then C_Out (Off + 5) = 16#01#);
+            if Off + 5 + 4 + 2 + 32 + 1 <= C_N and then C_Out (Off) = 16#16# then
+               if Mut_Mode = 1 then
+                  --  Flip byte 0 of CH2 client_random (rec_hdr=5, hs_hdr=4, ver=2)
+                  C_Out (Off + 11) := C_Out (Off + 11) xor 16#FF#;
+               else
+                  --  Flip byte 0 of CH2 legacy_session_id (after random=32, sid_len=1)
+                  if C_Out (Off + 43) > 0 and then Off + 44 < C_N then
+                     C_Out (Off + 44) := C_Out (Off + 44) xor 16#FF#;
+                  end if;
+               end if;
+               Feed_All (Srv, C_Out (0 .. C_N - 1));
+               Step_Server (Srv, Test_Pool.Handshakes, S_Out, S_N, S_Act);
+               if Mut_Mode = 1 then
+                  Check ("r2-F3: HRR CH2 Client_Random mutation rejected (Illegal_Parameter)",
+                         State (Srv) = Error_State
+                         and then Last_Error (Srv) = Illegal_Parameter);
+               else
+                  Check ("r2-F3: HRR CH2 Legacy_Session_ID mutation rejected (Illegal_Parameter)",
+                         State (Srv) = Error_State
+                         and then Last_Error (Srv) = Illegal_Parameter);
+               end if;
+            end if;
+         end;
+
+         Drop (Cli, Test_Pool.Handshakes);
+         Drop (Srv, Test_Pool.Handshakes);
+      end;
+   end loop;
+
+   ---------------------------------------------------------------------------
+   --  14. Round 2 Family 3: TLS 1.2 client rejects pre-ServerHello CCS
+   ---------------------------------------------------------------------------
+   declare
+      C_Cfg, S_Cfg : Config;
+      Cli          : Client_Session;
+      Srv          : Server_Session;
+      C_Out, S_Out : Byte_Seq (0 .. 65535);
+      C_N, S_N     : N32;
+      C_Act, S_Act : Action;
+      CCS_Rec      : constant Byte_Seq := Wrap_TLS_Record (16#14#, Byte_Seq'(0 => 16#01#));
+   begin
+      C_Cfg.Versions := TLS_1_2_Only;
+      C_Cfg.Skip_Verify := True;
+      C_Cfg.Offer_Post_Quantum := False;
+      C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+      S_Cfg.Versions := TLS_1_2_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Offer_Post_Quantum := False;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+      Cli := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+      Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+
+      Step_Client (Cli, Test_Pool.Handshakes, C_Out, C_N, C_Act);
+      Feed_All (Srv, C_Out (0 .. C_N - 1));
+      Step_Server (Srv, Test_Pool.Handshakes, S_Out, S_N, S_Act);
+
+      --  Inject a plaintext CCS BEFORE the ServerHello record
+      Feed_All (Cli, CCS_Rec);
+      Feed_All (Cli, S_Out (0 .. S_N - 1));
+      Step_Client (Cli, Test_Pool.Handshakes, C_Out, C_N, C_Act);
+      Check ("r2-F3: TLS 1.2 client rejects pre-ServerHello CCS (Unexpected_Message)",
+             State (Cli) = Error_State and then Last_Error (Cli) = Unexpected_Message);
+
+      Drop (Cli, Test_Pool.Handshakes);
+      Drop (Srv, Test_Pool.Handshakes);
+   end;
+
+   ---------------------------------------------------------------------------
+   --  15. Round 2 Family 3: TLS 1.2 client rejects unsolicited NewSessionTicket
+   ---------------------------------------------------------------------------
+   declare
+      C_Cfg, S_Cfg : Config;
+      Cli          : Client_Session;
+      Srv          : Server_Session;
+      C_Out, S_Out : Byte_Seq (0 .. 65535);
+      C_N, S_N     : N32;
+      C_Act, S_Act : Action;
+      --  Well-formed NewSessionTicket (type=0x04, len=10, lifetime=60, ticket_len=4, ticket=ABCD)
+      NST_Msg      : constant Byte_Seq (0 .. 13) :=
+        (16#04#, 16#00#, 16#00#, 16#0A#,
+         16#00#, 16#00#, 16#00#, 16#3C#,
+         16#00#, 16#04#, 16#41#, 16#42#, 16#43#, 16#44#);
+      NST_Rec      : constant Byte_Seq := Wrap_TLS_Record (16#16#, NST_Msg);
+   begin
+      C_Cfg.Versions := TLS_1_2_Only;
+      C_Cfg.Skip_Verify := True;
+      C_Cfg.Offer_Post_Quantum := False;
+      C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+      --  Server has NO TEK -> does NOT advertise session_ticket in SH
+      S_Cfg.Versions := TLS_1_2_Only;
+      S_Cfg.Local := Id'Unchecked_Access;
+      S_Cfg.Offer_Post_Quantum := False;
+      S_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+
+      Cli := SPARKTLS.Client.Configure (C_Cfg, Test_Pool.Handshakes);
+      Srv := SPARKTLS.Server.Configure (S_Cfg, Test_Pool.Handshakes);
+
+      --  Flight 1: CH -> Server flight (SH..SHD) -> Client flight (CKE+CCS+Fin)
+      Step_Client (Cli, Test_Pool.Handshakes, C_Out, C_N, C_Act);
+      Feed_All (Srv, C_Out (0 .. C_N - 1));
+      Step_Server (Srv, Test_Pool.Handshakes, S_Out, S_N, S_Act);
+      Feed_All (Cli, S_Out (0 .. S_N - 1));
+      Step_Client (Cli, Test_Pool.Handshakes, C_Out, C_N, C_Act);
+      --  Client is now waiting for Server CCS (Wait_Server_CCS, Server_Will_Issue=False).
+      --  Inject unsolicited NewSessionTicket!
+      Feed_All (Cli, NST_Rec);
+      Step_Client (Cli, Test_Pool.Handshakes, C_Out, C_N, C_Act);
+      Check ("r2-F3: TLS 1.2 client rejects unsolicited NewSessionTicket (Unexpected_Message)",
+             State (Cli) = Error_State and then Last_Error (Cli) = Unexpected_Message);
+
+      Drop (Cli, Test_Pool.Handshakes);
+      Drop (Srv, Test_Pool.Handshakes);
+   end;
+
    Put_Line ("  test_security_invariants:" & Total'Image & " total,"
              & Pass'Image & " passed," & Fail'Image & " failed");
    if Fail > 0 then

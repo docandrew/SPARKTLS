@@ -110,7 +110,6 @@ is
    with
      Pre  =>
        Role (S) = Role_Client
-       and not Write_Limit_Reached (S)
        and Session_Security_Invariant (S),
      Post =>
        (if State (S)'Old in Connected | Closing

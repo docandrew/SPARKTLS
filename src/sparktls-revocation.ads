@@ -95,6 +95,32 @@ is
                     else Index < Int_Count and then Ints (Index).Present));
 
    ----------------------------------------------------------------------------
+   --  Time helpers (public for tests)
+   ----------------------------------------------------------------------------
+
+   --  Seconds since 1970-01-01T00:00:00Z; 0 for dates before that or
+   --  with out-of-range fields.
+   function To_Seconds (T : X509.Date_Time) return Interfaces.Unsigned_64
+   with Post => Interfaces."<=" (To_Seconds'Result, 300_000_000_000);
+
+   --  True when Now lies in [From - Skew, Upper + Skew] (Upper ignored
+   --  when Has_Until is False). Rejects invalid/zero dates and inverted
+   --  intervals (From > Upper).
+   function In_Window
+     (Now       : X509.Date_Time;
+      From      : X509.Date_Time;
+      Has_Until : Boolean;
+      Upper     : X509.Date_Time;
+      Skew      : Natural) return Boolean
+   with Post =>
+     (if In_Window'Result then
+        Interfaces.">" (To_Seconds (Now), 0)
+        and then Interfaces.">" (To_Seconds (From), 0)
+        and then (if Has_Until then
+                    Interfaces.">" (To_Seconds (Upper), 0)
+                    and then Interfaces."<=" (To_Seconds (From), To_Seconds (Upper))));
+
+   ----------------------------------------------------------------------------
    --  Stapled OCSP
    ----------------------------------------------------------------------------
 
@@ -109,7 +135,9 @@ is
       Skew_Seconds : in     Natural;
       Result       :    out Revocation_Result;
       Require_PQ   : in     Boolean := False;
-      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred)
+      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred;
+      Min_RSA_Bits : in     Natural := 2048;
+      CRLs         : in     CRL_Store_Access := null)
    with Pre => Leaf_DER'First = 0
                and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
                and X509.Spans_Valid (Leaf, Leaf_DER'Last)
@@ -126,9 +154,10 @@ is
    ----------------------------------------------------------------------------
 
    --  Check one parsed CRL. Rev_Insufficient when the CRL is not the
-   --  issuer's (name / AKID mismatch), stale, a delta or indirect CRL,
-   --  reason-partitioned, or scoped by issuingDistributionPoint to
-   --  certificates of the other kind (CA vs end-entity).
+   --  issuer's (name / AKID mismatch), stale, lacks nextUpdate, is a delta
+   --  or indirect CRL, reason-partitioned, or scoped by
+   --  issuingDistributionPoint to certificates of the other kind (CA vs
+   --  end-entity).
    procedure Check_CRL
      (Leaf_DER     : in     X509.Byte_Seq;
       Leaf         : in     X509.Certificate;
@@ -140,28 +169,35 @@ is
       Skew_Seconds : in     Natural;
       Result       :    out Revocation_Result;
       Require_PQ   : in     Boolean := False;
-      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred)
-   with Pre => Leaf_DER'First = 0
-               and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
-               and X509.Spans_Valid (Leaf, Leaf_DER'Last)
-               and Issuer_DER'First = 0
-               and Issuer_DER'Last < X509.N32 (Max_Cert_DER)
-               and X509.Spans_Valid (Issuer, Issuer_DER'Last)
-               and CRL_DER'First = 0
-               and CRL_DER'Last < X509.N32 (Max_Evidence_Bytes)
-               and X509.CRL.Is_Valid (CRL)
-               and X509.CRL.Spans_Valid (CRL, CRL_DER'Last)
-               and Skew_Seconds <= 86_400;
+      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred;
+      Min_RSA_Bits : in     Natural := 2048)
+   with Pre  => Leaf_DER'First = 0
+                and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
+                and X509.Spans_Valid (Leaf, Leaf_DER'Last)
+                and Issuer_DER'First = 0
+                and Issuer_DER'Last < X509.N32 (Max_Cert_DER)
+                and X509.Spans_Valid (Issuer, Issuer_DER'Last)
+                and CRL_DER'First = 0
+                and CRL_DER'Last < X509.N32 (Max_Evidence_Bytes)
+                and X509.CRL.Is_Valid (CRL)
+                and X509.CRL.Spans_Valid (CRL, CRL_DER'Last)
+                and Skew_Seconds <= 86_400,
+        Post => (if Result in Rev_Ok | Rev_Revoked then
+                   X509.CRL.Has_Next_Update (CRL)
+                   and then In_Window (Now, X509.CRL.This_Update (CRL),
+                                       X509.CRL.Has_Next_Update (CRL),
+                                       X509.CRL.Next_Update (CRL), Skew_Seconds));
 
-   --  Run Check_CRL over a store: the first CRL that belongs to the
-   --  issuer decides. Rev_Insufficient when none does.
+   --  Run Check_CRL over a store: scans all CRLs so that any revoking CRL
+   --  overrides a non-revoking CRL for the same issuer. Rev_Insufficient
+   --  when no CRL decides.
    --
    --  RFC 5280 6.3.3 (f): a CRL need not be signed by the key that signed
    --  the certificate -- a CA may sign CRLs with a rollover key or a
    --  dedicated CRL-signing key carried in a self-issued certificate.
    --  When the leaf's issuer certificate does not verify a CRL, every
-   --  pool certificate is tried as the CRL signer; one is accepted only
-   --  if Check_CRL reaches a verdict with it AND that certificate
+   --  pool and root certificate is tried as the CRL signer; one is accepted
+   --  only if Check_CRL reaches a verdict with it AND that certificate
    --  validates to the same trust anchors as an RFC 5280 path in its own
    --  right (PKITS 4.4.19, 4.5.1/4/6, 4.6.15/17).
    procedure Check_CRLs
@@ -178,7 +214,8 @@ is
       Skew_Seconds : in     Natural;
       Result       :    out Revocation_Result;
       Require_PQ   : in     Boolean := False;
-      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred)
+      PQ_Policy    : in     Post_Quantum_Policy := PQ_Preferred;
+      Min_RSA_Bits : in     Natural := 2048)
    with Pre => Leaf_DER'First = 0
                and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
                and X509.Spans_Valid (Leaf, Leaf_DER'Last)
@@ -234,39 +271,34 @@ is
       Use_Validated_Chain : in     Boolean := False;
       Validated_Anchor    : in     Natural := 0;
       Validated_Ints      : in     Validated_Int_Path := (others => 0);
-      Validated_Int_Len   : in     Natural := 0)
-   with Pre => Leaf_DER'First = 0
-               and then Leaf_DER'Last < X509.N32 (Max_Cert_DER)
-               and then X509.Spans_Valid (Leaf, Leaf_DER'Last)
-               and then Int_Count <= Max_Pool_Size
-               and then Root_Count <= Max_Root_Pool_Size
-               and then Stapled'First = 0
-               and then Stapled'Last = Max_OCSP_Response - 1
-               and then Stapled_Len <= Max_OCSP_Response
-               and then Skew_Seconds <= 86_400
-               and then (if Use_Validated_Chain then
-                           Validated_Anchor < Root_Count
-                           and then Roots (Validated_Anchor).Present
-                           and then Validated_Int_Len <= Max_Validated_Chain_Ints
-                           and then (for all K in 0 .. Validated_Int_Len - 1 =>
-                                       Validated_Ints (K) < Int_Count
-                                       and then Ints (Validated_Ints (K)).Present));
-
-   ----------------------------------------------------------------------------
-   --  Time helpers (public for tests)
-   ----------------------------------------------------------------------------
-
-   --  Seconds since 1970-01-01T00:00:00Z; 0 for dates before that or
-   --  with out-of-range fields.
-   function To_Seconds (T : X509.Date_Time) return Interfaces.Unsigned_64;
-
-   --  True when Now lies in [From - Skew, Upper + Skew] (Upper ignored
-   --  when Has_Until is False).
-   function In_Window
-     (Now       : X509.Date_Time;
-      From      : X509.Date_Time;
-      Has_Until : Boolean;
-      Upper     : X509.Date_Time;
-      Skew      : Natural) return Boolean;
+      Validated_Int_Len   : in     Natural := 0;
+      Min_RSA_Bits        : in     Natural := 2048)
+   with Pre  => Leaf_DER'First = 0
+                and then Leaf_DER'Last < X509.N32 (Max_Cert_DER)
+                and then X509.Spans_Valid (Leaf, Leaf_DER'Last)
+                and then Int_Count <= Max_Pool_Size
+                and then Root_Count <= Max_Root_Pool_Size
+                and then Stapled'First = 0
+                and then Stapled'Last = Max_OCSP_Response - 1
+                and then Stapled_Len <= Max_OCSP_Response
+                and then Skew_Seconds <= 86_400
+                and then (if Use_Validated_Chain then
+                            Validated_Anchor < Root_Count
+                            and then Roots (Validated_Anchor).Present
+                            and then Validated_Int_Len <= Max_Validated_Chain_Ints
+                            and then (for all K in 0 .. Validated_Int_Len - 1 =>
+                                        Validated_Ints (K) < Int_Count
+                                        and then Ints (Validated_Ints (K)).Present)),
+        Post => (if Policy = Ignore then Verdict = Proceed)
+                and then (if Policy = Hard_Fail
+                            and then not Staple_Asked
+                            and then CRLs = null
+                          then Verdict = Fail_No_Evidence)
+                and then (if Policy /= Ignore
+                            and then Staple_Asked
+                            and then X509.Must_Staple (Leaf)
+                            and then not Stapled_Too_Big
+                            and then Stapled_Len = 0
+                          then Verdict = Fail_Bad_Status);
 
 end SPARKTLS.Revocation;

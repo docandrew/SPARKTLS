@@ -19,7 +19,12 @@ is
        S.Version = TLS_1_3
        and then S.State = Wait_Server_Hello
        and then SPARKTLS_Reassembly.Used (D.Reasm) = 0,
-     Post => Session_Security_Invariant (S);
+     Post =>
+       S.Version = TLS_1_3
+       and then S.State not in Connected | Closing
+       and then (if S.State = Error_State then not Has_Plaintext (S))
+       and then Session_Security_Invariant (S)
+       and then (if S.State /= Error_State then not S.Ticket.Valid);
 
    --  Step the TLS 1.3 handshake after ServerHello.
    procedure Advance_Handshake_13
@@ -43,7 +48,8 @@ is
        and then Warning_Alerts_Bounded_RFC_8446_6_1 (S)
        and then Empty_Records_Bounded_RFC_8446_5_2 (S)
        and then Auth_Invariant (S)
-       and then Policy_Invariant (S),
+       and then Policy_Invariant (S)
+       and then Key_Invariant (S),
      Post =>
        Session_Security_Invariant (S)
        and then (if S.State = Error_State then Result /= Plaintext_Ready);

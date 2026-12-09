@@ -199,6 +199,7 @@ is
        S.State = S.State'Old
        and then Auth_Invariant (S) = Auth_Invariant (S)'Old
        and then Policy_Invariant (S) = Policy_Invariant (S)'Old
+       and then Key_Invariant (S) = Key_Invariant (S)'Old
        and then Has_Plaintext (S) = Has_Plaintext (S)'Old
    is
    begin
@@ -383,8 +384,6 @@ is
          if S.State = Connected then
             S.Peer_Cert_Valid :=
               Pool.Slots (Slot).Peer_Leaf.Present or else S.Auth.Resumed_Client_Auth;
-            S.Local_PQ_Auth := S.HC.Local_PQ_Auth;
-            S.Peer_PQ_Auth := S.HC.Peer_PQ_Auth;
             Release_Finished_Slot (S, Pool, Slot);
          elsif S.State = Error_State then
             Release_Error_Slot (S, Pool, Slot);
@@ -1516,7 +1515,8 @@ is
       pragma Assert
         (S.State = Connected
          and then Auth_Invariant (S)
-         and then Policy_Invariant (S));
+         and then Policy_Invariant (S)
+         and then Key_Invariant (S));
       --  RFC 8446 6.1: our one close_notify is out; the write side is now
       --  closed and a later call finds Closing and sends nothing.
       Set_State (S, Closing);

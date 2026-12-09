@@ -8,7 +8,8 @@
 --
 --  Plaintext layout (packed by Encrypt_Ticket):
 --    [ secret (48) | secret_len (1) | suite (2) | created_at_u64 (8)
---    | flags (1) | age_add_u32 (4) | sni_hash (32) | sid_len (1) | sid (0..32) ]
+--    | flags (1) | age_add_u32 (4) | sni_hash (32) | peer_sig_scheme (2)
+--    | pq_info (1) | sid_len (1) | sid (0..32) ]
 --    flags byte: bit0 = client_auth, bit1 = extended_master_secret,
 --                bit2 = kind (0 = TLS 1.2, 1 = TLS 1.3),
 --                bit3 = across_names (ticket may resume under another SNI).
@@ -57,7 +58,7 @@ is
    subtype Bytes_4 is Byte_Seq (0 .. 3);
 
    --  Maximum on-wire ticket length:
-   --    4 (key_id) + 12 (nonce) + 129 (plaintext max) + 16 (tag) = 161
+   --    4 (key_id) + 12 (nonce) + 132 (plaintext max) + 16 (tag) = 164
    --  Round up to give callers a roomy buffer.
    Max_Ticket_Wire_Len : constant := 256;
 
@@ -108,7 +109,8 @@ is
        Ticket'First = 0
        and then Ticket'Last >= Max_Ticket_Wire_Len - 1
        and then Plain.SID_Len in 0 .. 32
-       and then Plain.Secret_Len in 32 | 48,
+       and then Plain.Secret_Len in 32 | 48
+       and then (if Plain.Kind = Kind_TLS12 then Plain.Secret_Len = 48),
      Post => Ticket_Len in 1 .. Max_Ticket_Wire_Len;
 
    --  Decrypt a wire-format ticket. Looks up the Key_ID against
@@ -154,6 +156,16 @@ is
        and then Ticket'Last < N32'Last
        and then TEK'First = 0
        and then TEK'Length = 32,
-     Post => (if Status then Plain.Kind = Expect_Kind and then Plain.Secret_Len in 32 | 48);
+     Post =>
+       (if Status then
+          Plain.Kind = Expect_Kind
+          and then Plain.Secret_Len in 32 | 48
+          and then (if Expect_Kind = Kind_TLS12 then Plain.Secret_Len = 48)
+          and then Plain.SID_Len in 0 .. 32
+          and then Max_Age > 0
+          and then Now > 0
+          and then Plain.Created_At > 0
+          and then Plain.Created_At <= Now
+          and then Now - Plain.Created_At <= Unsigned_64 (Max_Age));
 
 end SPARKTLS.Tickets;

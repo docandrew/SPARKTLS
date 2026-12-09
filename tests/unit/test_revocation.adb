@@ -308,6 +308,15 @@ procedure Test_Revocation is
       Check ("window: skew rescues start", In_Window ((2026, 9, 8, 23, 58, 0), (2026, 9, 9, 0, 0, 0), True, (2026, 9, 16, 0, 0, 0), 300));
       Check ("window: after end", not In_Window (Future, (2026, 9, 9, 0, 0, 0), True, (2026, 9, 16, 0, 0, 0), 300));
       Check ("window: no end", In_Window (Future, (2026, 9, 9, 0, 0, 0), False, (2026, 9, 16, 0, 0, 0), 0));
+      --  Round 2 F2: invalid/zero dates and inverted windows must be rejected
+      Check ("window: zero Now rejected",
+             not In_Window ((1970, 1, 1, 0, 0, 0), (2026, 9, 9, 0, 0, 0), False, (2026, 9, 16, 0, 0, 0), 0));
+      Check ("window: zero From rejected",
+             not In_Window ((2026, 9, 10, 0, 0, 0), (1970, 1, 1, 0, 0, 0), False, (2026, 9, 16, 0, 0, 0), 0));
+      Check ("window: zero Upper rejected",
+             not In_Window ((2026, 9, 10, 0, 0, 0), (2026, 9, 9, 0, 0, 0), True, (1970, 1, 1, 0, 0, 0), 0));
+      Check ("window: inverted From > Upper rejected",
+             not In_Window ((2026, 9, 10, 0, 0, 0), (2026, 9, 16, 0, 0, 0), True, (2026, 9, 9, 0, 0, 0), 86_400));
    end Time_Cases;
 
 begin
@@ -381,5 +390,110 @@ begin
    Eval_Case ("eval: root-issued good leaf, Hard_Fail",    Hard_Fail, "good.der",    "", "crl.der", "", Proceed);
    Eval_Case ("eval: root-issued revoked leaf, Soft_Fail", Soft_Fail, "revoked.der", "", "crl.der", "", Fail_Revoked);
 
+   --  Round 2 F3: multi-CRL precedence — Rev_Revoked MUST override earlier Rev_Ok
+   Store_Case ("r2-F3: store [crl_empty, crl], revoked leaf => Rev_Revoked",
+               "revoked.der", "crl_empty.der", "crl.der", Rev_Revoked);
+   Store_Case ("r2-F3: store [crl, crl_empty], revoked leaf => Rev_Revoked",
+               "revoked.der", "crl.der", "crl_empty.der", Rev_Revoked);
+
+   --  Round 2 F4, F8, F12: Evaluate & RSA floor regressions
+   declare
+      CA_DER    : constant X509.Byte_Seq := Load ("ca.der");
+      Good_DER  : constant X509.Byte_Seq := Load ("good.der");
+      Rev_DER   : constant X509.Byte_Seq := Load ("revoked.der");
+      Staple_D  : constant X509.Byte_Seq := Load ("staple.der");
+      OCSP_Good : constant X509.Byte_Seq := Load ("ocsp_good_ca.der");
+      OCSP_Rev  : constant X509.Byte_Seq := Load ("ocsp_revoked_ca.der");
+      OCSP_Del  : constant X509.Byte_Seq := Load ("ocsp_good_delegated.der");
+      CRL_D     : X509.Byte_Seq := Load ("crl.der");
+      CA_C, Good_C, Rev_C, Staple_C : X509.Certificate;
+      CRL_V     : X509.CRL.CRL_View;
+      OK1, OK2, OK3, OK4, OK5 : Boolean;
+      Roots     : SPARKTLS.Root_Pool := (others => <>);
+      No_Ints   : constant SPARKTLS.Cert_Pool := (others => <>);
+      Stap_Buf  : X509.Byte_Seq (0 .. SPARKTLS.Max_OCSP_Response - 1) := (others => 0);
+      R         : Revocation_Result;
+      V         : Decision;
+   begin
+      X509.Parse (CA_DER, CA_C, OK1);
+      X509.Parse (Good_DER, Good_C, OK2);
+      X509.Parse (Rev_DER, Rev_C, OK3);
+      X509.Parse (Staple_D, Staple_C, OK4);
+      X509.CRL.Parse (CRL_D, CRL_V, OK5);
+      Check ("r2 setup fixtures parse", OK1 and OK2 and OK3 and OK4 and OK5);
+
+      Roots (0).DER (0 .. CA_DER'Last) := CA_DER;
+      Roots (0).DER_Len := CA_DER'Length;
+      Roots (0).Cert := CA_C;
+      Roots (0).Present := True;
+
+      --  F8: weak RSA key floor enforced on CRL signer and delegated OCSP signer
+      Check_CRL (Good_DER, Good_C, CA_DER, CA_C, CRL_D, CRL_V, Now, Skew, R,
+                 Min_RSA_Bits => 4096);
+      Check ("r2-F8: Check_CRL rejects RSA-2048 issuer when Min_RSA_Bits = 4096",
+             R = Rev_Malformed);
+      Check_Stapled_OCSP (Good_DER, Good_C, CA_DER, CA_C, OCSP_Del, Now, True, Skew, R,
+                          Min_RSA_Bits => 4096);
+      Check ("r2-F8: Check_Stapled_OCSP rejects RSA-2048 delegate when Min_RSA_Bits = 4096",
+             R = Rev_Malformed);
+
+      --  F12: Staple_Asked = False ignores unsolicited staple (both Soft_Fail and Hard_Fail)
+      Stap_Buf (0 .. OCSP_Rev'Last) := OCSP_Rev;
+      Evaluate
+        (Policy => Soft_Fail, Staple_Asked => False, Allow_SHA1 => True,
+         Skew_Seconds => Skew, CRLs => null, Now => Now,
+         Leaf_DER => Rev_DER, Leaf => Rev_C,
+         Ints => No_Ints, Int_Count => 0, Roots => Roots, Root_Count => 1,
+         Stapled => Stap_Buf, Stapled_Len => OCSP_Rev'Length,
+         Stapled_Too_Big => False, Verdict => V);
+      Check ("r2-F12: unsolicited staple ignored under Soft_Fail", V = Proceed);
+
+      Stap_Buf := (others => 0);
+      Stap_Buf (0 .. OCSP_Good'Last) := OCSP_Good;
+      Evaluate
+        (Policy => Hard_Fail, Staple_Asked => False, Allow_SHA1 => True,
+         Skew_Seconds => Skew, CRLs => null, Now => Now,
+         Leaf_DER => Good_DER, Leaf => Good_C,
+         Ints => No_Ints, Int_Count => 0, Roots => Roots, Root_Count => 1,
+         Stapled => Stap_Buf, Stapled_Len => OCSP_Good'Length,
+         Stapled_Too_Big => False, Verdict => V);
+      Check ("r2-F12: unsolicited Good staple ignored under Hard_Fail => Fail_No_Evidence",
+             V = Fail_No_Evidence);
+
+      --  Must-Staple without staple => Fail_Bad_Status
+      Evaluate
+        (Policy => Soft_Fail, Staple_Asked => True, Allow_SHA1 => True,
+         Skew_Seconds => Skew, CRLs => null, Now => Now,
+         Leaf_DER => Staple_D, Leaf => Staple_C,
+         Ints => No_Ints, Int_Count => 0, Roots => Roots, Root_Count => 1,
+         Stapled => Stap_Buf, Stapled_Len => 0,
+         Stapled_Too_Big => False, Verdict => V);
+      Check ("r2-Post: Must_Staple with empty staple => Fail_Bad_Status",
+             V = Fail_Bad_Status);
+
+      --  F4: CRL store is STILL checked for the leaf even when OCSP staple is Good
+      declare
+         Bad_CRL : X509.Byte_Seq := CRL_D;
+         Store   : aliased SPARKTLS.CRL_Store;
+         Add_OK  : Boolean;
+      begin
+         Bad_CRL (Bad_CRL'Last) := Bad_CRL (Bad_CRL'Last) xor 16#01#;
+         Add_CRL (Store, new X509.Byte_Seq'(Bad_CRL), Add_OK);
+         Check ("r2-F4 setup: tampered CRL parses into store", Add_OK);
+         Evaluate
+           (Policy => Soft_Fail, Staple_Asked => True, Allow_SHA1 => True,
+            Skew_Seconds => Skew, CRLs => Store'Unchecked_Access, Now => Now,
+            Leaf_DER => Good_DER, Leaf => Good_C,
+            Ints => No_Ints, Int_Count => 0, Roots => Roots, Root_Count => 1,
+            Stapled => Stap_Buf, Stapled_Len => OCSP_Good'Length,
+            Stapled_Too_Big => False, Verdict => V);
+         Check ("r2-F4: local CRL store still evaluated when OCSP staple is Good",
+                V = Fail_No_Evidence);
+      end;
+   end;
+
    Put_Line ("Revocation:" & Pass'Image & " passed," & Fail'Image & " failed");
+   if Fail > 0 then
+      raise Program_Error;
+   end if;
 end Test_Revocation;

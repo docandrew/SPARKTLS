@@ -112,14 +112,6 @@ is
    with
      Pre  =>
        Role (S) = Role_Server
-       --  EXECUTABLE nonce-space fact (the #2302 doctrine: a Pre
-       --  the caller cannot check is unenforceable). Covers the
-       --  arithmetic backstop on both versions and the 2**23 cap
-       --  on TLS 1.2, version-gated inside -- the old ghost _12
-       --  conjunct would wrongly reject a TLS 1.3 session sitting
-       --  at the cap awaiting rotation, now that the counter is
-       --  the shared channel counter.
-       and not Write_Limit_Reached (S)
        and Session_Security_Invariant (S),
      --  RFC 8446 6.1: from Connected or Closing, Close_Notify leaves the
      --  session Closing. Documented rather than stated as a Post: the

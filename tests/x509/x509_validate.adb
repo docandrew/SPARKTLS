@@ -388,6 +388,7 @@ procedure X509_Validate is
          Stapled         => No_Staple,
          Stapled_Len     => 0,
          Stapled_Too_Big => False,
+         Min_RSA_Bits    => Natural (Min_RSA),
          Verdict         => V);
       if Verbose then
          Ada.Text_IO.Put_Line
