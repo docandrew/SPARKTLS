@@ -1,35 +1,44 @@
 with SPARKNaCl.Hashing.SHA384;
-with SPARKTLSCrypto.HMAC384;
-use SPARKTLSCrypto;
 
 package body SPARKTLS.Key_Schedule
   with SPARK_Mode => On
 is
-   --  Helper: convert string to byte sequence
-   function To_Byte_Seq (S : String) return Byte_Seq
-   with
-     Pre => S'Length > 0 and S'Length <= 255,
-     Post => To_Byte_Seq'Result'First = 0 and To_Byte_Seq'Result'Length = S'Length
-   is
-      Result : Byte_Seq (0 .. N32 (S'Length) - 1) := (others => 0);
-   begin
-      for I in S'Range loop
-         Result (N32 (I - S'First)) := Byte (Character'Pos (S (I)));
-      end loop;
-      return Result;
-   end To_Byte_Seq;
+   --  Anti-DSE scrub helpers for intermediate secret buffers on the stack.
+   procedure Scrub_OKM (Buf : out OKM_Seq)
+   with No_Inline, Global => null, Post => (for all I in Buf'Range => Buf (I) = 0);
 
-   --  Helper: 2-byte big-endian encoding
-   function TS16 (U : Interfaces.Unsigned_16) return Byte_Seq
-   with Post => TS16'Result'First = 0 and TS16'Result'Length = 2
-   is
-      use Interfaces;
-      X : Byte_Seq (0 .. 1) := (others => 0);
+   procedure Scrub_OKM (Buf : out OKM_Seq) is
    begin
-      X (0) := Byte (U / 256);
-      X (1) := Byte (U mod 256);
-      return X;
-   end TS16;
+      Buf := (others => 0);
+      pragma Inspection_Point (Buf);
+   end Scrub_OKM;
+
+   procedure Scrub_OKM384 (Buf : out HKDF384.OKM384_Seq)
+   with No_Inline, Global => null, Post => (for all I in Buf'Range => Buf (I) = 0);
+
+   procedure Scrub_OKM384 (Buf : out HKDF384.OKM384_Seq) is
+   begin
+      Buf := (others => 0);
+      pragma Inspection_Point (Buf);
+   end Scrub_OKM384;
+
+   procedure Scrub_Digest (Buf : out Digest)
+   with No_Inline, Global => null, Post => (for all I in Buf'Range => Buf (I) = 0);
+
+   procedure Scrub_Digest (Buf : out Digest) is
+   begin
+      Buf := (others => 0);
+      pragma Inspection_Point (Buf);
+   end Scrub_Digest;
+
+   procedure Scrub_Digest_384 (Buf : out Digest_384)
+   with No_Inline, Global => null, Post => (for all I in Buf'Range => Buf (I) = 0);
+
+   procedure Scrub_Digest_384 (Buf : out Digest_384) is
+   begin
+      Buf := (others => 0);
+      pragma Inspection_Point (Buf);
+   end Scrub_Digest_384;
 
    procedure Expand_Label
      (OKM : out OKM_Seq; PRK : in Digest; Label : in String; Context : in Byte_Seq)
@@ -69,10 +78,16 @@ is
       end if;
 
       SPARKTLSCrypto.HKDF.Expand (OKM, PRK, HKDF_Label);
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Sanitize (HKDF_Label);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Expand_Label;
 
    procedure Derive_Early_Secret (Early : out Digest; PSK : in Bytes_32) is
-      One_Zero : Byte_Seq (0 .. 0) := (others => 0);
+      One_Zero : constant Byte_Seq (0 .. 0) := (others => 0);
    begin
       SPARKTLSCrypto.HKDF.Extract (PRK => Early, IKM => PSK, Salt => One_Zero);
    end Derive_Early_Secret;
@@ -80,13 +95,20 @@ is
    procedure Derive_Handshake_Secret
      (HS_Secret : out Digest; Shared : in Byte_Seq; Early_Secret : in Digest)
    is
-      Empty      : Byte_Seq (1 .. 0) := (others => 0);
+      Empty      : constant Byte_Seq (1 .. 0) := (others => 0);
       Empty_Hash : Digest;
       Derived    : OKM_Seq (0 .. 31);
    begin
       Hash (Empty_Hash, Empty);
-      Expand_Label (OKM => Derived, PRK => Early_Secret, Label => "derived", Context => Empty_Hash);
+      Expand_Label
+        (OKM => Derived, PRK => Early_Secret, Label => Label_Derived, Context => Empty_Hash);
       SPARKTLSCrypto.HKDF.Extract (PRK => HS_Secret, IKM => Shared, Salt => Byte_Seq (Derived));
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Scrub_OKM (Derived);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Derive_Handshake_Secret;
 
    procedure Derive_HS_Traffic_Secrets
@@ -96,27 +118,40 @@ is
       Hello_Hash       : in Digest) is
    begin
       Expand_Label
-        (OKM => Client_HS_Secret, PRK => HS_Secret, Label => "c hs traffic", Context => Hello_Hash);
+        (OKM     => Client_HS_Secret,
+         PRK     => HS_Secret,
+         Label   => Label_Client_HS_Traffic,
+         Context => Hello_Hash);
       Expand_Label
-        (OKM => Server_HS_Secret, PRK => HS_Secret, Label => "s hs traffic", Context => Hello_Hash);
+        (OKM     => Server_HS_Secret,
+         PRK     => HS_Secret,
+         Label   => Label_Server_HS_Traffic,
+         Context => Hello_Hash);
    end Derive_HS_Traffic_Secrets;
 
    procedure Derive_Traffic_Key_IV (Key : out OKM_Seq; IV : out OKM_Seq; Secret : in Byte_Seq) is
-      Empty : Byte_Seq (1 .. 0) := (others => 0);
+      Empty : constant Byte_Seq (1 .. 0) := (others => 0);
    begin
-      Expand_Label (OKM => Key, PRK => Digest (Secret), Label => "key", Context => Empty);
-      Expand_Label (OKM => IV, PRK => Digest (Secret), Label => "iv", Context => Empty);
+      Expand_Label (OKM => Key, PRK => Digest (Secret), Label => Label_Key, Context => Empty);
+      Expand_Label (OKM => IV, PRK => Digest (Secret), Label => Label_IV, Context => Empty);
    end Derive_Traffic_Key_IV;
 
    procedure Derive_Master_Secret (Master : out Digest; HS_Secret : in Digest) is
-      Empty      : Byte_Seq (1 .. 0) := (others => 0);
+      Empty      : constant Byte_Seq (1 .. 0) := (others => 0);
       Empty_Hash : Digest;
       Derived    : OKM_Seq (0 .. 31);
-      All_Zeroes : Bytes_32 := (others => 0);
+      All_Zeroes : constant Bytes_32 := (others => 0);
    begin
       Hash (Empty_Hash, Empty);
-      Expand_Label (OKM => Derived, PRK => HS_Secret, Label => "derived", Context => Empty_Hash);
+      Expand_Label
+        (OKM => Derived, PRK => HS_Secret, Label => Label_Derived, Context => Empty_Hash);
       SPARKTLSCrypto.HKDF.Extract (PRK => Master, IKM => All_Zeroes, Salt => Byte_Seq (Derived));
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Scrub_OKM (Derived);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Derive_Master_Secret;
 
    procedure Derive_App_Traffic_Secrets
@@ -128,66 +163,93 @@ is
       Expand_Label
         (OKM     => Client_App_Secret,
          PRK     => Master,
-         Label   => "c ap traffic",
+         Label   => Label_Client_App_Traffic,
          Context => Transcript_Hash);
       Expand_Label
         (OKM     => Server_App_Secret,
          PRK     => Master,
-         Label   => "s ap traffic",
+         Label   => Label_Server_App_Traffic,
          Context => Transcript_Hash);
    end Derive_App_Traffic_Secrets;
 
    procedure Derive_Finished_Key (Finished_Key : out OKM_Seq; Base_Secret : in Byte_Seq) is
-      Empty : Byte_Seq (1 .. 0) := (others => 0);
+      Empty : constant Byte_Seq (1 .. 0) := (others => 0);
    begin
       Expand_Label
-        (OKM => Finished_Key, PRK => Digest (Base_Secret), Label => "finished", Context => Empty);
+        (OKM     => Finished_Key,
+         PRK     => Digest (Base_Secret),
+         Label   => Label_Finished,
+         Context => Empty);
    end Derive_Finished_Key;
 
    procedure Derive_Resumption_Master_Secret
      (Res_Master : out OKM_Seq; Master : in Digest; Transcript_Hash : in Digest) is
    begin
       Expand_Label
-        (OKM => Res_Master, PRK => Master, Label => "res master", Context => Transcript_Hash);
+        (OKM     => Res_Master,
+         PRK     => Master,
+         Label   => Label_Res_Master,
+         Context => Transcript_Hash);
    end Derive_Resumption_Master_Secret;
 
    procedure Derive_Exporter_Master_Secret
      (Exporter_Master : out OKM_Seq; Master : in Digest; Transcript_Hash : in Digest) is
    begin
       Expand_Label
-        (OKM => Exporter_Master, PRK => Master, Label => "exp master", Context => Transcript_Hash);
+        (OKM     => Exporter_Master,
+         PRK     => Master,
+         Label   => Label_Exp_Master,
+         Context => Transcript_Hash);
    end Derive_Exporter_Master_Secret;
 
    procedure Export_Keying_Material
      (Output : out OKM_Seq; Exporter_Master : in Byte_Seq; Label : in String; Context : in Byte_Seq)
    is
-      Empty        : Byte_Seq (1 .. 0) := (others => 0);
+      Empty        : constant Byte_Seq (1 .. 0) := (others => 0);
       Empty_Hash   : Digest;
       Context_Hash : Digest;
       Derived      : OKM_Seq (0 .. 31);
+      Derived_PRK  : Digest;
    begin
       Hash (Empty_Hash, Empty);
       Hash (Context_Hash, Context);
       Expand_Label
         (OKM => Derived, PRK => Digest (Exporter_Master), Label => Label, Context => Empty_Hash);
+      for I in Derived_PRK'Range loop
+         Derived_PRK (I) := Derived (I);
+      end loop;
       Expand_Label
-        (OKM => Output, PRK => Digest (Derived), Label => "exporter", Context => Context_Hash);
+        (OKM => Output, PRK => Derived_PRK, Label => Label_Exporter, Context => Context_Hash);
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Scrub_OKM (Derived);
+      Scrub_Digest (Derived_PRK);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Export_Keying_Material;
 
    procedure Derive_PSK (PSK : out OKM_Seq; Res_Master : in Byte_Seq; Nonce : in Byte_Seq) is
    begin
       Expand_Label
-        (OKM => PSK, PRK => Digest (Res_Master), Label => "resumption", Context => Nonce);
+        (OKM => PSK, PRK => Digest (Res_Master), Label => Label_Resumption, Context => Nonce);
    end Derive_PSK;
 
    procedure Derive_Binder_Key (Binder_Key : out OKM_Seq; PSK : in Bytes_32) is
       Early      : Digest;
-      Empty      : Byte_Seq (1 .. 0) := (others => 0);
+      Empty      : constant Byte_Seq (1 .. 0) := (others => 0);
       Empty_Hash : Digest;
    begin
       Derive_Early_Secret (Early, PSK);
       SPARKTLSCrypto.Hashing.SHA256.Hash (Empty_Hash, Empty);
-      Expand_Label (OKM => Binder_Key, PRK => Early, Label => "res binder", Context => Empty_Hash);
+      Expand_Label
+        (OKM => Binder_Key, PRK => Early, Label => Label_Res_Binder, Context => Empty_Hash);
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Scrub_Digest (Early);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Derive_Binder_Key;
 
    ----------------------------------------------------------------------------
@@ -228,10 +290,16 @@ is
       end if;
 
       HKDF384.Expand (OKM, PRK, HKDF_Label);
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Sanitize (HKDF_Label);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Expand_Label_384;
 
    procedure Derive_Early_Secret_384 (Early : out Digest_384; PSK : in Bytes_48) is
-      One_Zero : Byte_Seq (0 .. 0) := (others => 0);
+      One_Zero : constant Byte_Seq (0 .. 0) := (others => 0);
    begin
       HKDF384.Extract (Early, PSK, One_Zero);
    end Derive_Early_Secret_384;
@@ -239,14 +307,20 @@ is
    procedure Derive_Handshake_Secret_384
      (HS_Secret : out Digest_384; Shared : in Byte_Seq; Early_Secret : in Digest_384)
    is
-      Empty      : Byte_Seq (1 .. 0) := (others => 0);
+      Empty      : constant Byte_Seq (1 .. 0) := (others => 0);
       Empty_Hash : Digest_384;
       Derived    : HKDF384.OKM384_Seq (0 .. 47);
    begin
       SPARKNaCl.Hashing.SHA384.Hash (Empty_Hash, Empty);
       Expand_Label_384
-        (OKM => Derived, PRK => Early_Secret, Label => "derived", Context => Empty_Hash);
+        (OKM => Derived, PRK => Early_Secret, Label => Label_Derived, Context => Empty_Hash);
       HKDF384.Extract (HS_Secret, Shared, Byte_Seq (Derived));
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Scrub_OKM384 (Derived);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Derive_Handshake_Secret_384;
 
    procedure Derive_HS_Traffic_Secrets_384
@@ -256,30 +330,44 @@ is
       Hello_Hash       : in Digest_384) is
    begin
       Expand_Label_384
-        (OKM => Client_HS_Secret, PRK => HS_Secret, Label => "c hs traffic", Context => Hello_Hash);
+        (OKM     => Client_HS_Secret,
+         PRK     => HS_Secret,
+         Label   => Label_Client_HS_Traffic,
+         Context => Hello_Hash);
       Expand_Label_384
-        (OKM => Server_HS_Secret, PRK => HS_Secret, Label => "s hs traffic", Context => Hello_Hash);
+        (OKM     => Server_HS_Secret,
+         PRK     => HS_Secret,
+         Label   => Label_Server_HS_Traffic,
+         Context => Hello_Hash);
    end Derive_HS_Traffic_Secrets_384;
 
    procedure Derive_Traffic_Key_IV_256
      (Key : out HKDF384.OKM384_Seq; IV : out HKDF384.OKM384_Seq; Secret : in Byte_Seq)
    is
-      Empty : Byte_Seq (1 .. 0) := (others => 0);
+      Empty : constant Byte_Seq (1 .. 0) := (others => 0);
    begin
-      Expand_Label_384 (OKM => Key, PRK => Digest_384 (Secret), Label => "key", Context => Empty);
-      Expand_Label_384 (OKM => IV, PRK => Digest_384 (Secret), Label => "iv", Context => Empty);
+      Expand_Label_384
+        (OKM => Key, PRK => Digest_384 (Secret), Label => Label_Key, Context => Empty);
+      Expand_Label_384
+        (OKM => IV, PRK => Digest_384 (Secret), Label => Label_IV, Context => Empty);
    end Derive_Traffic_Key_IV_256;
 
    procedure Derive_Master_Secret_384 (Master : out Digest_384; HS_Secret : in Digest_384) is
-      Empty      : Byte_Seq (1 .. 0) := (others => 0);
+      Empty      : constant Byte_Seq (1 .. 0) := (others => 0);
       Empty_Hash : Digest_384;
       Derived    : HKDF384.OKM384_Seq (0 .. 47);
-      All_Zeroes : Bytes_48 := (others => 0);
+      All_Zeroes : constant Bytes_48 := (others => 0);
    begin
       SPARKNaCl.Hashing.SHA384.Hash (Empty_Hash, Empty);
       Expand_Label_384
-        (OKM => Derived, PRK => HS_Secret, Label => "derived", Context => Empty_Hash);
+        (OKM => Derived, PRK => HS_Secret, Label => Label_Derived, Context => Empty_Hash);
       HKDF384.Extract (Master, All_Zeroes, Byte_Seq (Derived));
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Scrub_OKM384 (Derived);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Derive_Master_Secret_384;
 
    procedure Derive_App_Traffic_Secrets_384
@@ -291,24 +379,24 @@ is
       Expand_Label_384
         (OKM     => Client_App_Secret,
          PRK     => Master,
-         Label   => "c ap traffic",
+         Label   => Label_Client_App_Traffic,
          Context => Transcript_Hash);
       Expand_Label_384
         (OKM     => Server_App_Secret,
          PRK     => Master,
-         Label   => "s ap traffic",
+         Label   => Label_Server_App_Traffic,
          Context => Transcript_Hash);
    end Derive_App_Traffic_Secrets_384;
 
    procedure Derive_Finished_Key_384
      (Finished_Key : out HKDF384.OKM384_Seq; Base_Secret : in Byte_Seq)
    is
-      Empty : Byte_Seq (1 .. 0) := (others => 0);
+      Empty : constant Byte_Seq (1 .. 0) := (others => 0);
    begin
       Expand_Label_384
         (OKM     => Finished_Key,
          PRK     => Digest_384 (Base_Secret),
-         Label   => "finished",
+         Label   => Label_Finished,
          Context => Empty);
    end Derive_Finished_Key_384;
 
@@ -317,7 +405,10 @@ is
    is
    begin
       Expand_Label_384
-        (OKM => Res_Master, PRK => Master, Label => "res master", Context => Transcript_Hash);
+        (OKM     => Res_Master,
+         PRK     => Master,
+         Label   => Label_Res_Master,
+         Context => Transcript_Hash);
    end Derive_Resumption_Master_Secret_384;
 
    procedure Derive_Exporter_Master_Secret_384
@@ -326,7 +417,10 @@ is
       Transcript_Hash : in Digest_384) is
    begin
       Expand_Label_384
-        (OKM => Exporter_Master, PRK => Master, Label => "exp master", Context => Transcript_Hash);
+        (OKM     => Exporter_Master,
+         PRK     => Master,
+         Label   => Label_Exp_Master,
+         Context => Transcript_Hash);
    end Derive_Exporter_Master_Secret_384;
 
    procedure Export_Keying_Material_384
@@ -335,10 +429,11 @@ is
       Label           : in String;
       Context         : in Byte_Seq)
    is
-      Empty        : Byte_Seq (1 .. 0) := (others => 0);
+      Empty        : constant Byte_Seq (1 .. 0) := (others => 0);
       Empty_Hash   : Digest_384;
       Context_Hash : Digest_384;
       Derived      : HKDF384.OKM384_Seq (0 .. 47);
+      Derived_PRK  : Digest_384;
    begin
       SPARKNaCl.Hashing.SHA384.Hash (Empty_Hash, Empty);
       SPARKNaCl.Hashing.SHA384.Hash (Context_Hash, Context);
@@ -347,26 +442,42 @@ is
          PRK     => Digest_384 (Exporter_Master),
          Label   => Label,
          Context => Empty_Hash);
+      for I in Derived_PRK'Range loop
+         Derived_PRK (I) := Derived (I);
+      end loop;
       Expand_Label_384
-        (OKM => Output, PRK => Digest_384 (Derived), Label => "exporter", Context => Context_Hash);
+        (OKM => Output, PRK => Derived_PRK, Label => Label_Exporter, Context => Context_Hash);
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Scrub_OKM384 (Derived);
+      Scrub_Digest_384 (Derived_PRK);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Export_Keying_Material_384;
 
    procedure Derive_PSK_384
      (PSK : out HKDF384.OKM384_Seq; Res_Master : in Byte_Seq; Nonce : in Byte_Seq) is
    begin
       Expand_Label_384
-        (OKM => PSK, PRK => Digest_384 (Res_Master), Label => "resumption", Context => Nonce);
+        (OKM => PSK, PRK => Digest_384 (Res_Master), Label => Label_Resumption, Context => Nonce);
    end Derive_PSK_384;
 
    procedure Derive_Binder_Key_384 (Binder_Key : out HKDF384.OKM384_Seq; PSK : in Bytes_48) is
       Early      : Digest_384;
-      Empty      : Byte_Seq (1 .. 0) := (others => 0);
+      Empty      : constant Byte_Seq (1 .. 0) := (others => 0);
       Empty_Hash : Digest_384;
    begin
       Derive_Early_Secret_384 (Early, PSK);
       SPARKNaCl.Hashing.SHA384.Hash (Empty_Hash, Empty);
       Expand_Label_384
-        (OKM => Binder_Key, PRK => Early, Label => "res binder", Context => Empty_Hash);
+        (OKM => Binder_Key, PRK => Early, Label => Label_Res_Binder, Context => Empty_Hash);
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Scrub_Digest_384 (Early);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Derive_Binder_Key_384;
 
 end SPARKTLS.Key_Schedule;

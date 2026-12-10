@@ -1406,6 +1406,41 @@ is
                      and then X509.Is_Post_Quantum_Algorithm
                                 (X509.Sig_Algorithm (Id.Ints (I).Cert)))));
 
+   --  Exact bit length of a leading-zero-stripped big-endian top octet.
+   function Top_Byte_Bits (B : Byte) return Natural
+   is (if B >= 16#80# then 8
+       elsif B >= 16#40# then 7
+       elsif B >= 16#20# then 6
+       elsif B >= 16#10# then 5
+       elsif B >= 16#08# then 4
+       elsif B >= 16#04# then 3
+       elsif B >= 16#02# then 2
+       elsif B >= 16#01# then 1
+       else 0);
+
+   --  Modulus bit length of a local RSA identity (0 when no RSA key is loaded).
+   function Identity_RSA_Bits (Id : Identity) return Natural
+   is (if Id.RSA_Mod_Len = 0 then 0
+       else (Natural (Id.RSA_Mod_Len) - 1) * 8 + Top_Byte_Bits (Id.RSA_Modulus (0)));
+
+   --  Effective minimum RSA key strength: FIPS 186-5 enforces a 2048-bit floor
+   --  regardless of a lower Min_RSA_Bits setting.
+   function Effective_Min_RSA_Bits
+     (Algorithms : FIPS_Mode; Min_RSA_Bits : Natural) return Natural
+   is (if Algorithms = FIPS and then Min_RSA_Bits < 2048 then 2048 else Min_RSA_Bits);
+
+   --  True when Id's local key meets the configured RSA bit-length floor.
+   function Identity_Key_Allowed
+     (Id : Identity; Algorithms : FIPS_Mode; Min_RSA_Bits : Natural) return Boolean
+   is (not Id.Has_Identity
+       or else Id.Sign_Algo /= Sign_RSA_PSS
+       or else Identity_RSA_Bits (Id) >= Effective_Min_RSA_Bits (Algorithms, Min_RSA_Bits));
+
+   --  True when Id can actually sign (either carries a private key or an
+   --  external signing callback is installed).
+   function Identity_Can_Sign (Id : Identity; Sign : Sign_Fn) return Boolean
+   is (not Id.Has_Identity or else Id.Has_Private_Key or else Sign /= null);
+
    subtype Valid_Identity_Access is Identity_Access
    with Dynamic_Predicate => Identity_Valid (Valid_Identity_Access.all);
 
@@ -2473,7 +2508,11 @@ is
    --  mismatched suite would collapse the PSK to all-zeros while skipping
    --  certificate verification. Exposed so the decision is unit-testable.
    function Suite_Hash_Len (S : Supported_Suite) return Hash_Length
-   is (if S = Suite_AES_256_GCM_SHA384 then 48 else 32)
+   is (if S in Suite_AES_256_GCM_SHA384
+               | Suite_ECDHE_RSA_AES256_GCM_SHA384
+               | Suite_ECDHE_ECDSA_AES256_GCM_SHA384
+       then 48
+       else 32)
    with Post => Suite_Hash_Len'Result in 32 | 48;
 
    type Handshake_Context is record

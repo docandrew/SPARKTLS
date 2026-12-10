@@ -2,11 +2,11 @@
 # Benchmark SPARKTLS handshake throughput vs OpenSSL
 #
 # Measures:
-#   1. Handshakes/sec: OpenSSL client → SPARKTLS server
-#   2. Handshakes/sec: OpenSSL client → OpenSSL server (baseline)
-#   3. x509 certificate validation throughput
+#   1. Handshakes/sec (X25519MLKEM768 PQ hybrid): SPARKTLS vs OpenSSL
+#   2. Handshakes/sec (X25519 classical):         SPARKTLS vs OpenSSL
+#   3. x509 certificate validation throughput:    SPARKTLS vs OpenSSL
 #
-# Prerequisites: openssl, tls_test_server binary, x509_validate binary
+# Prerequisites: openssl, tls_bench_server binary, x509_validate binary
 set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -40,13 +40,13 @@ if [ "${BENCH_NO_REBUILD:-0}" != "1" ]; then
     ( cd "$REPO" && alr exec -- gprbuild -P tests/x509/x509_validate.gpr -j0 ) \
         >> /tmp/bench_build.log 2>&1 || true
 fi
-SPARKTLS_SERVER="$REPO/bin/examples/tls_blocking_server"
+SPARKTLS_SERVER="$REPO/bin/examples/tls_bench_server"
 X509_VALIDATE="$REPO/bin/tests/x509_validate"
 CERT="$REPO/tests/certs/server.crt"
 KEY="$REPO/tests/certs/server.key"
 PORT_SPARK=8443
 PORT_OSSL=8444
-DURATION=10
+DURATION="${DURATION:-10}"
 
 # Generate test certs if needed
 if [ ! -f "$CERT" ]; then
@@ -57,60 +57,109 @@ if [ ! -f "$CERT" ]; then
     echo "Generated test certs"
 fi
 
+BENCH_TMP="$(mktemp -d)"
+cleanup() {
+    kill "${SPARK_PID:-}" 2>/dev/null || true
+    kill "${OSSL_PID:-}"  2>/dev/null || true
+    rm -rf "$BENCH_TMP" "${CHAIN_DIR:-}"
+}
+trap cleanup EXIT
+
+make_group_cnf() {
+    local group="$1" out="$2"
+    cat > "$out" <<EOF
+openssl_conf = openssl_init
+[openssl_init]
+ssl_conf = ssl_sect
+[ssl_sect]
+system_default = system_default_sect
+[system_default_sect]
+Groups = ${group}
+EOF
+}
+
+run_handshake_group() {
+    local label="$1" group="$2"
+    local cnf="$BENCH_TMP/openssl_${group}.cnf"
+    make_group_cnf "$group" "$cnf"
+
+    echo "--- Handshakes (${label}, ${DURATION}s each) ---"
+
+    local sp_conns="" sp_secs="" os_conns="" os_secs=""
+
+    if [ -f "$SPARKTLS_SERVER" ]; then
+        # Single-threaded epoll server matching openssl s_server (no per-connection
+        # thread/stack creation). --non-fips enables standalone X25519 alongside PQ.
+        "$SPARKTLS_SERVER" "$CERT" "$KEY" "$PORT_SPARK" --non-fips >/dev/null 2>&1 &
+        SPARK_PID=$!
+        sleep 0.5
+
+        if kill -0 "$SPARK_PID" 2>/dev/null; then
+            local res
+            res=$(OPENSSL_CONF="$cnf" openssl s_time -connect "localhost:$PORT_SPARK" \
+                -new -time "$DURATION" 2>&1 || true)
+            echo "  SPARKTLS:"
+            echo "$res" | tail -3 | sed 's/^/    /'
+            sp_conns=$(echo "$res" | awk '/real seconds/ {print $1}')
+            sp_secs=$(echo "$res"  | awk '/real seconds/ {print $4}')
+            kill "$SPARK_PID" 2>/dev/null || true
+            wait "$SPARK_PID" 2>/dev/null || true
+            SPARK_PID=""
+        else
+            echo "  SPARKTLS server failed to start"
+        fi
+    else
+        echo "  SPARKTLS server not found: $SPARKTLS_SERVER"
+        echo "  Build with: cd examples && alr build"
+    fi
+
+    openssl s_server -key "$KEY" -cert "$CERT" -accept "$PORT_OSSL" \
+        -tls1_3 -groups "$group" -quiet -naccept 100000 &>/dev/null &
+    OSSL_PID=$!
+    sleep 0.5
+
+    if kill -0 "$OSSL_PID" 2>/dev/null; then
+        local res
+        res=$(OPENSSL_CONF="$cnf" openssl s_time -connect "localhost:$PORT_OSSL" \
+            -new -time "$DURATION" 2>&1 || true)
+        echo "  OpenSSL:"
+        echo "$res" | tail -3 | sed 's/^/    /'
+        os_conns=$(echo "$res" | awk '/real seconds/ {print $1}')
+        os_secs=$(echo "$res"  | awk '/real seconds/ {print $4}')
+        kill "$OSSL_PID" 2>/dev/null || true
+        wait "$OSSL_PID" 2>/dev/null || true
+        OSSL_PID=""
+    else
+        echo "  OpenSSL server failed to start (group ${group} unsupported by this OpenSSL?)"
+    fi
+
+    if [ -n "$sp_conns" ] && [ -n "$os_conns" ] && [ "${os_conns:-0}" -gt 0 ]; then
+        awk -v lbl="$label" -v sc="$sp_conns" -v ss="${sp_secs:-$DURATION}" \
+            -v oc="$os_conns" -v os="${os_secs:-$DURATION}" \
+            'BEGIN {
+                sr = sc / ss; orate = oc / os;
+                printf "  => %-28s SPARKTLS %7.0f/s vs OpenSSL %7.0f/s (%.2fx)\n", lbl, sr, orate, sr / orate;
+            }'
+    fi
+    echo ""
+    sleep 0.3
+}
+
 echo "============================================"
 echo "  SPARKTLS Handshake Benchmark"
 echo "============================================"
 echo ""
 
-# -----------------------------------------------------------
-# Test 1: OpenSSL s_time → SPARKTLS server
-# -----------------------------------------------------------
-echo "--- Test 1: OpenSSL client → SPARKTLS server ---"
-
-# Start SPARKTLS server in background
-if [ -f "$SPARKTLS_SERVER" ]; then
-    # Blocking server accepts connections in a loop on port 8443
-    $SPARKTLS_SERVER "$CERT" "$KEY" &
-    SPARK_PID=$!
-    sleep 1
-
-    if kill -0 $SPARK_PID 2>/dev/null; then
-        RESULT=$(openssl s_time -connect localhost:$PORT_SPARK \
-            -new -time $DURATION 2>&1 || true)
-        echo "$RESULT" | tail -4
-        kill $SPARK_PID 2>/dev/null || true
-        wait $SPARK_PID 2>/dev/null || true
-    else
-        echo "  SPARKTLS server failed to start"
-    fi
+# Test 1: Post-quantum hybrid TLS 1.3 (X25519MLKEM768)
+if openssl list -kem-algorithms 2>/dev/null | grep -qi "ML-KEM-768"; then
+    run_handshake_group "X25519MLKEM768 (PQ hybrid)" "X25519MLKEM768"
 else
-    echo "  SPARKTLS server not found: $SPARKTLS_SERVER"
-    echo "  Build with: cd examples && alr build"
+    echo "--- Handshakes (X25519MLKEM768): SKIPPED (host OpenSSL lacks ML-KEM-768) ---"
+    echo ""
 fi
 
-echo ""
-
-# -----------------------------------------------------------
-# Test 2: OpenSSL s_time → OpenSSL s_server (baseline)
-# -----------------------------------------------------------
-echo "--- Test 2: OpenSSL client → OpenSSL server (baseline) ---"
-
-openssl s_server -key "$KEY" -cert "$CERT" -accept $PORT_OSSL \
-    -tls1_3 -quiet -naccept 100000 &>/dev/null &
-OSSL_PID=$!
-sleep 1
-
-if kill -0 $OSSL_PID 2>/dev/null; then
-    RESULT=$(openssl s_time -connect localhost:$PORT_OSSL \
-        -new -time $DURATION 2>&1 || true)
-    echo "$RESULT" | tail -4
-    kill $OSSL_PID 2>/dev/null || true
-    wait $OSSL_PID 2>/dev/null || true
-else
-    echo "  OpenSSL server failed to start"
-fi
-
-echo ""
+# Test 2: Classical TLS 1.3 (X25519)
+run_handshake_group "X25519 (classical)" "X25519"
 
 # -----------------------------------------------------------
 # Test 3: x509 certificate validation throughput
@@ -136,7 +185,6 @@ echo "--- Test 3: x509 certificate validation throughput ---"
 
 X509_ITERS="${X509_ITERS:-5000}"
 CHAIN_DIR="$(mktemp -d)"
-trap 'rm -rf "$CHAIN_DIR"' EXIT
 
 # CA
 openssl genpkey -algorithm ED25519 -out "$CHAIN_DIR/ca.key" 2>/dev/null

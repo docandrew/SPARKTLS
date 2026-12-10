@@ -32,7 +32,11 @@ is
    function Verify_Cert_Signature
      (Cert_DER : Byte_Seq; Cert : X509.Certificate; Issuer : X509.Certificate)
       return Boolean
-   with Pre => Cert_DER'First = 0 and Cert_DER'Last < N32'Last - 256;
+   with Pre  => Cert_DER'First = 0 and Cert_DER'Last < N32'Last - 256,
+        Post => (if Verify_Cert_Signature'Result then
+                   X509.TBS (Cert).Present
+                   and then X509.Sig_Algorithm (Cert) not in
+                              X509.Algo_Unknown | X509.Algo_RSA_PKCS1_SHA1);
 
    --  Verify Sig over Data with Signer's public key. This is the
    --  primitive behind Verify_Cert_Signature, exposed for the objects
@@ -118,26 +122,11 @@ is
           and X509.Is_CA (Root)
           --  RFC 5280 4.2.1.9: BC must be critical on CA certs
           and X509.Is_Basic_Constraints_Critical (Root)
-          --  Full structural validity, OR every individual structural
-          --  check passes except Bad_Serial (legacy-root tolerance:
-          --  Bad_Serial-only certs like Starfield G2 violate RFC 5280
-          --  4.1.2.2 but ship in every major trust store).
-          and
-            (X509.Is_Structurally_Valid (Root, Now)
-             or else
-               (X509.TBS (Root).Present
-                and not X509.Has_Bad_DER (Root)
-                and not X509.Has_Bad_PubKey (Root)
-                and not X509.Has_Duplicate_Extension (Root)
-                and not X509.Has_Bad_Extension_Criticality (Root)
-                and not X509.Has_Bad_Time_Format (Root)
-                and not X509.Has_Bad_SAN (Root)
-                and not X509.Has_Empty_Key_Usage_Value (Root)
-                and not X509.Has_Bad_MLDSA_Key_Usage (Root)
-                and not X509.Has_Key_Cert_Sign_Without_CA (Root)
-                and X509.Sig_Algorithm (Root) /= X509.Algo_Unknown
-                and X509.PK_Algorithm (Root) /= X509.Algo_Unknown
-                and X509.Sig_Algorithm (Root) = X509.Sig_Algorithm_2 (Root)))
+          --  Full structural validity excluding only Bad_Serial
+          --  (legacy-root tolerance: Bad_Serial-only certs like Starfield G2
+          --  violate RFC 5280 4.1.2.2 but ship in every major trust store;
+          --  every other structural check is enforced).
+          and X509.Is_Structurally_Valid_Ignore_Serial (Root, Now)
           --  RFC 5280 4.2.1.2: CA certs MUST have SKI
           and not X509.CA_Missing_Subject_Key_ID (Root)
           --  RFC 5280 4.2.1.1: non-self-issued certs MUST have AKI
@@ -178,7 +167,11 @@ is
      (Cert_DER : X509.Byte_Seq;
       Cert     : X509.Certificate;
       Issuer   : X509.Certificate) return Boolean
-   with Pre => Cert_DER'First = 0 and Cert_DER'Last < 2 ** 31 - 257;
+   with Pre  => Cert_DER'First = 0 and Cert_DER'Last < 2 ** 31 - 257,
+        Post => (if Verify_Cert_Signature'Result then
+                   X509.TBS (Cert).Present
+                   and then X509.Sig_Algorithm (Cert) not in
+                              X509.Algo_Unknown | X509.Algo_RSA_PKCS1_SHA1);
 
    --  Validate one link in the chain: Issuer signs Cert.
    --
@@ -231,7 +224,9 @@ is
           X509.Is_Structurally_Valid (Cert, Now)
           and X509.Is_Date_Valid (Cert, Now)
           --  RFC 5280 4.2.1.9: intermediates must have BasicConstraints CA:TRUE
+          --  and every issuer must itself be a CA
           and (if Must_Be_CA then X509.Is_CA (Cert))
+          and X509.Is_CA (Issuer)
           --  RFC 5280 4.2.1.1: non-root certs must carry AKI
           and X509.Authority_Key_ID (Cert).Present
           --  RFC 5280 6.1.3: issuer DN must match
@@ -247,14 +242,16 @@ is
           and (if not (Must_Be_CA and then X509.Is_Self_Issued (Cert, Cert_DER))
                then
                  X509.Satisfies_Name_Constraints
-                   (Cert, Cert_DER, Issuer, Issuer_DER))
+                   (Cert, Cert_DER, Issuer, Issuer_DER,
+                    Force_Check_CN => not Must_Be_CA))
           --  RFC 5280 4.2.1.9: issuer pathLenConstraint not exceeded
           and (if X509.Has_Path_Len_Constraint (Issuer)
                then CAs_Below_Issuer <= X509.Path_Len_Constraint (Issuer))
           --  Cryptographic signature over TBS verified under Issuer's key
           and Verify_Cert_Signature (Cert_DER, Cert, Issuer)
-          --  RSA minimum key size / WebPKI multiple-of-8 rule
+          --  RSA minimum key size / WebPKI multiple-of-8 rule (cert & issuer)
           and RSA_Key_Acceptable (Cert, Mode, Min_RSA_Bits)
+          and RSA_Key_Acceptable (Issuer, Mode, Min_RSA_Bits)
           --  Post-quantum policy enforcement
           and (if PQ_Policy = PQ_Pure_Only
                then
@@ -314,14 +311,25 @@ is
        and Leaf_DER'Last < X509.N32'Last
        and X509.Spans_Valid (Leaf, Leaf_DER'Last),
      Post =>
-       --  RFC 5280 4.2.1.12: if EKU present but wrong, reject
+       --  RFC 5280 4.2.1.12: if EKU present but wrong, reject.
+       --  In Mode_RFC5280, anyExtendedKeyUsage satisfies serverAuth/clientAuth;
+       --  in Mode_WebPKI, anyExtendedKeyUsage is forbidden on leaves.
        (if X509.Has_EKU (Leaf)
           and then Purpose = Purpose_Server
           and then not X509.Has_EKU_Server_Auth (Leaf)
+          and then not (Mode = Mode_RFC5280 and then X509.Has_EKU_Any_Purpose (Leaf))
         then Validate_Leaf_Policy'Result /= Valid)
        and
          (if X509.Has_EKU (Leaf)
             and then Purpose = Purpose_Client
+            and then not X509.Has_EKU_Client_Auth (Leaf)
+            and then not (Mode = Mode_RFC5280 and then X509.Has_EKU_Any_Purpose (Leaf))
+          then Validate_Leaf_Policy'Result /= Valid)
+       and
+         (if Mode = Mode_WebPKI
+            and then Purpose = Purpose_Any
+            and then X509.Has_EKU (Leaf)
+            and then not X509.Has_EKU_Server_Auth (Leaf)
             and then not X509.Has_EKU_Client_Auth (Leaf)
           then Validate_Leaf_Policy'Result /= Valid)
        and
@@ -341,12 +349,13 @@ is
          (if Mode = Mode_WebPKI and then X509.Is_CA (Leaf)
           then Validate_Leaf_Policy'Result /= Valid)
        and
-         --  WebPKI: anyExtendedKeyUsage, critical EKU, or missing SAN -> reject
+         --  WebPKI: anyExtendedKeyUsage, critical EKU, or missing server SAN -> reject
          (if Validate_Leaf_Policy'Result = Valid and then Mode = Mode_WebPKI
           then
             not X509.Has_EKU_Any_Purpose (Leaf)
             and not X509.Is_EKU_Critical (Leaf)
-            and (X509.SAN_Count (Leaf) > 0
+            and (Purpose /= Purpose_Server
+                 or else X509.SAN_Count (Leaf) > 0
                  or else X509.IP_SAN_Count (Leaf) > 0)
             and not X509.Is_CA (Leaf))
        and
@@ -468,10 +477,42 @@ is
       OK     : out Boolean)
    with
      Pre  => DER'First = 0 and then DER'Last < X509.N32'Last,
-     Post => Store.Root_Count <= Max_Root_Pool_Size;
+     Post => Store.Root_Count <= Max_Root_Pool_Size
+             and then Loaded = Store.Root_Count
+             and then (if OK then Loaded > 0);
 
    function Root_Count (Store : Trust_Store) return Natural
    is (Store.Root_Count);
+
+   --  Exact coupling between Identity.Sign_Algo and the leaf certificate's SPKI.
+   function Sign_Algo_Matches_PK
+     (A : Signing_Algorithm; PK : X509.Algorithm_ID) return Boolean
+   is (case A is
+         when Sign_Ed25519    => PK in X509.Algo_EC_Ed25519 | X509.Algo_Ed25519,
+         when Sign_ECDSA_P256 => PK = X509.Algo_EC_P256,
+         when Sign_ECDSA_P384 => PK = X509.Algo_EC_P384,
+         when Sign_RSA_PSS    => PK = X509.Algo_RSA,
+         when Sign_MLDSA_44   => PK = X509.Algo_ML_DSA_44,
+         when Sign_MLDSA_65   => PK = X509.Algo_ML_DSA_65,
+         when Sign_MLDSA_87   => PK = X509.Algo_ML_DSA_87,
+         when Sign_None       => False);
+
+   --  All private-key material inside an Identity is zeroed.
+   function Identity_Secrets_Zeroed (Id : Identity) return Boolean
+   is ((for all I in Id.Ed25519_Key'Range    => Id.Ed25519_Key (I) = 0)
+       and then (for all I in Id.ECDSA_P256_Key'Range => Id.ECDSA_P256_Key (I) = 0)
+       and then (for all I in Id.ECDSA_P384_Key'Range => Id.ECDSA_P384_Key (I) = 0)
+       and then (for all I in Id.RSA_Priv_Exp'Range   => Id.RSA_Priv_Exp (I) = 0)
+       and then (for all I in Id.RSA_CRT.P'Range      => Id.RSA_CRT.P (I) = 0)
+       and then (for all I in Id.RSA_CRT.Q'Range      => Id.RSA_CRT.Q (I) = 0)
+       and then (for all I in Id.RSA_CRT.DP'Range     => Id.RSA_CRT.DP (I) = 0)
+       and then (for all I in Id.RSA_CRT.DQ'Range     => Id.RSA_CRT.DQ (I) = 0)
+       and then (for all I in Id.RSA_CRT.QInv'Range   => Id.RSA_CRT.QInv (I) = 0)
+       and then not Id.RSA_CRT.Valid
+       and then Id.RSA_CRT.Prime_Len = 0
+       and then (for all I in Id.MLDSA_SK'Range       => Id.MLDSA_SK (I) = 0)
+       and then Id.MLDSA_SK_Len = 0)
+   with Ghost;
 
    --  Load a leaf certificate and private key into an Identity.
    --  The signing algorithm is inferred from the certificate:
@@ -487,11 +528,25 @@ is
       Key      : Byte_Seq;
       OK       : out Boolean)
    with
-     Pre =>
+     Pre  =>
        Cert_DER'First = 0
        and then Cert_DER'Last < X509.N32'Last
        and then X509.N32 (Cert_DER'Length) <= X509.N32 (Max_Cert_DER)
-       and then Key'First = 0;
+       and then Key'First = 0,
+     Post =>
+       Identity_Valid (Id)
+       and then
+         (if OK then
+            Id.Has_Identity
+            and then Id.Has_Private_Key
+            and then Id.Cert_Valid
+            and then Id.Int_Count = 0
+            and then Sign_Algo_Matches_PK (Id.Sign_Algo, X509.PK_Algorithm (Id.Cert))
+          else
+            not Id.Has_Identity
+            and then not Id.Has_Private_Key
+            and then Id.Sign_Algo = Sign_None
+            and then Identity_Secrets_Zeroed (Id));
 
    --  Load an identity from its certificate alone: no private key. The key
    --  kind (Sign_Algo) and, for RSA, the modulus and exponent are taken from
@@ -503,21 +558,50 @@ is
       Cert_DER : X509.Byte_Seq;
       OK       : out Boolean)
    with
-     Pre =>
+     Pre  =>
        Cert_DER'First = 0
        and then Cert_DER'Last < X509.N32'Last
        and then X509.N32 (Cert_DER'Length) <= X509.N32 (Max_Cert_DER),
-     Post => (if OK then Id.Has_Identity and not Id.Has_Private_Key);
+     Post =>
+       Identity_Valid (Id)
+       and then Identity_Secrets_Zeroed (Id)
+       and then not Id.Has_Private_Key
+       and then
+         (if OK then
+            Id.Has_Identity
+            and then Id.Cert_Valid
+            and then Id.Int_Count = 0
+            and then Sign_Algo_Matches_PK (Id.Sign_Algo, X509.PK_Algorithm (Id.Cert))
+          else
+            not Id.Has_Identity
+            and then Id.Sign_Algo = Sign_None);
 
    --  Scrub all private key material held by an Identity using volatile
    --  zeroization and clear its active/private-key flags.
    procedure Sanitize_Identity (Id : in out Identity)
-   with Post => not Id.Has_Identity and not Id.Has_Private_Key;
+   with
+     Post =>
+       Identity_Valid (Id)
+       and then not Id.Has_Identity
+       and then not Id.Has_Private_Key
+       and then Id.Sign_Algo = Sign_None
+       and then Identity_Secrets_Zeroed (Id);
 
    --  Add an intermediate certificate to the identity's chain.
    procedure Add_Intermediate
      (Id : in out Identity; DER : X509.Byte_Seq; OK : out Boolean)
-   with Pre => DER'First = 0 and DER'Last < X509.N32 (Max_Cert_DER);
+   with
+     Pre  => DER'First = 0 and DER'Last < X509.N32 (Max_Cert_DER)
+             and Identity_Valid (Id),
+     Post =>
+       Identity_Valid (Id)
+       and then Id.Has_Identity = Id.Has_Identity'Old
+       and then Id.Has_Private_Key = Id.Has_Private_Key'Old
+       and then Id.Sign_Algo = Id.Sign_Algo'Old
+       and then X509."=" (Id.Cert, Id.Cert'Old)
+       and then X509.PK_Algorithm (Id.Cert) = X509.PK_Algorithm (Id.Cert'Old)
+       and then (if OK then Id.Int_Count = Id.Int_Count'Old + 1
+                 else Id.Int_Count = Id.Int_Count'Old);
 
    ----------------------------------------------------------------------------
    --  Chain building and validation
@@ -573,7 +657,13 @@ is
      Pre  => Valid_Anchor_Entry (E, Now, Mode, Purpose, Min_RSA_Bits, PQ_Policy),
      Post =>
        E.Present
+       and then E.DER_Len in 1 .. X509.N32 (Max_Cert_DER)
+       and then X509.Spans_Valid (E.Cert, E.DER_Len - 1)
+       and then Validate_Root
+                  (E.Cert, E.DER (0 .. E.DER_Len - 1), Now, Mode,
+                   Min_RSA_Bits, PQ_Policy) = Valid
        and then X509.Is_Valid (E.Cert)
+       and then X509.Is_Structurally_Valid_Ignore_Serial (E.Cert, Now)
        and then X509.Is_Date_Valid (E.Cert, Now)
        and then X509.Is_CA (E.Cert)
        and then X509.Is_Basic_Constraints_Critical (E.Cert)
@@ -581,6 +671,8 @@ is
        and then not X509.CA_Missing_Subject_Key_ID (E.Cert)
        and then X509.Issuer_May_Sign (E.Cert)
        and then X509.Issuer_EKU_Allows_Signing (E.Cert, EKU_Purpose_Of (Purpose))
+       and then (if Mode = Mode_RFC5280
+                 then not X509.Has_NC_Noncritical (E.Cert))
        and then RSA_Key_Acceptable (E.Cert, Mode, Min_RSA_Bits)
        and then (if PQ_Policy = PQ_Pure_Only
                  then
@@ -648,6 +740,152 @@ is
    function Entry_Issuer_Matches
      (Child : Pool_Entry; Issuer : Pool_Entry) return Boolean
    with Pre => Child.Present and Issuer.Present;
+
+   function Leaf_Signed_By_Entry
+     (Leaf     : X509.Certificate;
+      Leaf_DER : X509.Byte_Seq;
+      Issuer   : Pool_Entry) return Boolean
+   with
+     Pre =>
+       Leaf_DER'First = 0
+       and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
+       and X509.Spans_Valid (Leaf, Leaf_DER'Last)
+       and Issuer.Present;
+
+   function Entry_Signed_By_Entry
+     (Child : Pool_Entry; Issuer : Pool_Entry) return Boolean
+   with Pre => Child.Present and Issuer.Present;
+
+   function Entry_Is_Self_Issued (E : Pool_Entry) return Boolean
+   with Pre => E.Present;
+
+   function Entry_Satisfies_NC
+     (Child : Pool_Entry; Issuer : Pool_Entry) return Boolean
+   with Pre => Child.Present and Issuer.Present;
+
+   --  Number of non-self-issued intermediates in Path (0 .. Count - 1),
+   --  the exact count RFC 5280 6.1.4(l)/(m) compares against pathLenConstraint.
+   function Non_Self_Issued_Below
+     (Ints  : Cert_Pool;
+      Path  : Validated_Int_Path;
+      Count : Natural) return Natural
+   with
+     Ghost,
+     Subprogram_Variant => (Decreases => Count),
+     Pre  =>
+       Count <= Max_Validated_Chain_Ints
+       and then (for all K in 0 .. Count - 1 =>
+                   Path (K) < Max_Pool_Size and then Ints (Path (K)).Present),
+     Post => Non_Self_Issued_Below'Result <= Count;
+
+   --  Opaque body-completed summary predicate proving every RFC 5280 /
+   --  RFC 6125 chain property (signature linkage, monotonic pathLenConstraint,
+   --  multi-level NameConstraints, acyclicity, anchor & intermediate validity).
+   function Valid_Verified_Chain
+     (Leaf_DER     : X509.Byte_Seq;
+      Leaf         : X509.Certificate;
+      Ints         : Cert_Pool;
+      Int_Count    : Natural;
+      Roots        : Root_Pool;
+      Root_Count   : Natural;
+      Verdict      : Chain_Verdict;
+      Now          : X509.Date_Time;
+      Hostname     : String;
+      Purpose      : Validation_Purpose;
+      Mode         : Validation_Mode;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy) return Boolean
+   with
+     Ghost,
+     Pre =>
+       Leaf_DER'First = 0
+       and Leaf_DER'Last < X509.N32 (Max_Cert_DER)
+       and Int_Count <= Max_Pool_Size
+       and Root_Count <= Max_Root_Pool_Size
+       and X509.Spans_Valid (Leaf, Leaf_DER'Last);
+
+   procedure Lemma_Valid_Verified_Chain
+     (Leaf_DER     : X509.Byte_Seq;
+      Leaf         : X509.Certificate;
+      Ints         : Cert_Pool;
+      Int_Count    : Natural;
+      Roots        : Root_Pool;
+      Root_Count   : Natural;
+      Verdict      : Chain_Verdict;
+      Now          : X509.Date_Time;
+      Hostname     : String;
+      Purpose      : Validation_Purpose;
+      Mode         : Validation_Mode;
+      Min_RSA_Bits : Natural;
+      PQ_Policy    : Post_Quantum_Policy)
+   with
+     Ghost,
+     Pre  =>
+       Leaf_DER'First = 0
+       and then Leaf_DER'Last < X509.N32 (Max_Cert_DER)
+       and then Int_Count <= Max_Pool_Size
+       and then Root_Count <= Max_Root_Pool_Size
+       and then X509.Spans_Valid (Leaf, Leaf_DER'Last)
+       and then Valid_Verified_Chain
+                  (Leaf_DER, Leaf, Ints, Int_Count, Roots, Root_Count,
+                   Verdict, Now, Hostname, Purpose, Mode, Min_RSA_Bits, PQ_Policy),
+     Post =>
+       Verdict.Result = Valid
+       and then Verdict.Anchor_Index < Root_Count
+       and then Roots (Verdict.Anchor_Index).Present
+       and then Valid_Anchor_Entry
+                  (Roots (Verdict.Anchor_Index), Now, Mode, Purpose,
+                   Min_RSA_Bits, PQ_Policy)
+       and then Leaf_Satisfies_Entry_NC
+                  (Leaf, Leaf_DER, Roots (Verdict.Anchor_Index))
+       and then Verdict.Int_Path_Len <= Max_Validated_Chain_Ints
+       and then (for all K in 0 .. Verdict.Int_Path_Len - 1 =>
+                   Verdict.Int_Path (K) < Int_Count
+                   and then Ints (Verdict.Int_Path (K)).Present
+                   and then Valid_Intermediate_Entry
+                              (Ints (Verdict.Int_Path (K)), Now, Mode, Purpose,
+                               Min_RSA_Bits, PQ_Policy)
+                   and then Leaf_Satisfies_Entry_NC
+                              (Leaf, Leaf_DER, Ints (Verdict.Int_Path (K))))
+       --  Acyclicity: no intermediate appears twice in the verified chain
+       and then (for all J in 0 .. Verdict.Int_Path_Len - 1 =>
+                   (for all K in J + 1 .. Verdict.Int_Path_Len - 1 =>
+                      Verdict.Int_Path (J) /= Verdict.Int_Path (K)))
+       --  Monotonic RFC 5280 pathLenConstraint at every intermediate & anchor
+       and then (for all K in 0 .. Verdict.Int_Path_Len - 1 =>
+                   (if X509.Has_Path_Len_Constraint (Ints (Verdict.Int_Path (K)).Cert)
+                    then Non_Self_Issued_Below (Ints, Verdict.Int_Path, K)
+                         <= X509.Path_Len_Constraint (Ints (Verdict.Int_Path (K)).Cert)))
+       and then (if X509.Has_Path_Len_Constraint (Roots (Verdict.Anchor_Index).Cert)
+                 then Non_Self_Issued_Below (Ints, Verdict.Int_Path, Verdict.Int_Path_Len)
+                      <= X509.Path_Len_Constraint (Roots (Verdict.Anchor_Index).Cert))
+       --  Multi-level NameConstraints between intermediates and every ancestor
+       and then (for all J in 0 .. Verdict.Int_Path_Len - 1 =>
+                   Entry_Satisfies_NC
+                     (Ints (Verdict.Int_Path (J)), Roots (Verdict.Anchor_Index))
+                   and then
+                     (for all K in J + 1 .. Verdict.Int_Path_Len - 1 =>
+                        Entry_Satisfies_NC
+                          (Ints (Verdict.Int_Path (J)),
+                           Ints (Verdict.Int_Path (K)))))
+       --  Full cryptographic signature chain linkage from leaf to trust anchor
+       and then
+         (if Verdict.Int_Path_Len = 0
+          then
+            Leaf_Signed_By_Entry
+              (Leaf, Leaf_DER, Roots (Verdict.Anchor_Index))
+          else
+            Leaf_Signed_By_Entry
+              (Leaf, Leaf_DER, Ints (Verdict.Int_Path (0)))
+            and then
+              (for all K in 0 .. Verdict.Int_Path_Len - 2 =>
+                 Entry_Signed_By_Entry
+                   (Ints (Verdict.Int_Path (K)),
+                    Ints (Verdict.Int_Path (K + 1))))
+            and then
+              Entry_Signed_By_Entry
+                (Ints (Verdict.Int_Path (Verdict.Int_Path_Len - 1)),
+                 Roots (Verdict.Anchor_Index)));
 
    function Validate_Chain_Anchored
      (Leaf_DER     : X509.Byte_Seq;
@@ -723,7 +961,12 @@ is
                  Entry_Issuer_Matches
                    (Ints (Validate_Chain_Anchored'Result.Int_Path
                             (Validate_Chain_Anchored'Result.Int_Path_Len - 1)),
-                    Roots (Validate_Chain_Anchored'Result.Anchor_Index))));
+                    Roots (Validate_Chain_Anchored'Result.Anchor_Index)))
+          and then
+            Valid_Verified_Chain
+              (Leaf_DER, Leaf, Ints, Int_Count, Roots, Root_Count,
+               Validate_Chain_Anchored'Result, Now, Hostname, Purpose, Mode,
+               Min_RSA_Bits, PQ_Policy));
 
    function Validate_Chain
      (Leaf_DER     : X509.Byte_Seq;

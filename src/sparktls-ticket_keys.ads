@@ -127,14 +127,29 @@ is
    ----------------------------------------------------------------------
 
    --  The key that seals new tickets. Found => False before any
-   --  Rotate_TEK call, which simply means no ticket is issued.
+   --  Rotate_TEK call, or when auto-rotation is enabled and the active key
+   --  has expired while the RBG cannot supply a replacement, which simply
+   --  means no ticket is issued.
    procedure Get_Active_TEK (Key_ID : out Byte_Seq; TEK : out Byte_Seq; Found : out Boolean)
-   with Pre => Key_ID'Length = 4 and then TEK'Length = 32;
+   with
+     Pre  => Key_ID'Length = 4 and then TEK'Length = 32,
+     Post =>
+       (if not Found
+        then (for all I in Key_ID'Range => Key_ID (I) = 0)
+             and then (for all I in TEK'Range => TEK (I) = 0)
+        else (for some I in TEK'Range => TEK (I) /= 0));
 
    --  The key a presented ticket names. Older keys stay usable until they
-   --  age out of the ring, so tickets issued before a rotation still resume.
+   --  age out of the ring or are explicitly retired, so tickets issued before
+   --  a rotation still resume.
    procedure Get_TEK_By_Id (Key_ID : Byte_Seq; TEK : out Byte_Seq; Found : out Boolean)
-   with Pre => TEK'Length = 32;
+   with
+     Pre  => TEK'Length = 32,
+     Post =>
+       (if not Found
+        then (for all I in TEK'Range => TEK (I) = 0)
+        else Key_ID'Length = 4
+             and then (for some I in TEK'Range => TEK (I) /= 0));
 
    ----------------------------------------------------------------------
    --  Key management  the application's job now, on its own schedule.
@@ -143,11 +158,22 @@ is
    --  Install a new sealing key explicitly. Normally unnecessary when
    --  Initialize enabled rotation; use it for HSM- or orchestrator-supplied
    --  keys, or when Rotation_Interval => 0 puts you in manual control.
-   --  The previous keys remain valid for
-   --  decryption until pushed out of the ring, so in-flight tickets keep
-   --  resuming across a rotation. Generate Key_ID/TEK from your CSPRNG,
-   --  or fetch them from an HSM or orchestrator.
-   procedure Rotate_TEK (New_Key_ID : Byte_Seq; New_TEK : Byte_Seq; Now_Secs : Unsigned_64);
+   --  The previous keys remain valid for decryption until pushed out of the
+   --  ring or retired, so in-flight tickets keep resuming across a rotation.
+   --  All-zero New_TEK values are rejected (ignored) so a broken key source
+   --  cannot install a known key.
+   procedure Rotate_TEK (New_Key_ID : Byte_Seq; New_TEK : Byte_Seq; Now_Secs : Unsigned_64)
+   with Pre => New_Key_ID'Length = 4 and then New_TEK'Length = 32;
+
+   --  Explicitly retire and zero any key matching Key_ID. Once retired, the
+   --  slot is scrubbed immediately and will not be returned by Get_Active_TEK
+   --  or Get_TEK_By_Id.
+   procedure Retire_Key (Key_ID : Byte_Seq)
+   with Pre => Key_ID'Length = 4;
+
+   --  Retire and zero every key in the ring whose age at Now_Secs is at
+   --  least Max_Age seconds (no-op when Max_Age = 0).
+   procedure Prune_Expired (Now_Secs : Unsigned_64; Max_Age : Unsigned_64);
 
    --  Age of the active key in seconds, for callers driving their own
    --  rotation timer. Returns Now_Secs if no key has been installed.
@@ -161,10 +187,10 @@ is
    function Active_Key_Age (Now_Secs : Unsigned_64) return Unsigned_64
    with Volatile_Function;
 
-   --  Drop every key. Intended for tests and for shutdown.
-   --  Zero every key in the ring. The ring is the only long-lived copy
-   --  of the ticket-encryption keys, so call this before the process
-   --  exits (or before dropping the keys for any other reason).
+   --  Drop every key and clear rotation configuration. Intended for tests
+   --  and for shutdown. Zeroes every key in the ring using an anti-DSE
+   --  scrub barrier; after Reset, Get_Active_TEK will not auto-rotate until
+   --  Initialize is called again.
    procedure Reset;
 
 end SPARKTLS.Ticket_Keys;

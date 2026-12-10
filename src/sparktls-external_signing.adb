@@ -11,12 +11,12 @@ is
    begin
       DER_Out := (others => 0);
       DER_Len := 0;
-      OK := False;
+      OK      := False;
       if Raw'Length /= 2 * Half_Len then
          return;
       end if;
       declare
-         --  ECDSA_To_DER wants both halves based at 0.
+         --  ECDSA_To_DER wants both halves based at 0 and validates r, s in [1, n - 1].
          R_Half : constant Byte_Seq (0 .. Half_Len - 1) := Raw (0 .. Half_Len - 1);
          S_Half : constant Byte_Seq (0 .. Half_Len - 1) := Raw (Half_Len .. 2 * Half_Len - 1);
       begin

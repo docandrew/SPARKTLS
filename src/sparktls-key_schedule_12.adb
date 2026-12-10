@@ -7,14 +7,24 @@ use SPARKTLSCrypto;
 package body SPARKTLS.Key_Schedule_12
   with SPARK_Mode => On
 is
-   --  RFC 5246 5: P_hash iteration.
-   --
-   --  P_hash(secret, seed) = HMAC(secret, A(1) || seed) ||
-   --                         HMAC(secret, A(2) || seed) || ...
-   --  where A(0) = seed, A(i) = HMAC(secret, A(i-1))
-   --
-   --  The label is prepended to the seed: actual_seed = label_bytes || seed.
-   --  We concatenate label + seed into a single buffer before iterating.
+   --  Anti-DSE scrub helpers for intermediate secret buffers on the stack.
+   procedure Scrub_Digest_256 (Buf : out Digest)
+   with No_Inline, Global => null, Post => (for all I in Buf'Range => Buf (I) = 0);
+
+   procedure Scrub_Digest_256 (Buf : out Digest) is
+   begin
+      Buf := (others => 0);
+      pragma Inspection_Point (Buf);
+   end Scrub_Digest_256;
+
+   procedure Scrub_Digest_384 (Buf : out HMAC384.Digest_384)
+   with No_Inline, Global => null, Post => (for all I in Buf'Range => Buf (I) = 0);
+
+   procedure Scrub_Digest_384 (Buf : out HMAC384.Digest_384) is
+   begin
+      Buf := (others => 0);
+      pragma Inspection_Point (Buf);
+   end Scrub_Digest_384;
 
    procedure Prove_Client_Finished_Label is
    begin
@@ -29,23 +39,15 @@ is
    procedure PRF_SHA256
      (Output : out Byte_Seq; Secret : in Byte_Seq; Label : in String; Seed : in Byte_Seq)
    is
-      --  SHA-256 digest = 32 bytes
-      Hash_Size : constant := 32;
-
-      --  Combine label + seed into one buffer.
-      --  Max: label(64) + seed(128) = 192 bytes.
+      Hash_Size    : constant := 32;
       Combined_Len : constant N32 := N32 (Label'Length) + N32 (Seed'Length);
       Combined     : Byte_Seq (0 .. Combined_Len - 1) := (others => 0);
-
-      --  A(i): iterative HMAC chain, always 32 bytes
-      A_Val : Digest;
-
-      --  P(i) = HMAC(secret, A(i) || combined), 32 bytes each
-      P_Input : Byte_Seq (0 .. Hash_Size - 1 + Combined_Len) := (others => 0);
-      P_Val   : Digest;
-
-      Pos    : N32;
-      Remain : N32;
+      A_Val        : Digest;
+      A_In         : Digest := (others => 0);
+      P_Input      : Byte_Seq (0 .. Hash_Size - 1 + Combined_Len) := (others => 0);
+      P_Val        : Digest := (others => 0);
+      Pos          : N32;
+      Remain       : N32;
    begin
       Output := (others => 0);
 
@@ -63,6 +65,7 @@ is
       Pos := 0;
       while Pos < N32 (Output'Length) loop
          pragma Loop_Invariant (Pos <= N32 (Output'Length));
+         pragma Loop_Variant (Increases => Pos);
 
          --  P(i) = HMAC(secret, A(i) || combined)
          P_Input (0 .. Hash_Size - 1) := Byte_Seq (A_Val);
@@ -79,30 +82,36 @@ is
             Pos := Pos + Remain;
          end if;
 
-         --  A(i+1) = HMAC(secret, A(i))  temp avoids out/in aliasing
-         declare
-            A_In : constant SPARKTLSCrypto.Hashing.SHA256.Digest := A_Val;
-         begin
+         --  Only compute A(i+1) when another block is needed.
+         if Pos < N32 (Output'Length) then
+            A_In := A_Val;
             HMAC_SHA_256 (A_Val, Byte_Seq (A_In), Secret);
-         end;
+         end if;
       end loop;
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Sanitize (Combined);
+      Sanitize (P_Input);
+      Scrub_Digest_256 (A_Val);
+      Scrub_Digest_256 (A_In);
+      Scrub_Digest_256 (P_Val);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end PRF_SHA256;
 
    procedure PRF_SHA384
      (Output : out Byte_Seq; Secret : in Byte_Seq; Label : in String; Seed : in Byte_Seq)
    is
-      Hash_Size : constant := 48;
-
+      Hash_Size    : constant := 48;
       Combined_Len : constant N32 := N32 (Label'Length) + N32 (Seed'Length);
       Combined     : Byte_Seq (0 .. Combined_Len - 1) := (others => 0);
-
-      A_Val : HMAC384.Digest_384;
-
-      P_Input : Byte_Seq (0 .. Hash_Size - 1 + Combined_Len) := (others => 0);
-      P_Val   : HMAC384.Digest_384;
-
-      Pos    : N32;
-      Remain : N32;
+      A_Val        : HMAC384.Digest_384;
+      A_In         : HMAC384.Digest_384 := (others => 0);
+      P_Input      : Byte_Seq (0 .. Hash_Size - 1 + Combined_Len) := (others => 0);
+      P_Val        : HMAC384.Digest_384 := (others => 0);
+      Pos          : N32;
+      Remain       : N32;
    begin
       Output := (others => 0);
 
@@ -116,6 +125,7 @@ is
       Pos := 0;
       while Pos < N32 (Output'Length) loop
          pragma Loop_Invariant (Pos <= N32 (Output'Length));
+         pragma Loop_Variant (Increases => Pos);
 
          P_Input (0 .. Hash_Size - 1) := Byte_Seq (A_Val);
          P_Input (Hash_Size .. Hash_Size + Combined_Len - 1) := Combined;
@@ -130,12 +140,21 @@ is
             Pos := Pos + Remain;
          end if;
 
-         declare
-            A_In : constant HMAC384.Digest_384 := A_Val;
-         begin
+         if Pos < N32 (Output'Length) then
+            A_In := A_Val;
             HMAC384.HMAC_SHA_384 (A_Val, Byte_Seq (A_In), Secret);
-         end;
+         end if;
       end loop;
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Sanitize (Combined);
+      Sanitize (P_Input);
+      Scrub_Digest_384 (A_Val);
+      Scrub_Digest_384 (A_In);
+      Scrub_Digest_384 (P_Val);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end PRF_SHA384;
 
    procedure Derive_Master_Secret_12
@@ -150,6 +169,7 @@ is
    begin
       Seed (0 .. 31) := Client_Random;
       Seed (32 .. 63) := Server_Random;
+      pragma Assert (Master_Secret_Seed_Order_Valid (Seed, Client_Random, Server_Random));
 
       if Use_SHA384 then
          PRF_SHA384 (Byte_Seq (Master), Pre_Master, Label_Master_Secret, Byte_Seq (Seed));
@@ -157,6 +177,23 @@ is
          PRF_SHA256 (Byte_Seq (Master), Pre_Master, Label_Master_Secret, Byte_Seq (Seed));
       end if;
    end Derive_Master_Secret_12;
+
+   procedure Derive_Extended_Master_Secret_12
+     (Master       : out Bytes_48;
+      Pre_Master   : in Byte_Seq;
+      Session_Hash : in Byte_Seq;
+      Use_SHA384   : in Boolean;
+      Mode         : out Master_Secret_Derivation_Mode) is
+   begin
+      if Use_SHA384 then
+         PRF_SHA384
+           (Byte_Seq (Master), Pre_Master, Label_Extended_Master_Secret, Session_Hash);
+      else
+         PRF_SHA256
+           (Byte_Seq (Master), Pre_Master, Label_Extended_Master_Secret, Session_Hash);
+      end if;
+      Mode := Extended;
+   end Derive_Extended_Master_Secret_12;
 
    procedure Expand_Keys_12
      (Client_Key    : out Byte_Seq;
@@ -179,6 +216,8 @@ is
    begin
       Seed (0 .. 31) := Server_Random;
       Seed (32 .. 63) := Client_Random;
+      pragma Assert (Key_Expansion_Seed_Order_Valid (Seed, Server_Random, Client_Random));
+      pragma Assert (Block_Len = Key_Block_Len (Key_Len, IV_Len));
 
       Client_IV := (others => 0);
       Server_IV := (others => 0);
@@ -192,7 +231,7 @@ is
       --  Partition key_block (RFC 5246 6.3 + RFC 5288 3 / RFC 7905 2):
       --    client_write_key [Key_Len]
       --    server_write_key [Key_Len]
-      --    client_write_IV  [IV_Len]   â 4 (AES-GCM) or 12 (ChaCha20)
+      --    client_write_IV  [IV_Len]   (4 for AES-GCM, 12 for ChaCha20)
       --    server_write_IV  [IV_Len]
       --  The out IVs are always 12 bytes; bytes [IV_Len..11] stay zero.
       Client_Key := Key_Block (Pos .. Pos + Key_Len - 1);
@@ -202,6 +241,12 @@ is
       Client_IV (0 .. IV_Len - 1) := Key_Block (Pos .. Pos + IV_Len - 1);
       Pos := Pos + IV_Len;
       Server_IV (0 .. IV_Len - 1) := Key_Block (Pos .. Pos + IV_Len - 1);
+
+      pragma Warnings (GNATprove, Off, "statement has no effect");
+      pragma Warnings (GNATprove, Off, "*is set by*");
+      Sanitize (Key_Block);
+      pragma Warnings (GNATprove, On, "*is set by*");
+      pragma Warnings (GNATprove, On, "statement has no effect");
    end Expand_Keys_12;
 
    procedure Compute_Finished_12
@@ -211,9 +256,6 @@ is
       TH         : in Byte_Seq;
       Use_SHA384 : in Boolean) is
    begin
-      --  RFC 5246 7.4.9:
-      --  verify_data = PRF(master_secret, finished_label,
-      --                    Hash(handshake_messages))[0..11]
       if Use_SHA384 then
          PRF_SHA384 (Byte_Seq (Verify), Byte_Seq (Master), Label, TH);
       else

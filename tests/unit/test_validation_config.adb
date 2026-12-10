@@ -16,7 +16,8 @@ procedure Test_Validation_Config is
    Fail  : Natural := 0;
 
    Roots : aliased Trust_Store;
-   Id    : aliased Identity := (Has_Identity => True, others => <>);
+   Id    : aliased Identity :=
+     (Has_Identity => True, Has_Private_Key => True, NaCl_Cert_Len => 1, others => <>);
 
    procedure Check (Name : String; OK : Boolean) is
    begin

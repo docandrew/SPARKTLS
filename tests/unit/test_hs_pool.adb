@@ -16,7 +16,8 @@ procedure Test_HS_Pool is
    Pass  : Natural := 0;
    Fail  : Natural := 0;
 
-   Id : aliased Identity := (Has_Identity => True, others => <>);
+   Id : aliased Identity :=
+     (Has_Identity => True, Has_Private_Key => True, NaCl_Cert_Len => 1, others => <>);
 
    procedure Check (Name : String; OK : Boolean) is
    begin

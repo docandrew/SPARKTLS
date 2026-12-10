@@ -26,8 +26,11 @@ with Ada.Command_Line;
 with Interfaces;         use Interfaces;
 with SPARKNaCl;          use SPARKNaCl;
 with SPARKTLS;           use SPARKTLS;
+with SPARKTLS.RBG;
+with SPARKTLS.RBG.Testing;
 with SPARKTLS.Ticket_Keys;
 with SPARKTLS.Tickets;
+with X509;
 
 procedure Test_TEK_Rotation is
 
@@ -148,6 +151,78 @@ begin
          Check ("recovered master secret matches",
                 OK and then Out_Plain.Secret = Plain.Secret);
       end if;
+   end;
+
+   --  6. Round 3 hardening checks:
+   --     (a) All-zero TEK is rejected by Rotate_TEK.
+   SPARKTLS.Ticket_Keys.Reset;
+   declare
+      Zero_TEK : constant Byte_Seq (0 .. 31) := (others => 0);
+   begin
+      SPARKTLS.Ticket_Keys.Rotate_TEK (Key_ID_Of (16#11#), Zero_TEK, 1000);
+      SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+      Check ("Rotate_TEK rejects all-zero TEK", not Found);
+   end;
+
+   --     (b) Duplicate Key_ID collapses without shadowing or evicting older keys.
+   SPARKTLS.Ticket_Keys.Reset;
+   SPARKTLS.Ticket_Keys.Rotate_TEK (Key_ID_Of (16#21#), TEK_Of (16#21#), 1000);
+   SPARKTLS.Ticket_Keys.Rotate_TEK (Key_ID_Of (16#22#), TEK_Of (16#22#), 1100);
+   SPARKTLS.Ticket_Keys.Rotate_TEK (Key_ID_Of (16#21#), TEK_Of (16#99#), 1200);
+   SPARKTLS.Ticket_Keys.Get_TEK_By_Id (Key_ID_Of (16#21#), Got_TEK, Found);
+   Check ("duplicate Key_ID returns updated TEK",
+          Found and then Got_TEK = TEK_Of (16#99#));
+   SPARKTLS.Ticket_Keys.Get_TEK_By_Id (Key_ID_Of (16#22#), Got_TEK, Found);
+   Check ("duplicate Key_ID collapse preserves unrelated grace key",
+          Found and then Got_TEK = TEK_Of (16#22#));
+
+   --     (c) Retire_Key and Prune_Expired scrub and reject retired slots.
+   SPARKTLS.Ticket_Keys.Retire_Key (Key_ID_Of (16#21#));
+   SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+   Check ("Retire_Key on active key clears active sealing key", not Found);
+   SPARKTLS.Ticket_Keys.Get_TEK_By_Id (Key_ID_Of (16#21#), Got_TEK, Found);
+   Check ("Retire_Key removes key from lookup", not Found);
+   SPARKTLS.Ticket_Keys.Prune_Expired (Now_Secs => 5000, Max_Age => 3600);
+   SPARKTLS.Ticket_Keys.Get_TEK_By_Id (Key_ID_Of (16#22#), Got_TEK, Found);
+   Check ("Prune_Expired drops keys older than Max_Age", not Found);
+
+   --     (d) Reset clears auto-rotation config (no resurrection after Reset)
+   --         and expired active key fails closed when RBG is stopped.
+   declare
+      Clock_Year : Natural := 2026;
+      function Fake_Clock return X509.Date_Time is
+        ((Year => Clock_Year, Month => 1, Day => 1,
+          Hour => 0, Minute => 0, Second => 0));
+      Src_Call : Natural := 0;
+      procedure Dummy_Source (Output : out Byte_Seq; OK : out Boolean) is
+      begin
+         Src_Call := Src_Call + 1;
+         for I in Output'Range loop
+            Output (I) := Byte ((Natural (I) + Src_Call * 17) mod 251 + 1);
+         end loop;
+         OK := True;
+      end Dummy_Source;
+      RBG_OK : Boolean;
+   begin
+      SPARKTLS.RBG.Shutdown;
+      SPARKTLS.RBG.Testing.Init_From (Dummy_Source'Unrestricted_Access, RBG_OK);
+      SPARKTLS.Ticket_Keys.Initialize
+        (Clock => Fake_Clock'Unrestricted_Access, Rotation_Interval => 3600);
+      SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+      Check ("auto-rotation Initialize installs active key", Found);
+
+      --  Advance clock past interval while RBG is stopped -> must refuse expired key.
+      Clock_Year := 2027;
+      SPARKTLS.RBG.Shutdown;
+      SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+      Check ("expired active key refused when RBG cannot rotate", not Found);
+
+      --  Re-enable RBG, Reset Ticket_Keys -> must NOT resurrect a key.
+      SPARKTLS.RBG.Testing.Init_From (Dummy_Source'Unrestricted_Access, RBG_OK);
+      SPARKTLS.Ticket_Keys.Reset;
+      SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+      Check ("Reset clears clock/interval so Get_Active_TEK does not resurrect",
+             not Found);
    end;
 
    Put_Line ("=== TEK rotation:" & Pass'Image & " passed," &

@@ -11,7 +11,8 @@ is
    --  Convert a raw ECDSA signature r || s, as PKCS#11, TPM2 and secure
    --  elements return it, into the DER SEQUENCE { r, s } that TLS carries.
    --  Half_Len is 32 for P-256 and 48 for P-384; Raw'Length must be exactly
-   --  2 * Half_Len, otherwise OK is False and DER_Len is 0.
+   --  2 * Half_Len and both r and s must lie in [1, n - 1], otherwise OK is
+   --  False, DER_Len is 0, and DER_Out is all zero.
    procedure ECDSA_Raw_To_DER
      (Raw      : in     Byte_Seq;
       Half_Len : in     N32;
@@ -19,11 +20,23 @@ is
       DER_Len  :    out N32;
       OK       :    out Boolean)
    with
-     Pre  => Raw'First = 0
-             and then Raw'Length <= 96          --  r || s is at most 2 * 48
-             and then Half_Len in 32 | 48
-             and then DER_Out'First = 0
-             and then DER_Out'Last >= Max_ECDSA_DER_Len - 1,
-     Post => DER_Len <= Max_ECDSA_DER_Len and then (if not OK then DER_Len = 0);
+     Global => null,
+     Pre    => Raw'First = 0
+               and then Raw'Length <= 96          --  r || s is at most 2 * 48
+               and then Half_Len in 32 | 48
+               and then DER_Out'First = 0
+               and then DER_Out'Last >= Max_ECDSA_DER_Len - 1,
+     Post   =>
+       DER_Len <= Max_ECDSA_DER_Len
+       and then (if OK then
+                   Raw'Length = 2 * Half_Len
+                   and then DER_Len in 8 .. (if Half_Len = 32 then 72 else 104)
+                   and then DER_Out (0) = 16#30#
+                   and then N32 (DER_Out (1)) = DER_Len - 2
+                   and then (for some I in 0 .. Half_Len - 1 => Raw (I) /= 0)
+                   and then (for some I in Half_Len .. 2 * Half_Len - 1 => Raw (I) /= 0)
+                 else
+                   DER_Len = 0
+                   and then (for all I in DER_Out'Range => DER_Out (I) = 0));
 
 end SPARKTLS.External_Signing;

@@ -452,7 +452,12 @@ is
       Pref_Count   : constant Natural :=
         (if Use_Id_Prefs then Cfg.Local.Sign_Pref_Count else Cfg.Sign_Sig_Algo_Count);
 
-      function Compatible_Local_Sig (Scheme : Maybe_Sig_Scheme) return Boolean is
+      function Compatible_Local_Sig (Scheme : Maybe_Sig_Scheme) return Boolean
+      with
+        Post =>
+          (if Compatible_Local_Sig'Result
+           then Sig_Scheme_Has_Strong_Hash_RFC_5246_7_4_1_4_1 (Scheme))
+      is
       begin
          case Cfg.Local.Sign_Algo is
             when Sign_RSA_PSS    =>
@@ -490,31 +495,46 @@ is
          --  default. RFC 5246 specifies SHA-1, but SHA-1 is
          --  deprecated and we don't support it. Modern practice
          --  (OpenSSL, Go) is to default to SHA-256 with the
-         --  cert's algorithm. TLS-Anvil's
-         --  ecdsaNoSignatureAlgorithmsExtension test (5246-MjFVuYUzfF)
-         --  exercises this path.
-         case Cfg.Local.Sign_Algo is
-            when Sign_RSA_PSS    =>
-               Negotiated := Sig_RSA_PSS_SHA256;
-
-            when Sign_ECDSA_P256 =>
-               if not Client_Sent_Recognized_Group or else HC.Client_Supports_P256 then
-                  Negotiated := Sig_ECDSA_P256_SHA256;
+         --  cert's algorithm; if the server configured explicit
+         --  signing preferences (Identity.Sign_Prefs or
+         --  Config.Sign_Sig_Algos), honour them rather than
+         --  bypassing the configured allowlist.
+         if Pref_Count > 0 then
+            for J in Sig_Algo_Index loop
+               pragma
+                 Loop_Invariant
+                   (Negotiated = Scheme_None
+                    or else Sig_Scheme_Has_Strong_Hash_RFC_5246_7_4_1_4_1 (Negotiated));
+               exit when J >= Pref_Count;
+               if Compatible_Local_Sig (Prefs (J)) then
+                  Negotiated := Prefs (J);
+                  exit;
                end if;
+            end loop;
+         else
+            case Cfg.Local.Sign_Algo is
+               when Sign_RSA_PSS    =>
+                  Negotiated := Sig_RSA_PSS_SHA256;
 
-            when Sign_ECDSA_P384 =>
-               if not Client_Sent_Recognized_Group or else HC.Client_Supports_P384 then
-                  Negotiated := Sig_ECDSA_P384_SHA384;
-               end if;
+               when Sign_ECDSA_P256 =>
+                  if not Client_Sent_Recognized_Group or else HC.Client_Supports_P256 then
+                     Negotiated := Sig_ECDSA_P256_SHA256;
+                  end if;
 
-            when Sign_Ed25519    =>
-               Negotiated := Sig_Ed25519;
+               when Sign_ECDSA_P384 =>
+                  if not Client_Sent_Recognized_Group or else HC.Client_Supports_P384 then
+                     Negotiated := Sig_ECDSA_P384_SHA384;
+                  end if;
 
-            when Sign_None | Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87 =>
-               null;
-         end case;
+               when Sign_Ed25519    =>
+                  Negotiated := Sig_Ed25519;
+
+               when Sign_None | Sign_MLDSA_44 | Sign_MLDSA_65 | Sign_MLDSA_87 =>
+                  null;
+            end case;
+         end if;
          --  RFC 5246 7.4.1.4.1 strong-hash invariant: every value
-         --  the case selects above is a SHA-256-or-stronger scheme.
+         --  selected above is a SHA-256-or-stronger scheme.
          --  This pragma Assert pins the property; a future edit
          --  that introduces a SHA-1 default (e.g. 0x0201, 0x0202)
          --  would fail SPARK proof here.
@@ -1352,51 +1372,33 @@ is
                else
                   SPARKTLS_Transcript.Current_384 (S.HC.TS, TH_384);
                end if;
-               PRF_SHA384
-                 (Byte_Seq (S.HC.Master_Secret_12),
+               Key_Schedule_12.Derive_Extended_Master_Secret_12
+                 (S.HC.Master_Secret_12,
                   S.HC.KE.Shared (0 .. Shared_Len - 1),
-                  "extended master secret",
-                  Byte_Seq (TH_384));
+                  Byte_Seq (TH_384),
+                  True,
+                  S.HC.MS_Derivation);
             else
                if S.HC.EMS_Hash_Taken then
                   TH := Digest (S.HC.EMS_Session_Hash (0 .. 31));
                else
                   SPARKTLS_Transcript.Current_256 (S.HC.TS, TH);
                end if;
-               PRF_SHA256
-                 (Byte_Seq (S.HC.Master_Secret_12),
+               Key_Schedule_12.Derive_Extended_Master_Secret_12
+                 (S.HC.Master_Secret_12,
                   S.HC.KE.Shared (0 .. Shared_Len - 1),
-                  "extended master secret",
-                  Byte_Seq (TH));
+                  Byte_Seq (TH),
+                  False,
+                  S.HC.MS_Derivation);
             end if;
          end;
-         --  RFC 7627 4: ghost-record the PRF branch taken so
-         --  EMS_PRF_Binding_RFC_7627_4 can prove on exit.
-         S.HC.MS_Derivation := Extended;
       else
-         declare
-            --  Initialize so flow can see Seed is fully defined before
-            --  the PRF call; the two slice writes below cover the full
-            --  range, but flow analysis can't see a slice-pair as a
-            --  whole-array write.
-            Seed : Byte_Seq (0 .. 63) := (others => 0);
-         begin
-            Seed (0 .. 31) := Byte_Seq (S.HC.Client_Random);
-            Seed (32 .. 63) := Byte_Seq (S.HC.Server_Random);
-            if Use_384 then
-               PRF_SHA384
-                 (Byte_Seq (S.HC.Master_Secret_12),
-                  S.HC.KE.Shared (0 .. Shared_Len - 1),
-                  "master secret",
-                  Seed);
-            else
-               PRF_SHA256
-                 (Byte_Seq (S.HC.Master_Secret_12),
-                  S.HC.KE.Shared (0 .. Shared_Len - 1),
-                  "master secret",
-                  Seed);
-            end if;
-         end;
+         Key_Schedule_12.Derive_Master_Secret_12
+           (S.HC.Master_Secret_12,
+            S.HC.KE.Shared (0 .. Shared_Len - 1),
+            S.HC.Client_Random,
+            S.HC.Server_Random,
+            Use_384);
          S.HC.MS_Derivation := Legacy;
       end if;
 
