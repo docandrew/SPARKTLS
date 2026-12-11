@@ -450,6 +450,12 @@ is
       Closed,
       Error_State);
 
+   --  RFC 8446 5 / RFC 5246 6.1 record-layer encryption epoch.
+   type Encryption_Level is
+     (Level_Initial,      --  plaintext records (pre-SH / pre-CCS)
+      Level_Handshake,    --  TLS 1.3 handshake traffic keys
+      Level_Application); --  application traffic keys (post-Finished / post-CCS)
+
    ----------------------------------------------------------------------------
    --  Protocol requirements as ghost functions (RFC 8446)
    --
@@ -838,7 +844,10 @@ is
    function Sig_Scheme_Has_Strong_Hash_RFC_5246_7_4_1_4_1
      (Scheme : Maybe_Sig_Scheme) return Boolean
    is (Scheme
-       in Sig_RSA_PSS_SHA256
+       in Sig_RSA_PKCS1_SHA256
+        | Sig_RSA_PKCS1_SHA384
+        | Sig_RSA_PKCS1_SHA512
+        | Sig_RSA_PSS_SHA256
         | Sig_RSA_PSS_SHA384
         | Sig_RSA_PSS_SHA512
         | Sig_ECDSA_P256_SHA256
@@ -3093,6 +3102,12 @@ is
    --      the connection is dropped.
    Max_Key_Updates : constant := 32;
 
+   --  RFC 8446 4.6.1 does not bound how many post-handshake NewSessionTicket
+   --  messages a server may send, and each one costs an HKDF derivation.
+   --  Cap inbound NSTs per connection so a hostile server cannot flood the
+   --  client with unbounded post-handshake KDF work.
+   Max_New_Session_Tickets : constant := 64;
+
    --  Records that must have been read under the previous key for an
    --  inbound KeyUpdate to be considered legitimate work rather than
    --  flooding. Far below our own rotation threshold so a peer rekeying on
@@ -3213,6 +3228,8 @@ is
    ---------------------------------------------------------------------------
 
    function State (S : Session) return Connection_State;
+
+   function Current_Encryption_Level (S : Session) return Encryption_Level;
 
    --  True when this session's WRITE direction has reached the RFC 8446 s5.5
    --  AEAD usage limit and no more records may be encrypted under the current
@@ -3427,7 +3444,8 @@ is
        and Same_Auth_State (S, S'Old)
        and Auth_Invariant (S) = Auth_Invariant (S)'Old
        and Policy_Invariant (S) = Policy_Invariant (S)'Old
-       and Key_Invariant (S) = Key_Invariant (S)'Old;
+       and Key_Invariant (S) = Key_Invariant (S)'Old
+       and Current_Encryption_Level (S) = Current_Encryption_Level (S)'Old;
 
    --  Flight protocol. A handshake flight is built record by record straight
    --  into S.Output. Begin_Flight marks Write_Pos; if the flight fails,
@@ -3455,7 +3473,8 @@ is
      and Auth_Invariant (S) = Auth_Invariant (S)'Old
      and Policy_Invariant (S) = Policy_Invariant (S)'Old
      and Key_Invariant (S) = Key_Invariant (S)'Old
-     and Has_Plaintext (S) = Has_Plaintext (S)'Old;
+     and Has_Plaintext (S) = Has_Plaintext (S)'Old
+     and Current_Encryption_Level (S) = Current_Encryption_Level (S)'Old;
    procedure Abort_Flight (S : in out Session)
    with Post => State (S) = State (S)'Old and Role (S) = Role (S)'Old and Last_Error (S) = Last_Error (S)'Old
      --  Frame: Abort_Flight only truncates Output.Write_Pos (drops a partial
@@ -3476,7 +3495,9 @@ is
      and Auth_Invariant (S) = Auth_Invariant (S)'Old
      and Policy_Invariant (S) = Policy_Invariant (S)'Old
      and Key_Invariant (S) = Key_Invariant (S)'Old
-     and Has_Plaintext (S) = Has_Plaintext (S)'Old;
+     and Has_Plaintext (S) = Has_Plaintext (S)'Old
+     and Current_Encryption_Level (S) = Current_Encryption_Level (S)'Old
+     and Get_Version (S) = Get_Version (S)'Old;
    procedure End_Flight (S : in out Session; Failed : Boolean)
    with
      Post =>
@@ -3487,14 +3508,15 @@ is
        and Auth_Invariant (S) = Auth_Invariant (S)'Old
        and Policy_Invariant (S) = Policy_Invariant (S)'Old
        and Key_Invariant (S) = Key_Invariant (S)'Old
-       and Has_Plaintext (S) = Has_Plaintext (S)'Old;
+       and Has_Plaintext (S) = Has_Plaintext (S)'Old
+       and Current_Encryption_Level (S) = Current_Encryption_Level (S)'Old;
 
    --  Push received ciphertext bytes into the session's input buffer.
    --  RFC 8446 5.1: the record layer accepts bytes from the transport.
    --  State is not modified by feeding data.
    procedure Feed_Ciphertext (S : in out Session; Data : in Byte_Seq; Bytes_Fed : out N32)
    with
-     Pre  => Data'First = 0 and Data'Last < N32'Last,
+     Pre  => Data'Length = 0 or else Data'Last < N32'Last,
      Post =>
        Bytes_Fed <= N32 (Data'Length)
        and State (S) = State (S)'Old         --  feeding doesn't change state
@@ -3754,6 +3776,7 @@ private
    type Session (Role : TLS_Role) is record
       --  State
       State      : Connection_State := Idle;
+      Enc_Level  : Encryption_Level := Level_Initial;
       Last_Error : Error_Code := No_Error;
 
       --  I/O buffers
@@ -3870,6 +3893,9 @@ private
       --  so a peer cannot use KeyUpdate as a cheap asymmetric DoS, in the
       --  same shape as the warning-alert and empty-record flood caps.
       Key_Updates_Recvd : Natural range 0 .. Max_Key_Updates := 0;
+
+      --  Post-handshake NewSessionTicket flood cap (client-side, TLS 1.3).
+      NSTs_Recvd : Natural range 0 .. Max_New_Session_Tickets := 0;
 
       --  RFC 8446 4.6.3: a peer's request_update obliges us to send a
       --  KeyUpdate "prior to sending its next Application Data record" --
@@ -4006,12 +4032,16 @@ private
    --  Copies session-level negotiated parameters before HC scrub, fails closed
    --  to Error_State if any authentication or policy invariant is unsatisfied,
    --  and transitions to Connected only when both invariants hold.
-   procedure Commit_Connected_State (S : in out Session; OK : out Boolean)
+   procedure Commit_Connected_State
+     (S          : in out Session;
+      OK         :    out Boolean;
+      Reasm_Used : in     N32 := 0)
    with
      Post =>
        (if OK
         then
           S.State = Connected
+          and S.Enc_Level = Level_Application
           and Auth_Invariant (S)
           and Policy_Invariant (S)
           and Key_Invariant (S)
@@ -4043,6 +4073,9 @@ private
 
    function State (S : Session) return Connection_State
    is (S.State);
+
+   function Current_Encryption_Level (S : Session) return Encryption_Level
+   is (S.Enc_Level);
 
    --  On the CHANNEL counter since the sealed-channel carve: the TLS 1.3
    --  arithmetic backstop, plus the TLS 1.2 crypto cap. The cap disjunct
@@ -4313,7 +4346,10 @@ private
 
    function Session_Security_Invariant (S : Session) return Boolean
    is ((if S.State in Connected | Closing
-        then Auth_Invariant (S) and then Policy_Invariant (S) and then Key_Invariant (S))
+        then Auth_Invariant (S)
+             and then Policy_Invariant (S)
+             and then Key_Invariant (S)
+             and then S.Enc_Level = Level_Application)
        and then (if S.State = Error_State then not Has_Plaintext (S)));
 
    function App_Data_Len (S : Session) return N32

@@ -15,6 +15,7 @@ with SPARKTLS.Handshake.TLS13;
 with SPARKTLS.Handshake.Server_Msgs;
 with SPARKTLS.Key_Schedule;
 with SPARKTLS.Key_Update;
+with SPARKTLS.State_Machine;
 with X509;
 with SPARKTLS.RFLX_Bridge;
 with RFLX.RFLX_Builtin_Types;
@@ -432,6 +433,11 @@ is
       CH1_Random        : constant Bytes_32 := S.HC.Client_Random;
       CH1_Hash          : constant Unsigned_32 := S.HC.CH_Ext_Hash;
       CH1_PSK_Offered   : constant Boolean := S.HC.PSK.Offered;
+      CH1_SNI           : constant Hostname_Buf := S.HC.Peer_SNI;
+      CH1_ALPN          : constant Hostname_Buf := S.HC.Client_ALPN;
+      CH1_ALPN_Count    : constant Natural range 0 .. Max_Config_ALPN_Protocols :=
+        S.HC.Client_ALPN_Count;
+      CH1_ALPN_List     : constant ALPN_Protocol_List := S.HC.Client_ALPN_List;
    begin
       Valid := False;
       Err := Illegal_Parameter;
@@ -550,10 +556,23 @@ is
       end if;
 
       --  RFC 8446 4.1.2: CH2 extensions must be in the same order
-      --  as CH1. Cookie is excluded from the hash in both messages.
-      if S.HC.CH_Ext_Hash /= CH1_Hash then
+      --  as CH1 (excluding cookie/early_data/psk/padding), and immutable
+      --  extension values such as SNI and ALPN MUST NOT change across HRR
+      --  (otherwise a hostile client could select one certificate/policy on
+      --  CH1 and smuggle a different SNI/ALPN into CH2 and ticket binding).
+      if S.HC.CH_Ext_Hash /= CH1_Hash
+        or else S.HC.Peer_SNI /= CH1_SNI
+        or else S.HC.Client_ALPN_Count /= CH1_ALPN_Count
+        or else S.HC.Client_ALPN /= CH1_ALPN
+      then
          return;
       end if;
+      for I in ALPN_Index loop
+         exit when I > CH1_ALPN_Count;
+         if S.HC.Client_ALPN_List (I) /= CH1_ALPN_List (I) then
+            return;
+         end if;
+      end loop;
 
       --  RFC 8446 4.1.2: CH2 may UPDATE pre_shared_key (new binders), not
       --  drop it (BoGo Resume-Server-OmitAllPSKsOnSecondClientHello expects
@@ -1752,6 +1771,31 @@ is
                return;
             end if;
          end;
+         declare
+            Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+              (Role     => Role_Server,
+               Version  => TLS_1_3,
+               HRR_Done => S.HC.HRR_Sent,
+               others   => <>);
+            Old_Lvl : constant Encryption_Level := S.Enc_Level;
+            Next_St : Connection_State;
+            SM_OK   : Boolean;
+         begin
+            SPARKTLS.State_Machine.Guard_Transition
+              (From       => S.State,
+               Event      => SPARKTLS.State_Machine.Ev_Hello_Retry_Request,
+               Level      => S.Enc_Level,
+               Ctx        => Ctx,
+               Reasm_Used => 0,
+               Next       => Next_St,
+               OK         => SM_OK);
+            if not SM_OK or else Next_St /= Wait_Client_Hello_Retry then
+               Send_Alert_And_Error (S, Unexpected_Message, Result);
+               return;
+            end if;
+            SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+              (S.State, SPARKTLS.State_Machine.Ev_Hello_Retry_Request, Old_Lvl, Ctx);
+         end;
          Set_State (S, Wait_Client_Hello_Retry);
          S.HC.HRR_Sent := True;
          --  RFC 8446 4.1.4: at-most-one-HRR invariant. After
@@ -1969,6 +2013,34 @@ is
 
       --  Derive application keys now (using transcript through server Finished)
       Derive_App_Keys (S, TLS13_Suite (Flight_Suite));
+      pragma Assert_And_Cut (Server_Active (S));
+
+      declare
+         Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+           (Role        => Role_Server,
+            Version     => TLS_1_3,
+            PSK_Resumed => S.HC.Using_PSK,
+            HRR_Done    => S.HC.HRR_Sent,
+            others      => <>);
+         Old_Lvl : constant Encryption_Level := S.Enc_Level;
+         Next_St : Connection_State;
+         SM_OK   : Boolean;
+      begin
+         SPARKTLS.State_Machine.Guard_Transition
+           (From       => S.State,
+            Event      => SPARKTLS.State_Machine.Ev_Client_Hello,
+            Level      => S.Enc_Level,
+            Ctx        => Ctx,
+            Reasm_Used => 0,
+            Next       => Next_St,
+            OK         => SM_OK);
+         if not SM_OK or else Next_St /= Server_Hello_Sent then
+            Send_Alert_And_Error (S, Unexpected_Message, Result);
+            return;
+         end if;
+         SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+           (S.State, SPARKTLS.State_Machine.Ev_Client_Hello, Old_Lvl, Ctx);
+      end;
 
       Set_State (S, Server_Hello_Sent);
       Result := Has_Output;
@@ -2395,9 +2467,63 @@ is
             Send_Encrypted_Alert (S, Certificate_Required, Result);
             return;
          end if;
+         declare
+            Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+              (Role                => Role_Server,
+               Version             => TLS_1_3,
+               PSK_Resumed         => S.HC.Using_PSK,
+               Cert_Requested      => S.HC.Cfg.Request_Client_Cert,
+               Client_Cert_Present => False,
+               others              => <>);
+            Old_Lvl : constant Encryption_Level := S.Enc_Level;
+            Next_St : Connection_State;
+            SM_OK   : Boolean;
+         begin
+            SPARKTLS.State_Machine.Guard_Transition
+              (From       => S.State,
+               Event      => SPARKTLS.State_Machine.Ev_Certificate,
+               Level      => S.Enc_Level,
+               Ctx        => Ctx,
+               Reasm_Used => Used (D.Reasm),
+               Next       => Next_St,
+               OK         => SM_OK);
+            if not SM_OK or else Next_St /= Wait_Client_Finished then
+               Send_Encrypted_Alert (S, Unexpected_Message, Result);
+               return;
+            end if;
+            SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+              (S.State, SPARKTLS.State_Machine.Ev_Certificate, Old_Lvl, Ctx);
+         end;
          Set_State (S, Wait_Client_Finished);
       else
          S.Auth.Client_Cert_Presented := True;
+         declare
+            Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+              (Role                => Role_Server,
+               Version             => TLS_1_3,
+               PSK_Resumed         => S.HC.Using_PSK,
+               Cert_Requested      => S.HC.Cfg.Request_Client_Cert,
+               Client_Cert_Present => True,
+               others              => <>);
+            Old_Lvl : constant Encryption_Level := S.Enc_Level;
+            Next_St : Connection_State;
+            SM_OK   : Boolean;
+         begin
+            SPARKTLS.State_Machine.Guard_Transition
+              (From       => S.State,
+               Event      => SPARKTLS.State_Machine.Ev_Certificate,
+               Level      => S.Enc_Level,
+               Ctx        => Ctx,
+               Reasm_Used => Used (D.Reasm),
+               Next       => Next_St,
+               OK         => SM_OK);
+            if not SM_OK or else Next_St /= Wait_Client_Cert_Verify then
+               Send_Encrypted_Alert (S, Unexpected_Message, Result);
+               return;
+            end if;
+            SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+              (S.State, SPARKTLS.State_Machine.Ev_Certificate, Old_Lvl, Ctx);
+         end;
          Set_State (S, Wait_Client_Cert_Verify);
       end if;
    end Handle_Client_Cert_13;
@@ -2672,6 +2798,33 @@ is
          end;
       end if;
 
+      declare
+         Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+           (Role                => Role_Server,
+            Version             => TLS_1_3,
+            PSK_Resumed         => S.HC.Using_PSK,
+            Cert_Requested      => S.HC.Cfg.Request_Client_Cert,
+            Client_Cert_Present => S.Auth.Client_Cert_Presented,
+            others              => <>);
+         Old_Lvl : constant Encryption_Level := S.Enc_Level;
+         Next_St : Connection_State;
+         SM_OK   : Boolean;
+      begin
+         SPARKTLS.State_Machine.Guard_Transition
+           (From       => S.State,
+            Event      => SPARKTLS.State_Machine.Ev_Certificate_Verify,
+            Level      => S.Enc_Level,
+            Ctx        => Ctx,
+            Reasm_Used => Used (D.Reasm),
+            Next       => Next_St,
+            OK         => SM_OK);
+         if not SM_OK or else Next_St /= Wait_Client_Finished then
+            Send_Encrypted_Alert (S, Unexpected_Message, Result);
+            return;
+         end if;
+         SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+           (S.State, SPARKTLS.State_Machine.Ev_Certificate_Verify, Old_Lvl, Ctx);
+      end;
       Set_State (S, Wait_Client_Finished);
    end Handle_Client_CertVerify_13;
 
@@ -3573,7 +3726,7 @@ is
          declare
             Connected_OK : Boolean;
          begin
-            Commit_Connected_State (S, Connected_OK);
+            Commit_Connected_State (S, Connected_OK, Reasm_Used => Used (D.Reasm));
             if not Connected_OK then
                Result := Error_Alert;
                return;
@@ -4012,6 +4165,7 @@ is
      Post =>
        Post_HS_Reasm.Used (S.Post_HS) = 0
        and then S.State = S.State'Old
+       and then S.Enc_Level = S.Enc_Level'Old
        and then Auth_Invariant (S) = Auth_Invariant (S)'Old
        and then Policy_Invariant (S) = Policy_Invariant (S)'Old
        and then Key_Invariant (S) = Key_Invariant (S)'Old
@@ -4021,6 +4175,18 @@ is
    begin
       Post_HS_Reasm.Reset (S.Post_HS);
    end Reset_Post_HS_Reasm;
+
+   procedure Append_Post_HS_Reasm (S : in out Session; Chunk : in Post_HS_Reasm.Wire_Chunk)
+   with
+     Pre  =>
+       Chunk'Length <= Post_HS_Reasm.Free_Space (S.Post_HS)
+       and then Session_Security_Invariant (S),
+     Post => Session_Security_Invariant (S);
+
+   procedure Append_Post_HS_Reasm (S : in out Session; Chunk : in Post_HS_Reasm.Wire_Chunk) is
+   begin
+      Post_HS_Reasm.Append (S.Post_HS, Chunk);
+   end Append_Post_HS_Reasm;
 
    --  RFC 8446 4.6.3. The peer's KeyUpdate rotates its WRITE key, which
    --  for a server is S.Client_App (our read direction). A request_update
@@ -4211,15 +4377,15 @@ is
               N32'Min (N32'Min (Wanted (S.Post_HS), Free_Space (S.Post_HS)), Plain_Len - Pos);
          begin
             if Take > 0 then
-               Append
-                 (S.Post_HS, Plaintext (Plaintext'First + Pos .. Plaintext'First + Pos + Take - 1));
+               Append_Post_HS_Reasm
+                 (S, Plaintext (Plaintext'First + Pos .. Plaintext'First + Pos + Take - 1));
                Pos := Pos + Take;
             end if;
             pragma Assert (Session_Security_Invariant (S));
 
             if Message_Too_Large (S.Post_HS) or else (Take = 0 and then not Has_Message (S.Post_HS))
             then
-               Reset (S.Post_HS);
+               Reset_Post_HS_Reasm (S);
                Send_Encrypted_Alert (S, Decode_Error, Result);
                return;
             end if;
@@ -4244,6 +4410,13 @@ is
                end;
             end if;
          end;
+         pragma Assert_And_Cut
+           (Pos <= Plain_Len
+            and then Result = OK
+            and then Session_Security_Invariant (S)
+            and then Plaintext'First = 0
+            and then Plaintext'Last < IO_Buffer_Capacity
+            and then Plain_Len <= N32 (Plaintext'Length));
       end loop;
    end Process_Post_HS_Handshake_Bytes;
 
@@ -4512,7 +4685,9 @@ is
                   --  unexpected_message (tlsfuzzer empty-alert); a 1-byte
                   --  alert below is a truncated one, decode_error.
                   Send_Encrypted_Alert (S, Unexpected_Message, Result);
-               elsif Plain_Len < 2 then
+               elsif Plain_Len /= 2 then
+                  --  RFC 8446 5.1: alert records MUST contain a single 2-byte
+                  --  alert (neither fragmented nor coalesced).
                   declare
                      Ignored_A : N32;
                   begin
@@ -4554,6 +4729,24 @@ is
                            Keys      => S.Server_App,
                            Output    => S.Output,
                            Bytes_Out => Ignored_A);
+                     end;
+                     declare
+                        Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+                          (Role    => Role_Server,
+                           Version => TLS_1_3,
+                           others  => <>);
+                        Next_St : Connection_State;
+                        SM_OK   : Boolean;
+                     begin
+                        SPARKTLS.State_Machine.Guard_Transition
+                          (From       => S.State,
+                           Event      => SPARKTLS.State_Machine.Ev_Close_Notify,
+                           Level      => S.Enc_Level,
+                           Ctx        => Ctx,
+                           Reasm_Used => 0,
+                           Next       => Next_St,
+                           OK         => SM_OK);
+                        pragma Assert (SM_OK and then Next_St = Closing);
                      end;
                      Set_State (S, Closing);
                   end if;
@@ -4634,6 +4827,36 @@ is
             if Output_Pending (S) > 0 then
                Result := Has_Output;
             else
+               declare
+                  Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+                    (Role           => Role_Server,
+                     Version        => TLS_1_3,
+                     PSK_Resumed    => S.HC.Using_PSK,
+                     Cert_Requested => S.HC.Cfg.Request_Client_Cert,
+                     others         => <>);
+                  Old_Lvl : constant Encryption_Level := S.Enc_Level;
+                  Next_St : Connection_State;
+                  SM_OK   : Boolean;
+               begin
+                  SPARKTLS.State_Machine.Guard_Transition
+                    (From       => S.State,
+                     Event      => SPARKTLS.State_Machine.Ev_Finished,
+                     Level      => S.Enc_Level,
+                     Ctx        => Ctx,
+                     Reasm_Used => 0,
+                     Next       => Next_St,
+                     OK         => SM_OK);
+                  if not SM_OK
+                    or else (if S.HC.Cfg.Request_Client_Cert and not S.HC.Using_PSK
+                             then Next_St /= Wait_Client_Certificate
+                             else Next_St /= Wait_Client_Finished)
+                  then
+                     Send_Encrypted_Alert (S, Unexpected_Message, Result);
+                     return;
+                  end if;
+                  SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+                    (S.State, SPARKTLS.State_Machine.Ev_Finished, Old_Lvl, Ctx);
+               end;
                if S.HC.Cfg.Request_Client_Cert and not S.HC.Using_PSK then
                   Set_State (S, Wait_Client_Certificate);
                else

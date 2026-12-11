@@ -245,12 +245,15 @@ is
       end if;
 
       declare
-         DLen       : constant N32 := N32 (Data'Length);
-         LL         : constant N32 := N32 (Data (0)) * 256 + N32 (Data (1));
-         Pos        : N32 := 2;
-         Bad        : Boolean := False;
-         Iter_Count : N32 := 0;
-         Cap        : constant N32 := HC.Cfg.DoS_Caps.Max_Key_Shares;
+         DLen         : constant N32 := N32 (Data'Length);
+         LL           : constant N32 := N32 (Data (0)) * 256 + N32 (Data (1));
+         Pos          : N32 := 2;
+         Bad          : Boolean := False;
+         Iter_Count   : N32 := 0;
+         Cap          : constant N32 := HC.Cfg.DoS_Caps.Max_Key_Shares;
+         subtype Seen_Unk_Range is N32 range 1 .. 32;
+         Seen_Unk     : array (Seen_Unk_Range) of Unsigned_16 := (others => 0);
+         Seen_Unk_Cnt : N32 := 0;
       begin
          if 2 + LL /= DLen then
             HC.Ext_Parse_Err := Decode_Error;
@@ -260,6 +263,7 @@ is
          while not Bad and then Pos < DLen and then Iter_Count < Cap loop
             pragma Loop_Invariant (Pos >= 2 and then Pos <= DLen);
             pragma Loop_Invariant (Iter_Count <= Cap);
+            pragma Loop_Invariant (Seen_Unk_Cnt <= 32);
             pragma Loop_Invariant (HC.Legacy_Session_ID_Len = HC.Legacy_Session_ID_Len'Loop_Entry);
             pragma Loop_Invariant (if HC.Cfg.Local'Loop_Entry /= null then HC.Cfg.Local /= null);
             pragma
@@ -355,7 +359,36 @@ is
                        (Data, Pos, HC.KE.MLKEM1024_Peer_EK, HC.Client_Has_MLKEM1024);
                      Pos := Pos + 4 + KL;
                   else
-                     Pos := Pos + 4 + KL;
+                     --  RFC 8446 4.2.8: key_exchange<1..2^16-1> MUST be
+                     --  non-empty, and clients MUST NOT offer multiple
+                     --  KeyShareEntry values for the same group (even for
+                     --  unrecognized/GREASE groups).
+                     if KL = 0 then
+                        Bad := True;
+                     else
+                        for J in N32 range 1 .. Seen_Unk_Cnt loop
+                           pragma Loop_Invariant (Seen_Unk_Cnt <= 32);
+                           pragma Loop_Invariant
+                             (HC.Legacy_Session_ID_Len = HC.Legacy_Session_ID_Len'Loop_Entry);
+                           pragma Loop_Invariant
+                             (if HC.Cfg.Local'Loop_Entry /= null then HC.Cfg.Local /= null);
+                           pragma Loop_Invariant
+                             (if HC.Cfg.Local'Loop_Entry /= null
+                                  and then Local_Config_Valid (HC.Cfg.Local'Loop_Entry)
+                                then Local_Config_Valid (HC.Cfg.Local));
+                           if Seen_Unk (J) = Group then
+                              HC.Ext_Parse_Err := Illegal_Parameter;
+                              return;
+                           end if;
+                        end loop;
+                        if Seen_Unk_Cnt < 32 then
+                           Seen_Unk_Cnt := Seen_Unk_Cnt + 1;
+                           Seen_Unk (Seen_Unk_Cnt) := Group;
+                        else
+                           Bad := True;
+                        end if;
+                        Pos := Pos + 4 + KL;
+                     end if;
                   end if;
                end;
             end if;
@@ -671,30 +704,20 @@ is
          return;
       end if;
 
-      if 2 <= Data'Last and then 1 < 1 + List_Len then
-         Check_At (1);
-      end if;
-      if 4 <= Data'Last and then 3 < 1 + List_Len then
-         Check_At (3);
-      end if;
-      if 6 <= Data'Last and then 5 < 1 + List_Len then
-         Check_At (5);
-      end if;
-      if 8 <= Data'Last and then 7 < 1 + List_Len then
-         Check_At (7);
-      end if;
-      if 10 <= Data'Last and then 9 < 1 + List_Len then
-         Check_At (9);
-      end if;
-      if 12 <= Data'Last and then 11 < 1 + List_Len then
-         Check_At (11);
-      end if;
-      if 14 <= Data'Last and then 13 < 1 + List_Len then
-         Check_At (13);
-      end if;
-      if 16 <= Data'Last and then 15 < 1 + List_Len then
-         Check_At (15);
-      end if;
+      --  RFC 8446 4.2.1: scan every 2-byte version entry in versions<2..254>
+      --  (up to 127 entries). Stopping after 8 entries caused clients with
+      --  GREASE/draft versions ahead of 0x0304 to miss TLS 1.3.
+      for I in N32 range 0 .. (List_Len / 2) - 1 loop
+         pragma Loop_Invariant (HC.Legacy_Session_ID_Len = HC.Legacy_Session_ID_Len'Loop_Entry);
+         pragma Loop_Invariant (if HC.Cfg.Local'Loop_Entry /= null then HC.Cfg.Local /= null);
+         pragma Loop_Invariant
+           (if HC.Cfg.Local'Loop_Entry /= null and then HC.Cfg.Local'Loop_Entry.Has_Identity
+            then HC.Cfg.Local /= null and then HC.Cfg.Local.Has_Identity);
+         pragma Loop_Invariant
+           (if Local_Config_Valid (HC.Cfg.Local'Loop_Entry)
+            then Local_Config_Valid (HC.Cfg.Local));
+         Check_At (1 + 2 * I);
+      end loop;
    end Parse_Supported_Versions_Data;
 
    procedure Parse_Supported_Versions_Extension
@@ -1705,10 +1728,10 @@ is
 
       --  Record extension order fingerprint (rolling polynomial hash).
       --  Skip the extensions RFC 8446 4.1.2 lets CH2 add, drop or change:
-      --  cookie (0x002C, added after HRR), early_data (0x002A, removed
-      --  after HRR) and pre_shared_key (0x0029, updated -- or dropped, as
-      --  BoringSSL does -- after HRR).
-      if Code not in 16#002C# | 16#002A# | 16#0029# then
+      --  padding (0x0015, added/removed/resized), cookie (0x002C, added
+      --  after HRR), early_data (0x002A, removed after HRR) and
+      --  pre_shared_key (0x0029, updated -- or dropped -- after HRR).
+      if Code not in 16#0015# | 16#002C# | 16#002A# | 16#0029# then
          HC.CH_Ext_Hash := HC.CH_Ext_Hash * 31 xor Code;
          --  Saturating increment: the loop bound (max ~16K extensions
          --  in a 64K extensions field) is far below Natural'Last but

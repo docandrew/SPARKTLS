@@ -113,8 +113,9 @@ is
    procedure Inject_App_Data (S : in out Session; Data : Byte_Seq);
    function App_Data_Zeroed (S : Session) return Boolean;
 
-   --  Non-ghost views of both traffic key sets, for the Error_State scrub
-   --  regression (SPARKTLS.Client_App / Server_App are ghost).
+   --  Non-ghost views of traffic key sets, for adversarial and scrub tests
+   --  (SPARKTLS.Client_App / Server_App are ghost).
    function Client_Keys (S : Session) return Traffic_Keys;
    function Server_Keys (S : Session) return Traffic_Keys;
+   function Server_HS_Keys (S : Session) return Traffic_Keys;
 end SPARKTLS.Test_Support;

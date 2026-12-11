@@ -803,7 +803,7 @@ begin
    --  13. Round 2 Family 3: TLS 1.3 server rejects CH2 Client_Random mutation
    --      and Legacy_Session_ID mutation after HelloRetryRequest
    ---------------------------------------------------------------------------
-   for Mut_Mode in 1 .. 2 loop
+   for Mut_Mode in 0 .. 4 loop
       declare
          C_Cfg, S_Cfg : Config;
          Cli          : Client_Session;
@@ -815,10 +815,18 @@ begin
          --  Client (FIPS) sends supported_groups=[P-256, P-384] and key_share=[P-256].
          --  In CH1 on the wire, replace 0x0017 (P-256) with GREASE 0x0A0A so Server
          --  must emit HRR(P-384), which Client accepts to emit genuine CH2(P-384).
+         --  Mode 0: no SNI/ALPN (CH1 < 256B no padding, CH2 >= 256B adds padding 0x0015).
+         --  Modes 1..4: SNI + ALPN present so CH1 & CH2 both carry padding, isolating
+         --  each individual CH2 mutation (random, session_id, SNI, ALPN).
          C_Cfg.Versions := TLS_1_3_Only;
          C_Cfg.Skip_Verify := True;
          C_Cfg.Offer_Post_Quantum := False;
          C_Cfg.Get_Time := Fixed_Now'Unrestricted_Access;
+         if Mut_Mode /= 0 then
+            C_Cfg.Server_Name := To_Name ("host-a.example");
+            C_Cfg.ALPN := To_Name ("h2");
+            S_Cfg.ALPN := To_Name ("h2");
+         end if;
 
          S_Cfg.Versions := TLS_1_3_Only;
          S_Cfg.Local := Id'Unchecked_Access;
@@ -855,34 +863,81 @@ begin
          --  Locate CH2 handshake record (skip optional leading 6-byte CCS record)
          declare
             Off : N32 := 0;
+            Patched : Boolean := False;
          begin
             while Off + 5 <= C_N and then C_Out (Off) = 16#14# loop
                Off := Off + 5 + N32 (C_Out (Off + 3)) * 256 + N32 (C_Out (Off + 4));
             end loop;
-            Check ((if Mut_Mode = 1 then "r2-F3 HRR random setup: CH2 found"
-                    else "r2-F3 HRR session_id setup: CH2 found"),
+            Check ((if Mut_Mode = 0 then "r4-T3 HRR padding-added setup: CH2 found"
+                    elsif Mut_Mode = 1 then "r2-F3 HRR random setup: CH2 found"
+                    elsif Mut_Mode = 2 then "r2-F3 HRR session_id setup: CH2 found"
+                    elsif Mut_Mode = 3 then "r4-T3 HRR SNI setup: CH2 found"
+                    else "r4-T3 HRR ALPN setup: CH2 found"),
                    Off + 5 + 4 + 2 + 32 + 1 <= C_N
                    and then C_Out (Off) = 16#16#
                    and then C_Out (Off + 5) = 16#01#);
             if Off + 5 + 4 + 2 + 32 + 1 <= C_N and then C_Out (Off) = 16#16# then
-               if Mut_Mode = 1 then
+               if Mut_Mode = 0 then
+                  Patched := True;  --  control: no mutation (padding added in CH2)
+               elsif Mut_Mode = 1 then
                   --  Flip byte 0 of CH2 client_random (rec_hdr=5, hs_hdr=4, ver=2)
                   C_Out (Off + 11) := C_Out (Off + 11) xor 16#FF#;
-               else
+                  Patched := True;
+               elsif Mut_Mode = 2 then
                   --  Flip byte 0 of CH2 legacy_session_id (after random=32, sid_len=1)
                   if C_Out (Off + 43) > 0 and then Off + 44 < C_N then
                      C_Out (Off + 44) := C_Out (Off + 44) xor 16#FF#;
+                     Patched := True;
                   end if;
+               elsif Mut_Mode = 3 then
+                  --  Mutate "host-a" -> "host-b" inside CH2 SNI extension
+                  for I in Off + 45 .. C_N - 6 loop
+                     if C_Out (I) = Character'Pos ('h')
+                       and then C_Out (I + 1) = Character'Pos ('o')
+                       and then C_Out (I + 2) = Character'Pos ('s')
+                       and then C_Out (I + 3) = Character'Pos ('t')
+                       and then C_Out (I + 4) = Character'Pos ('-')
+                       and then C_Out (I + 5) = Character'Pos ('a')
+                     then
+                        C_Out (I + 5) := Character'Pos ('b');
+                        Patched := True;
+                        exit;
+                     end if;
+                  end loop;
+               else
+                  --  Mutate ALPN "h2" (00 10 00 05 00 03 02 'h' '2') -> "h3"
+                  for I in Off + 45 .. C_N - 9 loop
+                     if C_Out (I) = 16#00# and then C_Out (I + 1) = 16#10#
+                       and then C_Out (I + 6) = 16#02#
+                       and then C_Out (I + 7) = Character'Pos ('h')
+                       and then C_Out (I + 8) = Character'Pos ('2')
+                     then
+                        C_Out (I + 8) := Character'Pos ('3');
+                        Patched := True;
+                        exit;
+                     end if;
+                  end loop;
                end if;
                Feed_All (Srv, C_Out (0 .. C_N - 1));
                Step_Server (Srv, Test_Pool.Handshakes, S_Out, S_N, S_Act);
-               if Mut_Mode = 1 then
+               if Mut_Mode = 0 then
+                  Check ("r4-T3 HRR control: CH2 with RFC 8446 4.1.2 padding accepted",
+                         State (Srv) /= Error_State and then S_N > 0);
+               elsif Mut_Mode = 1 then
                   Check ("r2-F3: HRR CH2 Client_Random mutation rejected (Illegal_Parameter)",
-                         State (Srv) = Error_State
+                         Patched and then State (Srv) = Error_State
+                         and then Last_Error (Srv) = Illegal_Parameter);
+               elsif Mut_Mode = 2 then
+                  Check ("r2-F3: HRR CH2 Legacy_Session_ID mutation rejected (Illegal_Parameter)",
+                         Patched and then State (Srv) = Error_State
+                         and then Last_Error (Srv) = Illegal_Parameter);
+               elsif Mut_Mode = 3 then
+                  Check ("r4-T3: HRR CH2 SNI mutation rejected (Illegal_Parameter)",
+                         Patched and then State (Srv) = Error_State
                          and then Last_Error (Srv) = Illegal_Parameter);
                else
-                  Check ("r2-F3: HRR CH2 Legacy_Session_ID mutation rejected (Illegal_Parameter)",
-                         State (Srv) = Error_State
+                  Check ("r4-T3: HRR CH2 ALPN mutation rejected (Illegal_Parameter)",
+                         Patched and then State (Srv) = Error_State
                          and then Last_Error (Srv) = Illegal_Parameter);
                end if;
             end if;

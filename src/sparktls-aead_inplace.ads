@@ -42,6 +42,9 @@ package SPARKTLS.AEAD_InPlace with SPARK_Mode is
      Global => null,
      Pre    => CT_First in Storage'Range
                and then CT_Last in CT_First .. Storage'Last
+               and then CT_Last <= RBT.Index (N32'Last)
+               and then N32 (CT_Last) - N32 (CT_First) < N32'Last
+               and then AAD'First = 0
                and then AAD'Last < N32'Last;
 
    --  AES-256-GCM encrypt Storage (CT_First .. CT_Last) in place; Tag out.
@@ -57,6 +60,9 @@ package SPARKTLS.AEAD_InPlace with SPARK_Mode is
      Global => null,
      Pre    => CT_First in Storage'Range
                and then CT_Last in CT_First .. Storage'Last
+               and then CT_Last <= RBT.Index (N32'Last)
+               and then N32 (CT_Last) - N32 (CT_First) < N32'Last
+               and then AAD'First = 0
                and then AAD'Last < N32'Last;
 
    procedure GCM_Encrypt_Prepared
@@ -71,6 +77,8 @@ package SPARKTLS.AEAD_InPlace with SPARK_Mode is
      Global => null,
      Pre    => CT_First in Storage'Range
                and then CT_Last in CT_First .. Storage'Last
+               and then CT_Last <= RBT.Index (N32'Last)
+               and then N32 (CT_Last) - N32 (CT_First) < N32'Last
                and then SPARKTLSCrypto.AES_GCM.Is_Prepared (Context)
                and then AAD'First = 0
                and then AAD'Last < N32'Last;
@@ -90,6 +98,8 @@ package SPARKTLS.AEAD_InPlace with SPARK_Mode is
      Global => null,
      Pre    => CT_First in Storage'Range
                and then CT_Last in CT_First .. Storage'Last
+               and then CT_Last <= RBT.Index (N32'Last)
+               and then N32 (CT_Last) - N32 (CT_First) < N32'Last
                and then AAD'First = 0
                and then AAD'Last < N32'Last
                and then I64 (N32 (CT_Last) - N32 (CT_First) + 1) + I64 (AAD'Length) + 192

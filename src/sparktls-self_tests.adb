@@ -5,6 +5,7 @@ with SPARKNaCl.Hashing.SHA384;
 with SPARKTLSCrypto.AES_GCM;
 with SPARKTLSCrypto.Ed25519;
 with SPARKTLSCrypto.HKDF;
+with SPARKTLSCrypto.HKDF384;
 with SPARKTLSCrypto.HMAC384;
 with SPARKTLSCrypto.Hashing.SHA256;
 with SPARKTLSCrypto.Hashing.SHA512;
@@ -48,14 +49,18 @@ is
       OK := Byte_Seq (D) = V.HMAC_SHA256;
    end HMAC_SHA256;
 
-   procedure HMAC_SHA384_KAT (OK : out Boolean) is
+   procedure HMAC_SHA384_KAT (OK : out Boolean)
+   with Post => True
+   is
       D : SPARKTLSCrypto.HMAC384.Digest_384;
    begin
       SPARKTLSCrypto.HMAC384.HMAC_SHA_384 (D, V.HMAC_Msg, V.HMAC_Key);
       OK := Byte_Seq (D) = V.HMAC_SHA384;
    end HMAC_SHA384_KAT;
 
-   procedure SHA512_KAT (OK : out Boolean) is
+   procedure SHA512_KAT (OK : out Boolean)
+   with Post => True
+   is
       D : SPARKTLSCrypto.Hashing.SHA512.Digest;
    begin
       SPARKTLSCrypto.Hashing.SHA512.Hash (D, V.SHA512_Msg);
@@ -66,7 +71,9 @@ is
    --  AES-GCM
    ----------------------------------------------------------------------------
 
-   procedure GCM_KAT (OK : out Boolean) is
+   procedure GCM_KAT (OK : out Boolean)
+   with Post => True
+   is
       use SPARKTLSCrypto.AES_GCM;
       C128 : Byte_Seq (V.GCM128_Enc_PT'Range);
       C256 : Byte_Seq (V.GCM256_Enc_PT'Range);
@@ -101,36 +108,69 @@ is
    --  Key derivation
    ----------------------------------------------------------------------------
 
-   procedure HKDF_KAT (OK : out Boolean) is
+   procedure HKDF_KAT (OK : out Boolean)
+   with Post => True
+   is
       use SPARKTLSCrypto.HKDF;
-      PRK : SPARKTLSCrypto.Hashing.SHA256.Digest;
-      OKM : OKM_Seq (0 .. V.HKDF_OKM'Length - 1);
+      PRK    : SPARKTLSCrypto.Hashing.SHA256.Digest;
+      OKM    : OKM_Seq (0 .. V.HKDF_OKM'Length - 1);
+      PRK384 : SPARKNaCl.Hashing.SHA384.Digest;
+      OKM384 : SPARKTLSCrypto.HKDF384.OKM384_Seq (0 .. V.HKDF384_OKM'Length - 1);
    begin
       Extract (PRK, V.HKDF_IKM, V.HKDF_Salt);
       Expand (OKM, PRK, V.HKDF_Info);
-      OK := (for all I in OKM'Range => OKM (I) = V.HKDF_OKM (I));
+      if not (for all I in OKM'Range => OKM (I) = V.HKDF_OKM (I)) then
+         OK := False;
+         return;
+      end if;
+      SPARKTLSCrypto.HKDF384.Extract (PRK384, V.HKDF_IKM, V.HKDF_Salt);
+      SPARKTLSCrypto.HKDF384.Expand (OKM384, PRK384, V.HKDF_Info);
+      OK := (for all I in OKM384'Range => OKM384 (I) = V.HKDF384_OKM (I));
    end HKDF_KAT;
 
-   procedure TLS12_PRF_KAT (OK : out Boolean) is
-      Master : Byte_Seq (V.TLS12_Master'Range);
+   procedure TLS12_PRF_KAT (OK : out Boolean)
+   with Post => True
+   is
+      Master    : Byte_Seq (V.TLS12_Master'Range);
+      Master384 : Byte_Seq (V.TLS12_Master_384'Range);
    begin
       SPARKTLS.Key_Schedule_12.PRF_SHA256
         (Master, V.TLS12_PMS, "extended master secret", V.TLS12_Session_Hash);
-      OK := Master = V.TLS12_Master;
+      if Master /= V.TLS12_Master then
+         OK := False;
+         return;
+      end if;
+      SPARKTLS.Key_Schedule_12.PRF_SHA384
+        (Master384, V.TLS12_PMS, "extended master secret", V.TLS12_Session_Hash_384);
+      OK := Master384 = V.TLS12_Master_384;
    end TLS12_PRF_KAT;
 
-   procedure TLS13_KDF_KAT (OK : out Boolean) is
-      OKM : SPARKTLSCrypto.HKDF.OKM_Seq (0 .. V.TLS13_Derived'Length - 1);
+   procedure TLS13_KDF_KAT (OK : out Boolean)
+   with Post => True
+   is
+      OKM    : SPARKTLSCrypto.HKDF.OKM_Seq (0 .. V.TLS13_Derived'Length - 1);
+      OKM384 : SPARKTLSCrypto.HKDF384.OKM384_Seq (0 .. V.TLS13_Derived_384'Length - 1);
    begin
       SPARKTLS.Key_Schedule.Expand_Label (OKM, V.TLS13_Secret, "derived", V.TLS13_Context);
-      OK := (for all I in OKM'Range => OKM (I) = V.TLS13_Derived (I));
+      if not (for all I in OKM'Range => OKM (I) = V.TLS13_Derived (I)) then
+         OK := False;
+         return;
+      end if;
+      SPARKTLS.Key_Schedule.Expand_Label_384
+        (OKM384,
+         SPARKNaCl.Hashing.SHA384.Digest (V.TLS13_Secret_384),
+         "derived",
+         V.TLS13_Context_384);
+      OK := (for all I in OKM384'Range => OKM384 (I) = V.TLS13_Derived_384 (I));
    end TLS13_KDF_KAT;
 
    ----------------------------------------------------------------------------
    --  Elliptic curves
    ----------------------------------------------------------------------------
 
-   procedure ECDSA_KAT (OK : out Boolean) is
+   procedure ECDSA_KAT (OK : out Boolean)
+   with Post => True
+   is
       R256, S256 : SPARKTLSCrypto.P256.ECDSA.ECDSA_Sig_Half;
       R384, S384 : Byte_Seq (0 .. 47);
    begin
@@ -150,7 +190,9 @@ is
                    (V.P384_Hash, V.P384_Qx, V.P384_Qy, V.P384_R, V.P384_S);
    end ECDSA_KAT;
 
-   procedure ECDH_KAT (OK : out Boolean) is
+   procedure ECDH_KAT (OK : out Boolean)
+   with Post => True
+   is
       use SPARKTLSCrypto.P256.Point;
       Peer  : P256_Jacobian;
       Valid : U32;
@@ -178,10 +220,13 @@ is
    --  RSA
    ----------------------------------------------------------------------------
 
-   procedure RSA_KAT (OK : out Boolean) is
+   procedure RSA_KAT (OK : out Boolean)
+   with Post => True
+   is
       use SPARKTLSCrypto.RSA;
       CRT     : CRT_Params;
       Sig     : Byte_Seq (0 .. V.RSA_N'Length - 1);
+      Bad_Sig : Byte_Seq (0 .. V.RSA_N'Length - 1);
       Sig_Len : N32;
    begin
       CRT.Valid := True;
@@ -203,16 +248,58 @@ is
          Blind     => Blind_RSA,
          Pub_Exp   => V.RSA_E,
          CRT       => CRT);
-      OK := OK and then Sig_Len = V.RSA_Sig'Length and then Sig = V.RSA_Sig
-        and then Verify_PKCS1_v1_5_SHA256
-                   (V.RSA_Hash, V.RSA_N, V.RSA_N'Length, V.RSA_E, V.RSA_Sig, V.RSA_Sig'Length);
+      if not OK
+        or else Sig_Len /= V.RSA_Sig'Length
+        or else Sig /= V.RSA_Sig
+        or else not Verify_PKCS1_v1_5_SHA256
+                      (V.RSA_Hash, V.RSA_N, V.RSA_N'Length, V.RSA_E,
+                       V.RSA_Sig, V.RSA_Sig'Length)
+      then
+         OK := False;
+         return;
+      end if;
+
+      --  RSA-PSS-RSAE-SHA256 (RFC 8017 8.1, mandatory for RSA in TLS 1.3):
+      --  deterministic KAT covering Sign_PSS, Verify_PSS_SHA256, and forged
+      --  signature rejection.
+      Sign_PSS
+        (M_Hash    => V.RSA_Hash,
+         Hash_Len  => 32,
+         Hash_Alg  => PSS_SHA256,
+         Modulus   => V.RSA_N,
+         Mod_Len   => V.RSA_N'Length,
+         Priv_Exp  => V.RSA_D,
+         Salt      => V.RSA_PSS_Salt,
+         Signature => Sig,
+         Sig_Len   => Sig_Len,
+         OK        => OK,
+         Blind     => Blind_RSA,
+         Pub_Exp   => V.RSA_E,
+         CRT       => CRT);
+      if not OK
+        or else Sig_Len /= V.RSA_PSS_Sig'Length
+        or else Sig /= V.RSA_PSS_Sig
+        or else not Verify_PSS_SHA256
+                      (V.RSA_Hash, V.RSA_N, V.RSA_N'Length, V.RSA_E,
+                       V.RSA_PSS_Sig, V.RSA_PSS_Sig'Length)
+      then
+         OK := False;
+         return;
+      end if;
+      Bad_Sig := V.RSA_PSS_Sig;
+      Bad_Sig (0) := Bad_Sig (0) xor 1;
+      OK := not Verify_PSS_SHA256
+                  (V.RSA_Hash, V.RSA_N, V.RSA_N'Length, V.RSA_E,
+                   Bad_Sig, Bad_Sig'Length);
    end RSA_KAT;
 
    ----------------------------------------------------------------------------
    --  Ed25519
    ----------------------------------------------------------------------------
 
-   procedure Ed25519_KAT (OK : out Boolean) is
+   procedure Ed25519_KAT (OK : out Boolean)
+   with Post => True
+   is
       SK      : constant Bytes_64 := V.Ed25519_Seed & V.Ed25519_PK;
       SM      : Byte_Seq (0 .. 64 + V.Ed25519_Msg'Length - 1);
       Opened  : Byte_Seq (SM'Range);
@@ -264,7 +351,9 @@ is
       return R;
    end From_KEM_32;
 
-   procedure MLKEM_KAT (OK : out Boolean) is
+   procedure MLKEM_KAT (OK : out Boolean)
+   with Post => True
+   is
       use MLKEM.ML_KEM_768;
       Key : MLKEM_Key;
       EK  : constant MLKEM_Encapsulation_Key := To_KEM (V.MLKEM_Enc_EK);
@@ -300,7 +389,9 @@ is
       OK := Res;
    end MLKEM_KAT;
 
-   procedure MLKEM1024_KAT (OK : out Boolean) is
+   procedure MLKEM1024_KAT (OK : out Boolean)
+   with Post => True
+   is
       use MLKEM.ML_KEM_1024;
       Key : MLKEM_Key;
       Ct  : Ciphertext;
@@ -359,7 +450,9 @@ is
       return Byte_Seq (SPARKTLSCrypto.Hashing.SHA256.Hash (C));
    end SHA256_Of_DSA;
 
-   procedure MLDSA_KAT (OK : out Boolean) is
+   procedure MLDSA_KAT (OK : out Boolean)
+   with Post => True
+   is
       Msg  : constant MLDSA.Byte_Seq := To_DSA (V.MLDSA_Msg);
       Zero : constant MLDSA.Bytes_32 := (others => 0);
    begin

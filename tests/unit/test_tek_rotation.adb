@@ -223,6 +223,59 @@ begin
       SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
       Check ("Reset clears clock/interval so Get_Active_TEK does not resurrect",
              not Found);
+
+      --  7. Round 4: NIST SP 800-38D per-TEK random-nonce seal-count cap.
+      --     (a) Under auto-rotation, reaching Max_Seals triggers automatic
+      --         rotation to a fresh TEK on the very next Get_Active_TEK.
+      Clock_Year := 2026;
+      SPARKTLS.Ticket_Keys.Initialize
+        (Clock             => Fake_Clock'Unrestricted_Access,
+         Rotation_Interval => 3600,
+         Max_Seals         => 3);
+      declare
+         First_ID : Byte_Seq (0 .. 3) := (others => 0);
+      begin
+         for I in 1 .. 3 loop
+            SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+            if I = 1 then
+               First_ID := Got_ID;
+            end if;
+            Check ("seal #" & Integer'Image (I) & " within Max_Seals succeeds",
+                   Found and then Got_ID = First_ID);
+         end loop;
+         Check ("Active_Key_Seal_Count reaches Max_Seals",
+                SPARKTLS.Ticket_Keys.Active_Key_Seal_Count = 3);
+
+         --  4th seal must rotate automatically to a distinct Key_ID with count=1.
+         SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+         Check ("4th seal auto-rotates to a fresh TEK",
+                Found and then Got_ID /= First_ID
+                and then SPARKTLS.Ticket_Keys.Active_Key_Seal_Count = 1);
+
+         --  (b) If RBG fails when Max_Seals is reached, Get_Active_TEK fails closed.
+         SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+         SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+         Check ("rotated TEK reached Max_Seals=3",
+                Found and then SPARKTLS.Ticket_Keys.Active_Key_Seal_Count = 3);
+         SPARKTLS.RBG.Shutdown;
+         SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+         Check ("exhausted TEK fails closed when RBG cannot rotate",
+                not Found
+                and then (for all I in Got_ID'Range => Got_ID (I) = 0)
+                and then (for all I in Got_TEK'Range => Got_TEK (I) = 0));
+
+         --  (c) Under manual rotation (Rotation_Interval=0), Max_Seals STILL fails closed.
+         SPARKTLS.RBG.Testing.Init_From (Dummy_Source'Unrestricted_Access, RBG_OK);
+         SPARKTLS.Ticket_Keys.Reset;
+         SPARKTLS.Ticket_Keys.Initialize
+           (Clock => null, Rotation_Interval => 0, Max_Seals => 2);
+         SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+         SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+         Check ("manual mode allows up to Max_Seals=2", Found);
+         SPARKTLS.Ticket_Keys.Get_Active_TEK (Got_ID, Got_TEK, Found);
+         Check ("manual mode refuses 3rd seal past Max_Seals", not Found);
+      end;
+      SPARKTLS.Ticket_Keys.Reset;
    end;
 
    Put_Line ("=== TEK rotation:" & Pass'Image & " passed," &

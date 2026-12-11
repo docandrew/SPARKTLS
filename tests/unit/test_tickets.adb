@@ -272,6 +272,31 @@ begin
          T.Decrypt_Ticket
            (Ticket (0 .. Len - 1), TEK_A, P.Created_At, 0, T.Kind_TLS12, P_Out, OK);
          Check ("Zero Max_Age → Decrypt fails", not OK);
+         Check ("Zero Max_Age → Plain.Secret scrubbed",
+                (for all I in P_Out.Secret'Range => P_Out.Secret (I) = 0));
+      end;
+
+      --  Round 4: 32-byte TLS 1.3 PSK must NOT seal or expose trailing
+      --  residual bytes in Secret (32 .. 47).
+      declare
+         P32    : T.Ticket_Plain := Make_Plain;
+         P_Out  : T.Ticket_Plain;
+         Ticket : Byte_Seq (0 .. 255) := (others => 0);
+         Len    : N32;
+         OK     : Boolean;
+      begin
+         P32.Kind := T.Kind_TLS13;
+         P32.Secret_Len := 32;
+         P32.Suite := Wire_Suite_AES_128_GCM_SHA256;
+         P32.SID_Len := 0;
+         P32.Secret (32 .. 47) := (others => 16#EE#);
+         T.Encrypt_Ticket (P32, Key_ID_A, TEK_A, Nonce, Ticket, Len);
+         T.Decrypt_Ticket
+           (Ticket (0 .. Len - 1), TEK_A, P32.Created_At + 10, 3600,
+            T.Kind_TLS13, P_Out, OK);
+         Check ("32-byte PSK round-trip succeeds", OK);
+         Check ("32-byte PSK trailing bytes (32..47) zeroed",
+                OK and then (for all I in N32 range 32 .. 47 => P_Out.Secret (I) = 0));
       end;
 
       P := Make_Plain;

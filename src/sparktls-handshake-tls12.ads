@@ -436,7 +436,19 @@ is
        and HC.Cfg.Local /= null
        and HC.Cfg.Local.Has_Identity
        and SPARKTLS.Handshake.Server_Msgs.Local_Config_Valid (HC.Cfg.Local)
-       and HC.KE = HC.KE'Old;
+       and HC.KE = HC.KE'Old
+       --  RFC 8446 4.1.3: a TLS 1.3-capable server negotiating TLS 1.2
+       --  MUST stamp ServerHello.random[24..31] with DOWNGRD\x01.
+       and (if Len > 0 and then HC.Cfg.Versions /= TLS_1_2_Only
+            then Len >= 42
+                 and then HC.Server_Random (24) = 16#44#
+                 and then HC.Server_Random (25) = 16#4F#
+                 and then HC.Server_Random (26) = 16#57#
+                 and then HC.Server_Random (27) = 16#4E#
+                 and then HC.Server_Random (28) = 16#47#
+                 and then HC.Server_Random (29) = 16#52#
+                 and then HC.Server_Random (30) = 16#44#
+                 and then HC.Server_Random (31) = 16#01#);
 
 
    --  RFC 5077 3.3 TLS 1.2 NewSessionTicket builder.

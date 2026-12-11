@@ -32,7 +32,12 @@ is
    --  Set_Traffic_Keys helpers in Client and Server -- which are duplicated
    --  there already -- rather than adding a third copy to each.
    procedure Install_Keys (TK : out Traffic_Keys; Secret : in Bytes_48; Suite : in TLS13_Suite)
-   with Post => TK.Counter = 0 and then TK.Suite = Suite;
+   with
+     Post =>
+       TK.Counter = 0
+       and then TK.Suite = Suite
+       and then (if Suite = Suite_AES_128_GCM_SHA256
+                 then (for all I in N32 range 16 .. 31 => TK.Key (I) = 0));
 
    procedure Install_Keys (TK : out Traffic_Keys; Secret : in Bytes_48; Suite : in TLS13_Suite)
    is

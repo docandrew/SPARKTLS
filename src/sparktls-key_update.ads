@@ -57,14 +57,25 @@ is
      (Secret : in out Bytes_48; Len : in N32; TK : in out Traffic_Keys; Suite : in TLS13_Suite)
    with
      Pre  => Len = (if Suite = Suite_AES_256_GCM_SHA384 then 48 else 32),
-     Post => TK.Counter = 0 and then TK.Suite = Suite;
+     Post =>
+       TK.Counter = 0
+       and then TK.Suite = Suite
+       and then (if Len = 32 then (for all I in N32 range 32 .. 47 => Secret (I) = 0))
+       and then (if Suite = Suite_AES_128_GCM_SHA256
+                 then (for all I in N32 range 16 .. 31 => TK.Key (I) = 0));
 
    --  Build a KeyUpdate handshake message into Out_Buf.
    --  Request is True to ask the peer to rotate in turn.
    procedure Build_Key_Update (Out_Buf : out Byte_Seq; Len : out N32; Request : in Boolean)
    with
-     Pre => Out_Buf'First = 0 and then Out_Buf'Length >= Key_Update_Msg_Len,
-     Post => Len = Key_Update_Msg_Len;
+     Pre  => Out_Buf'First = 0 and then Out_Buf'Length >= Key_Update_Msg_Len,
+     Post =>
+       Len = Key_Update_Msg_Len
+       and then Out_Buf (0) = HS_Key_Update
+       and then Out_Buf (1) = 0
+       and then Out_Buf (2) = 0
+       and then Out_Buf (3) = 1
+       and then Out_Buf (4) = (if Request then Update_Requested else Update_Not_Requested);
 
    --  Parse a reassembled KeyUpdate message body.
    --
@@ -91,6 +102,25 @@ is
    type Parse_Status is (Parse_OK, Parse_Malformed, Parse_Bad_Value);
 
    procedure Parse_Key_Update (Msg : in Byte_Seq; Request : out Boolean; Status : out Parse_Status)
-   with Pre => Msg'First = 0;
+   with
+     Pre  => Msg'First = 0,
+     Post =>
+       (Status = Parse_OK)
+         = (Msg'Length = Key_Update_Msg_Len
+            and then Msg (0) = HS_Key_Update
+            and then Msg (1) = 0
+            and then Msg (2) = 0
+            and then Msg (3) = 1
+            and then Msg (4) in Update_Not_Requested | Update_Requested)
+       and then (Status = Parse_Bad_Value)
+         = (Msg'Length = Key_Update_Msg_Len
+            and then Msg (0) = HS_Key_Update
+            and then Msg (1) = 0
+            and then Msg (2) = 0
+            and then Msg (3) = 1
+            and then Msg (4) not in Update_Not_Requested | Update_Requested)
+       and then (if Status = Parse_OK
+                 then Request = (Msg (4) = Update_Requested)
+                 else not Request);
 
 end SPARKTLS.Key_Update;

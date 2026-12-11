@@ -8,6 +8,7 @@ with SPARKTLSCrypto.HKDF;
 with SPARKTLSCrypto.HKDF384;
 
 with SPARKTLS.Key_Update;
+with SPARKTLS.State_Machine;
 
 with SPARKTLS.RBG;
 with MLKEM;
@@ -241,9 +242,33 @@ is
       Write_Key_Epoch : Unsigned_64;
       Write_GCM_Epoch : Unsigned_64) is null;
 
-   procedure Commit_Connected_State (S : in out Session; OK : out Boolean) is
+   procedure Commit_Connected_State
+     (S          : in out Session;
+      OK         :    out Boolean;
+      Reasm_Used : in     N32 := 0)
+   is
+      Ctx      : constant SPARKTLS.State_Machine.Transition_Context :=
+        (Role        => S.Role,
+         Version     => S.Version,
+         PSK_Resumed => S.Auth.PSK_Resumed,
+         others      => <>);
+      Next_St  : Connection_State;
+      Next_Lvl : Encryption_Level := S.Enc_Level;
+      SM_OK    : Boolean;
    begin
-      if Auth_Invariant (S)
+      SPARKTLS.State_Machine.Guard_Transition
+        (From       => S.State,
+         Event      => SPARKTLS.State_Machine.Ev_Finished,
+         Level      => Next_Lvl,
+         Ctx        => Ctx,
+         Reasm_Used => Reasm_Used,
+         Next       => Next_St,
+         OK         => SM_OK);
+      if SM_OK
+        and then S.State /= Connected
+        and then Next_St = Connected
+        and then Next_Lvl = Level_Application
+        and then Auth_Invariant (S)
         and then Policy_Invariant (S)
         and then S.Client_App.Suite = Internal_AEAD_Suite (S.Negotiated_Suite)
         and then S.Server_App.Suite = Internal_AEAD_Suite (S.Negotiated_Suite)
@@ -252,7 +277,10 @@ is
         and then not S.Write_GCM_Prepared
         and then not SPARKTLSCrypto.AES_GCM.Is_Prepared (S.Write_GCM)
       then
+         SPARKTLS.State_Machine.Lemma_No_Direct_Jump_To_Connected
+           (S.State, SPARKTLS.State_Machine.Ev_Finished, S.Enc_Level, Ctx);
          pragma Assert (Key_Invariant (S));
+         S.Enc_Level := Next_Lvl;
          Set_State (S, Connected);
          OK := True;
       else
@@ -400,7 +428,9 @@ is
       pragma Assert (Count <= Space);
       pragma Assert (S.Input.Write_Pos + Count <= IO_Buffer_Capacity);
 
-      Copy_In (S.Input.Storage (Ix (S.Input.Write_Pos) .. Ix (S.Input.Write_Pos + Count - 1)), Data (0 .. Count - 1));
+      Copy_In
+        (S.Input.Storage (Ix (S.Input.Write_Pos) .. Ix (S.Input.Write_Pos + Count - 1)),
+         Data (Data'First .. Data'First + Count - 1));
       S.Input.Write_Pos := S.Input.Write_Pos + Count;
 
       Bytes_Fed := Count;

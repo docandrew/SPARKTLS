@@ -110,7 +110,10 @@ is
      --  'Old would need its prefix to statically name an entity, which
      --  a function call does not, and would otherwise force either
      --  Unevaluated_Use_Of_Old or an 'Old copy of the whole buffer.
-     Post => Available (Output) = Available (Output)'Old + (if OK then N32 (Data'Length) else 0)
+     Post =>
+       Output.Read_Pos = Output.Read_Pos'Old
+       and OK = (Free_Space (Output)'Old >= N32 (Data'Length))
+       and Available (Output) = Available (Output)'Old + (if OK then N32 (Data'Length) else 0)
    is
    begin
       if Data'Length = 0 then
@@ -323,6 +326,12 @@ is
    begin
       Bytes_Out := 0;
 
+      --  Atomic emission: refuse up front if header + fragment do not both fit,
+      --  so Put_Record_Header never leaves an orphaned 5-byte header in Output.
+      if Free_Space (Output) < Record_Header_Size + Frag_Len then
+         return;
+      end if;
+
       --  Build 5-byte header: Handshake (0x16) + TLS 1.2 (0x0303) + length
       --  RFC 8446 5.1: SHOULD be 0x0303 for all records after ClientHello.
       --  RFC 5246 6.2.1: record version = negotiated version (0x0303).
@@ -349,6 +358,11 @@ is
       OK       : Boolean;
    begin
       Bytes_Out := 0;
+
+      --  Atomic emission: refuse up front if header + fragment do not both fit.
+      if Free_Space (Output) < Record_Header_Size + Frag_Len then
+         return;
+      end if;
 
       --  RFC 8446 5.1: legacy_record_version = 0x0301 (TLS 1.0) for
       --  the initial ClientHello. Middleboxes more reliably forward
@@ -398,18 +412,13 @@ is
 
       pragma Assert (Record_Version_RFC_8446_5_1 (16#03#, 16#03#));
 
-      --  RFC 8446 5.3: nonce = IV xor sequence number. Fail closed at the
-      --  end of the sequence space rather than wrap. Unsigned_64 is
-      --  modular, so without this the increment below would silently reach
-      --  zero and restart the nonce sequence under an unchanged key --
-      --  nonce reuse, catastrophic for AEAD and invisible in a release
-      --  build. Record_Counter excludes 'Last so this branch is what makes
-      --  the increment provable.
-      --
-      --  Unreachable on any healthy connection: KeyUpdate rotates at the
-      --  RFC 8446 5.5 AEAD limit, roughly 2**40 times sooner. Bytes_Out
-      --  stays 0, which callers already treat as "nothing queued".
-      if Keys.Counter >= Record_Counter'Last then
+      --  RFC 8446 5.3 / 5.5 + NIST SP 800-38D: enforce the write-side AEAD
+      --  confidentiality cap (Space_Left => Counter < Rekey_After_Records = 2**23)
+      --  directly in the channel builder so no caller -- including alerts or
+      --  direct callers outside Write_Plaintext -- can ever encrypt past the
+      --  AEAD usage limit or wrap Unsigned_64 into nonce reuse. Matches
+      --  Records.TLS12.Build_Encrypted_Record_12.
+      if not Space_Left (Keys) then
          Bytes_Out := 0;
          return;
       end if;
@@ -440,6 +449,8 @@ is
          Output.Storage (Ix (Tag_Pos - 1)) := Inner_Type;
 
          --  Encrypt in place + compute tag, slice-aware.
+         pragma Assert (Ix (Tag_Pos - 1) <= RBT.Index (N32'Last));
+         pragma Assert (N32 (Ix (Tag_Pos - 1)) - N32 (Ix (CT_Pos)) < N32'Last);
          if SPARKTLSCrypto.AES_GCM.Is_Prepared (Prepared) then
             SPARKTLS.AEAD_InPlace.GCM_Encrypt_Prepared
               (Storage  => Output.Storage,
@@ -620,6 +631,9 @@ is
          for I in N32 range 0 .. Cipher_Len - 1 loop
             pragma Loop_Invariant (Last_Nonzero <= Unsigned_32 (Cipher_Len - 1));
             pragma Loop_Invariant (CT_Byte <= 255);
+            pragma Loop_Invariant
+              ((Found_Mask = 0 and then CT_Byte = 0)
+               or else (Found_Mask = 16#FFFF_FFFF# and then CT_Byte in 1 .. 255));
             declare
                V    : constant Unsigned_32 := Unsigned_32 (Decrypted (I));
                Prev : constant Unsigned_32 := Last_Nonzero with Ghost;
@@ -627,7 +641,9 @@ is
                --  exactly when V is non-zero.
                NZ   : constant Unsigned_32 := 0 - Shift_Right (V or (0 - V), 31);
             begin
-               pragma Assert (NZ = 0 or else NZ = 16#FFFF_FFFF#);
+               pragma Assert
+                 ((V = 0 and then NZ = 0)
+                  or else (V in 1 .. 255 and then NZ = 16#FFFF_FFFF#));
                Last_Nonzero := (Last_Nonzero and not NZ) or (Unsigned_32 (I) and NZ);
                pragma Assert (Last_Nonzero = (if NZ = 0 then Prev else Unsigned_32 (I)));
                CT_Byte      := (CT_Byte and not NZ) or (V and NZ);

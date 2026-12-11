@@ -130,6 +130,76 @@ begin
       --  the tlsfuzzer keyupdate suite drives the rotation end to end.
    end;
 
+   --  4. TLS 1.3 record layer AEAD cap boundary (RFC 8446 5.5):
+   --     Build_Encrypted_Record and Build_Alert_Record must enforce the same
+   --     2**23 Space_Left cap as TLS 1.2 rather than silently encrypting past
+   --     Rekey_After_Records.
+   declare
+      Keys      : Traffic_Keys;
+      Plain     : constant Byte_Seq (0 .. 15) := (others => 16#CD#);
+      Output    : IO_Buffer;
+      Bytes_Out : N32;
+   begin
+      Keys.Suite   := Suite_AES_128_GCM_SHA256;
+      Keys.Counter := Rekey_After_Records - 1;
+      SPARKTLS.Records.Build_Encrypted_Record
+        (Plaintext  => Plain,
+         Inner_Type => 16#17#,
+         Keys       => Keys,
+         Output     => Output,
+         Bytes_Out  => Bytes_Out);
+      Check ("TLS 1.3 final in-budget record is emitted", Bytes_Out > 0);
+      Check ("TLS 1.3 counter lands exactly on the cap",
+             Unsigned_64 (Keys.Counter) = Cap);
+      Check ("TLS 1.3 budget exhausted after final record",
+             not Space_Left (Keys));
+
+      SPARKTLS.Records.Build_Encrypted_Record
+        (Plaintext  => Plain,
+         Inner_Type => 16#17#,
+         Keys       => Keys,
+         Output     => Output,
+         Bytes_Out  => Bytes_Out);
+      Check ("TLS 1.3 exhausted channel refuses app data", Bytes_Out = 0);
+      Check ("TLS 1.3 refusal does not advance counter",
+             Unsigned_64 (Keys.Counter) = Cap);
+
+      SPARKTLS.Records.Build_Alert_Record
+        (Level     => 2,
+         Desc      => 80,
+         Keys      => Keys,
+         Output    => Output,
+         Bytes_Out => Bytes_Out);
+      Check ("TLS 1.3 exhausted channel refuses alert", Bytes_Out = 0);
+      Check ("TLS 1.3 alert refusal does not advance counter",
+             Unsigned_64 (Keys.Counter) = Cap);
+   end;
+
+   --  5. Plaintext handshake record atomicity: if Free_Space(Output) can hold
+   --     the 5-byte header but NOT header + fragment, Build_Handshake_Record
+   --     and Build_Initial_ClientHello_Record must write 0 bytes and leave
+   --     Output.Write_Pos completely unchanged (no orphaned 5-byte header).
+   declare
+      Output    : IO_Buffer;
+      Frag      : constant Byte_Seq (0 .. 31) := (others => 16#11#);
+      Bytes_Out : N32;
+      Prev_Pos  : N32;
+   begin
+      Output.Write_Pos := SPARKTLS_Reassembly.IO_Buffer_Capacity - 10;  --  room for header (5), not header+32 (37)
+      Prev_Pos := Output.Write_Pos;
+      SPARKTLS.Records.Build_Handshake_Record (Frag, Output, Bytes_Out);
+      Check ("Build_Handshake_Record returns 0 when full", Bytes_Out = 0);
+      Check ("Build_Handshake_Record leaves Write_Pos unchanged on refusal",
+             Output.Write_Pos = Prev_Pos);
+
+      Output.Write_Pos := SPARKTLS_Reassembly.IO_Buffer_Capacity - 10;
+      Prev_Pos := Output.Write_Pos;
+      SPARKTLS.Records.Build_Initial_ClientHello_Record (Frag, Output, Bytes_Out);
+      Check ("Build_Initial_ClientHello_Record returns 0 when full", Bytes_Out = 0);
+      Check ("Build_Initial_ClientHello_Record leaves Write_Pos unchanged on refusal",
+             Output.Write_Pos = Prev_Pos);
+   end;
+
    Put_Line ("=== AEAD cap boundary:" & Pass'Image & " passed,"
              & Fail'Image & " failed ===");
    if Fail > 0 then

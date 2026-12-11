@@ -216,6 +216,29 @@ begin
    Check ("HC.PSK.Offered = True after Init with valid ticket",
           SPARKTLS.Test_Support.PSK_Offered (S));
 
+   --  Round 4: FIPS mode MUST NOT offer a ChaCha20 TLS 1.3 PSK ticket,
+   --  and mismatched PSK_Len vs suite hash width MUST NOT be offered.
+   declare
+      S_Fips   : Client_Session;
+      Cfg_Fips : Config := Cfg;
+   begin
+      Cfg_Fips.Algorithms := FIPS;
+      Cfg_Fips.Resume_Ticket.Suite := Wire_Suite_CHACHA20_POLY1305_SHA256;
+      Cfg_Fips.Resume_Ticket.PSK_Len := 32;
+      S_Fips := SPARKTLS.Client.Configure (Cfg_Fips, Test_Pool.Handshakes);
+      Check ("FIPS client refuses to offer ChaCha20 PSK ticket",
+             not SPARKTLS.Test_Support.PSK_Offered (S_Fips));
+      Drop (S_Fips, Test_Pool.Handshakes);
+
+      Cfg_Fips := Cfg;
+      Cfg_Fips.Resume_Ticket.Suite := Wire_Suite_AES_256_GCM_SHA384;
+      Cfg_Fips.Resume_Ticket.PSK_Len := 32;  --  mismatched hash len (needs 48)
+      S_Fips := SPARKTLS.Client.Configure (Cfg_Fips, Test_Pool.Handshakes);
+      Check ("client refuses PSK ticket with mismatched PSK_Len for SHA-384 suite",
+             not SPARKTLS.Test_Support.PSK_Offered (S_Fips));
+      Drop (S_Fips, Test_Pool.Handshakes);
+   end;
+
    declare
       S_Mismatch   : Client_Session;
       Cfg_Mismatch : Config := Cfg;

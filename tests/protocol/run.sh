@@ -97,7 +97,8 @@ if [ ! -d "$TLSFUZZER_DIR" ]; then
 fi
 
 # Setup Python venv (prefer uv, fall back to python3 -m venv)
-if [ ! -d "$VENV_DIR" ]; then
+if [ ! -f "$VENV_DIR/bin/activate" ]; then
+    rm -rf "$VENV_DIR"
     echo "Setting up Python venv..."
     if command -v uv > /dev/null 2>&1; then
         uv venv "$VENV_DIR"
@@ -177,14 +178,14 @@ ALL_TESTS=(
     #    keyupdate-from-server post-handshake KeyUpdate exchange
     #    rsapss-signatures     the RSASSA-PSS-certificate twin of
     #                          rsa-signatures -- classified unsupported below
-    rsa-signatures pkcs-signature keyshare-omitted keyupdate-from-server
+    rsa-signatures pkcs-signature keyshare-omitted hrr keyupdate-from-server
     rsapss-signatures
+    large-number-of-extensions certificate-request certificate-verify
+    ecdsa-in-certificate-verify eddsa-in-certificate-verify
     #  ---------------- TLS 1.2 CORPUS (added 2026-08-18) ----------------
-    #  These resolve via the unprefixed fallback above. They were never
-    #  runnable before: run.sh only ever built "test-tls13-<name>.py",
-    #  which was correct while the project was TLS 1.3 only and silently
-    #  became a coverage hole the moment TLS 1.2 shipped. 111 of
-    #  tlsfuzzer's 171 scripts were unreachable BY NAME as a result.
+    #  Names that share a basename with a test-tls13-*.py script use the
+    #  explicit tls12:<name> prefix so they run scripts/test-<name>.py instead
+    #  of silently re-running their TLS 1.3 twin.
     #
     #  Selected for what we actually implement: TLS 1.2 with ECDHE
     #  (X25519 / P-256 / P-384) and AEAD only (AES-GCM, ChaCha20-Poly1305).
@@ -193,14 +194,14 @@ ALL_TESTS=(
     #  the renegotiation family -- all features we do not support, so they
     #  would only generate noise to re-classify. Add them if that changes.
 
-    #  Core protocol + record layer
-    conversation ccs lengths extensions empty-extensions
+    #  Core protocol + record layer (TLS 1.2 scripts)
+    tls12:conversation tls12:ccs tls12:lengths extensions empty-extensions
     version-numbers invalid-version downgrade-protection
-    record-layer-fragmentation invalid-content-type zero-length-data
-    serverhello-random invalid-session-id
+    record-layer-fragmentation invalid-content-type tls12:zero-length-data
+    tls12:serverhello-random invalid-session-id
     invalid-client-hello invalid-client-hello-w-record-overflow
     invalid-cipher-suites invalid-compression-methods
-    large-hello large-number-of-extensions client-hello-max-size
+    large-hello tls12:large-number-of-extensions client-hello-max-size
 
     #  Robustness / adversarial -- should hold regardless of feature set
     message-duplication message-skipping
@@ -211,10 +212,9 @@ ALL_TESTS=(
     #  AEAD + key exchange we implement
     aes-gcm-nonces chacha20 x25519 ecdhe-padded-shared-secret
 
-    #  Signatures / certificates
-    sig-algs signature-algorithms certificate-request certificate-verify
-    ecdsa-in-certificate-verify eddsa-in-certificate-verify
-    rsa-pss-sigs-on-certificate-verify
+    #  Signatures / certificates (TLS 1.2 scripts)
+    sig-algs tls12:signature-algorithms tls12:certificate-request
+    tls12:certificate-verify rsa-pss-sigs-on-certificate-verify
 
     #  Extensions + resumption
     alpn-negotiation invalid-server-name-extension
@@ -337,7 +337,16 @@ classify_failure() {
         | sig-algs \
         | ssl-death-alert \
         | truncating-of-finished \
-        | x25519)
+        | x25519 \
+        | tls12:conversation \
+        | tls12:ccs \
+        | tls12:lengths \
+        | tls12:zero-length-data \
+        | tls12:serverhello-random \
+        | tls12:signature-algorithms \
+        | tls12:large-number-of-extensions \
+        | tls12:certificate-request \
+        | tls12:certificate-verify)
             FAIL_LABEL="FAIL - Expected (Unsupported Feature)"
             FAIL_REASON="sanity conversation needs RSA key exchange or a CBC/DHE suite (handshake_failure at ServerHello, RFC 5246 7.4.1.2); the conversations on supported suites pass"
             FAIL_CLASS="unsupported" ;;
@@ -426,16 +435,24 @@ classify_failure() {
 }
 
 for test in "${TESTS[@]}"; do
-    #  Resolve the script name. Historically this only ever built
-    #  "test-tls13-<name>.py", which made every NON-TLS-1.3 script in
-    #  tlsfuzzer unreachable BY NAME -- 111 of the 171 shipped scripts,
-    #  including the whole TLS 1.2 and generic-attack corpus, despite us
-    #  shipping TLS 1.2. Fall back to the unprefixed "test-<name>.py" so
-    #  1.2-era tests (extended-master-secret, etc.) can be listed too.
-    script="$TLSFUZZER_DIR/scripts/test-tls13-${test}.py"
-    if [ ! -f "$script" ]; then
-        script="$TLSFUZZER_DIR/scripts/test-${test}.py"
-    fi
+    #  Resolve the script name.
+    #    tls12:<name>  -> scripts/test-<name>.py        (force TLS 1.2 script)
+    #    tls13:<name>  -> scripts/test-tls13-<name>.py  (force TLS 1.3 script)
+    #    <name>        -> scripts/test-tls13-<name>.py if present, else test-<name>.py
+    #  The explicit prefixes prevent TLS 1.2 scripts (e.g. test-conversation.py,
+    #  test-ccs.py, test-certificate-request.py) from being silently shadowed by
+    #  their test-tls13-* twins.
+    case "$test" in
+        tls12:*)
+            script="$TLSFUZZER_DIR/scripts/test-${test#tls12:}.py" ;;
+        tls13:*)
+            script="$TLSFUZZER_DIR/scripts/test-tls13-${test#tls13:}.py" ;;
+        *)
+            script="$TLSFUZZER_DIR/scripts/test-tls13-${test}.py"
+            if [ ! -f "$script" ]; then
+                script="$TLSFUZZER_DIR/scripts/test-${test}.py"
+            fi ;;
+    esac
     if [ ! -f "$script" ]; then
         RESULTS="$RESULTS$test: SKIP (script not found)\n"
         TOTAL_SKIP=$((TOTAL_SKIP + 1))
@@ -506,6 +523,17 @@ for test in "${TESTS[@]}"; do
         #  These scripts' default conversations need RSA key exchange or a
         #  CBC suite (unsupported by design). Each accepts -C, so they run
         #  on the ECDHE_RSA AEAD suite the server offers.
+        tls12:conversation|tls12:ccs|tls12:zero-length-data|tls12:serverhello-random|tls12:signature-algorithms|tls12:large-number-of-extensions)
+            extra_args=(-d) ;;
+        tls12:lengths)
+            extra_args=(-d -n "${TLSFUZZER_LENGTHS_N:-100}"
+                        -t "${TLSFUZZER_LENGTHS_TIMEOUT:-10}")
+            script_timeout="${TLSFUZZER_LENGTHS_SCRIPT_TIMEOUT:-300}" ;;
+        tls12:certificate-request|tls12:certificate-verify)
+            extra_args=(-d -c "$CLIENT_DIR/client-rsa.crt" -k "$CLIENT_DIR/client-rsa.key")
+            start_server --mtls "$CLIENT_DIR/ca.crt" || {
+                echo "Error: mTLS server restart failed"; exit 1; }
+            need_restart=true ;;
         invalid-content-type|truncating-of-client-hello|early-application-data|invalid-compression-methods)
             extra_args=(-d -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256) ;;
         fuzzed-plaintext)
@@ -547,7 +575,7 @@ for test in "${TESTS[@]}"; do
                         -e "zero-len app data with large padding interleaved in handshake") ;;
     esac
 
-    log_file="$LOG_DIR/$test.log"
+    log_file="$LOG_DIR/${test//:/_}.log"
     set +e
     PYTHONPATH="$TLSFUZZER_DIR" timeout "$script_timeout" python3 "$script" \
         -h localhost -p $PORT "${extra_args[@]}" >"$log_file" 2>&1

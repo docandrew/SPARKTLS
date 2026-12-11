@@ -163,7 +163,13 @@ is
    --  in place; the discriminant is untouched, so this is legal on both
    --  constrained and unconstrained objects.
    procedure Wipe (TS : in out Transcript_State)
-   with Global => null;
+   with
+     Global => null,
+     Post   =>
+       Selected (TS) = Both
+       and then not HRR_Reset (TS)
+       and then Append_Count (TS) = 0
+       and then Started (TS) = Started (TS)'Old;
 
    --  True once any bytes have been appended. Retained for existing
    --  callers; new code reads the discriminant directly.

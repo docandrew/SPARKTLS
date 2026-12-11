@@ -1650,6 +1650,31 @@ is
       SH_Msg_Len  : constant TLS12_SH_Msg_Len := 4 + SH_Body_Len;
 
       Pos : N32;
+
+      --  Write a 2-byte big-endian value strictly past the ServerHello.random
+      --  window (bytes 6..37) while preserving the RFC 8446 4.1.3 downgrade
+      --  sentinel bytes Result (30..37) with zero quantifier overhead.
+      procedure Put16_After_Random (Buf : in out Byte_Seq; Off : N32; Val : Unsigned_16)
+      with
+        Pre  =>
+          Buf'First = 0
+          and then Buf'Last >= 37
+          and then Off >= 38
+          and then Off <= Buf'Last - 1,
+        Post =>
+          Buf (30) = Buf'Old (30)
+          and then Buf (31) = Buf'Old (31)
+          and then Buf (32) = Buf'Old (32)
+          and then Buf (33) = Buf'Old (33)
+          and then Buf (34) = Buf'Old (34)
+          and then Buf (35) = Buf'Old (35)
+          and then Buf (36) = Buf'Old (36)
+          and then Buf (37) = Buf'Old (37)
+      is
+      begin
+         Buf (Off)     := Byte (Val / 256);
+         Buf (Off + 1) := Byte (Val mod 256);
+      end Put16_After_Random;
    begin
       Result := (others => 0);
       Len := 0;
@@ -1715,8 +1740,18 @@ is
       Pos := Pos + 2;
 
       pragma Assert (Random_Length_RFC_5246_7_4_1_2 (HC.Server_Random));
-      Result (Pos .. Pos + 31) := Byte_Seq (HC.Server_Random);
-      Pos := Pos + 32;
+      Result (6 .. 37) := Byte_Seq (HC.Server_Random);
+      pragma Assert
+        (if HC.Cfg.Versions /= TLS_1_2_Only
+         then Result (30) = 16#44#
+              and then Result (31) = 16#4F#
+              and then Result (32) = 16#57#
+              and then Result (33) = 16#4E#
+              and then Result (34) = 16#47#
+              and then Result (35) = 16#52#
+              and then Result (36) = 16#44#
+              and then Result (37) = 16#01#);
+      Pos := 38;
 
       pragma Assert (SID_Out_Len in 0 .. 32);
       Result (Pos) := Byte (SID_Out_Len);
@@ -1727,7 +1762,7 @@ is
       end if;
       Pos := Pos + SID_Out_Len;
 
-      Put16 (Result, Pos, Wire_Of (Negotiated));
+      Put16_After_Random (Result, Pos, Wire_Of (Negotiated));
       Pos := Pos + 2;
 
       --  RFC 5246 6.2.2 / 7.4.1.4: compression_method MUST be 0
@@ -1738,7 +1773,7 @@ is
       Pos := Pos + 1;
 
       if Ext_Total > 0 then
-         Put16 (Result, Pos, Unsigned_16 (Ext_Total));
+         Put16_After_Random (Result, Pos, Unsigned_16 (Ext_Total));
          Pos := Pos + 2;
       end if;
 
@@ -1753,8 +1788,8 @@ is
             RI_Raw : constant Byte_Seq (0 .. 0) := (0 => 0);
          begin
             pragma Assert (RI_Empty_Initial_RFC_5746_3_5 (RI_Raw));
-            Put16 (Result, Pos, 16#FF01#);
-            Put16 (Result, Pos + 2, Unsigned_16 (RI_Data_Len));
+            Put16_After_Random (Result, Pos, 16#FF01#);
+            Put16_After_Random (Result, Pos + 2, Unsigned_16 (RI_Data_Len));
             Result (Pos + 4) := RI_Raw (0);
             Pos := Pos + RI_Ext_Len;
          end;
@@ -1764,8 +1799,8 @@ is
       --  echo the extension only if the client offered it.
       if HC.Use_EMS then
          pragma Assert (EMS_Extension_Empty_Body_RFC_7627_5_1 (0));
-         Put16 (Result, Pos, 16#0017#);
-         Put16 (Result, Pos + 2, 0);
+         Put16_After_Random (Result, Pos, 16#0017#);
+         Put16_After_Random (Result, Pos + 2, 0);
          Pos := Pos + EMS_Ext_Len;
       end if;
 
@@ -1773,23 +1808,23 @@ is
       --  condition as SNI_Ext_Len above: without it the ack was stored
       --  (harmlessly, over the zeroed buffer) even when not counted.
       if HC.Cfg.Ack_Server_Name and then HC.Peer_SNI.Len > 0 then
-         Put16 (Result, Pos, 16#0000#);
-         Put16 (Result, Pos + 2, 0);
+         Put16_After_Random (Result, Pos, 16#0000#);
+         Put16_After_Random (Result, Pos + 2, 0);
          Pos := Pos + SNI_Ext_Len;
       end if;
 
       --  RFC 5077 3.3 session_ticket (0x0023)  empty body.
       if Emit_ST_Ext then
-         Put16 (Result, Pos, 16#0023#);
-         Put16 (Result, Pos + 2, 0);
+         Put16_After_Random (Result, Pos, 16#0023#);
+         Put16_After_Random (Result, Pos + 2, 0);
          Pos := Pos + ST_Ext_Len;
       end if;
 
       --  RFC 6066 8 status_request (0x0005) -- empty body; promises a
       --  CertificateStatus message after Certificate.
       if Emit_SR_Ext then
-         Put16 (Result, Pos, 16#0005#);
-         Put16 (Result, Pos + 2, 0);
+         Put16_After_Random (Result, Pos, 16#0005#);
+         Put16_After_Random (Result, Pos + 2, 0);
          Pos := Pos + SR_Ext_Len;
          HC.T12.Server_Will_Staple := True;
       end if;
@@ -1799,8 +1834,8 @@ is
          declare
             Proto_Len : constant Natural := Selected_ALPN.Len;
          begin
-            Put16 (Result, Pos, 16#0010#);
-            Put16 (Result, Pos + 2, Unsigned_16 (ALPN_Data_Len));
+            Put16_After_Random (Result, Pos, 16#0010#);
+            Put16_After_Random (Result, Pos + 2, Unsigned_16 (ALPN_Data_Len));
             Result (Pos + 4) := Byte ((Proto_Len + 1) / 256);
             Result (Pos + 5) := Byte ((Proto_Len + 1) mod 256);
             Result (Pos + 6) := Byte (Proto_Len);

@@ -18,13 +18,17 @@
 --      one-shot entry points (GCM_KAT) and through the prepared ones on the
 --      tier the CPU will use, with forged records that must be rejected
 --      and zeroed (SPARKTLSCrypto.AES_GCM.Self_Test)
---    HKDF (SP 800-56C), the TLS 1.2 PRF with the Extended Master Secret,
---      the TLS 1.3 HKDF-Expand-Label
+--    HKDF (SP 800-56C, SHA-256 and SHA-384), the TLS 1.2 PRF with the Extended
+--      Master Secret (SHA-256 and SHA-384), the TLS 1.3 HKDF-Expand-Label
+--      (SHA-256 and SHA-384)
 --    ECDSA sign and verify, P-256 and P-384; ECDH shared secret, both curves
---    RSA PKCS#1 v1.5 sign and verify (2048-bit, SHA-256)
+--    RSA PKCS#1 v1.5 and RSA-PSS sign and verify (2048-bit, SHA-256, with
+--      forged signature rejection)
 --    Ed25519 sign and verify
---    ML-KEM-768 key generation, encapsulation, decapsulation, and the
---      implicit rejection of a modified ciphertext
+--    ML-KEM-768 and ML-KEM-1024 key generation, encapsulation, decapsulation,
+--      and the implicit rejection of a modified ciphertext
+--    ML-DSA-44, ML-DSA-65, and ML-DSA-87 key generation, sign, verify, and
+--      forged signature rejection
 package SPARKTLS.Self_Tests
   with SPARK_Mode => On
 is

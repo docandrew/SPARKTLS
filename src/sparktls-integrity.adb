@@ -71,17 +71,41 @@ package body SPARKTLS.Integrity with SPARK_Mode => Off is
 
    procedure Check (Intact : out Boolean) is
       use SPARKNaCl;
-      Got  : constant Byte_Seq :=
-        Region_MAC (Text_Start'Address, Text_End'Address)
-        & Region_MAC (Rodata_Start'Address, Rodata_End'Address);
-      Want : constant Byte_Seq (0 .. 63) := Expected;
-      Diff : Byte := 0;
+      Text_Len   : constant Storage_Offset := Text_End'Address - Text_Start'Address;
+      Rodata_Len : constant Storage_Offset := Rodata_End'Address - Rodata_Start'Address;
+      Want       : constant Byte_Seq (0 .. 63) := Expected;
+      Not_A5     : Byte := 0;
+      Not_Zero   : Byte := 0;
    begin
-      --  Constant-time for form's sake; nothing here is secret.
+      Intact := False;
+
+      --  Fail closed if linker bracketing symbols are missing, empty, or inverted
+      --  (Region_MAC would otherwise return all zeros for a non-positive range).
+      if Text_Len <= 0 or else Rodata_Len <= 0 then
+         return;
+      end if;
+
+      --  Reject uninjected placeholder (all 0xA5) or zeroed section (all 0x00).
       for I in Want'Range loop
-         Diff := Diff or (Got (I) xor Want (I));
+         Not_A5   := Not_A5 or (Want (I) xor 16#A5#);
+         Not_Zero := Not_Zero or Want (I);
       end loop;
-      Intact := Diff = 0;
+      if Not_A5 = 0 or else Not_Zero = 0 then
+         return;
+      end if;
+
+      declare
+         Got  : constant Byte_Seq :=
+           Region_MAC (Text_Start'Address, Text_End'Address)
+           & Region_MAC (Rodata_Start'Address, Rodata_End'Address);
+         Diff : Byte := 0;
+      begin
+         --  Constant-time for form's sake; nothing here is secret.
+         for I in Want'Range loop
+            Diff := Diff or (Got (I) xor Want (I));
+         end loop;
+         Intact := Diff = 0;
+      end;
    end Check;
 
 end SPARKTLS.Integrity;

@@ -158,27 +158,56 @@ procedure TLS_Fetch is
       return Result;
    end To_Bytes;
 
-   --  Read one TLS record from the socket and feed it to the session
+   --  Read raw TLS bytes from the socket and feed them to the session.
+   --  Maintains a small pending buffer so bytes left over when Feed_Ciphertext
+   --  only accepts part of a read are never dropped.
+   Pending_Buf : Byte_Seq (0 .. 16644) := (others => 0);
+   Pending_Pos : N32 := 0;
+   Pending_Len : N32 := 0;
+
    procedure Read_Record
-     (Channel : Stream_Access;
+     (Sock    : GNAT.Sockets.Socket_Type;
       S       : in out Session;
-      Net_Buf : in out Byte_Seq;
       Done    :    out Boolean)
    is
-      N : N32;
+      Raw  : Stream_Element_Array (1 .. 4096);
+      Last : Stream_Element_Offset;
+      Fed  : N32;
    begin
       Done := False;
-      Byte_Seq'Read (Channel, Net_Buf (0 .. 4));
+      if Pending_Pos < Pending_Len then
+         SPARKTLS.Feed_Ciphertext
+           (S, Pending_Buf (Pending_Pos .. Pending_Len - 1), Fed);
+         Pending_Pos := Pending_Pos + Fed;
+         if Pending_Pos >= Pending_Len then
+            Pending_Pos := 0;
+            Pending_Len := 0;
+         end if;
+         if Fed > 0 then
+            return;
+         end if;
+      end if;
+
+      GNAT.Sockets.Receive_Socket (Sock, Raw, Last);
+      if Last < Raw'First then
+         Done := True;
+         return;
+      end if;
       declare
-         Rec_Len : constant N32 :=
-            N32 (Net_Buf (3)) * 256 + N32 (Net_Buf (4));
+         Count : constant N32 := N32 (Last - Raw'First + 1);
       begin
-         if Rec_Len > 0 and Rec_Len <= 16640 then
-            Byte_Seq'Read (Channel, Net_Buf (5 .. 4 + Rec_Len));
-            N := 5 + Rec_Len;
-            SPARKTLS.Feed_Ciphertext (S, Net_Buf (0 .. N - 1), N);
-         else
-            Done := True;
+         for I in N32 range 0 .. Count - 1 loop
+            Pending_Buf (I) :=
+              Byte (Raw (Raw'First + Stream_Element_Offset (I)));
+         end loop;
+         Pending_Pos := 0;
+         Pending_Len := Count;
+         SPARKTLS.Feed_Ciphertext
+           (S, Pending_Buf (0 .. Pending_Len - 1), Fed);
+         Pending_Pos := Fed;
+         if Pending_Pos >= Pending_Len then
+            Pending_Pos := 0;
+            Pending_Len := 0;
          end if;
       end;
    exception
@@ -252,6 +281,8 @@ procedure TLS_Fetch is
    Use_RFC5280  : Boolean := False;
    Algorithms   : SPARKTLS.FIPS_Mode := SPARKTLS.FIPS;
    PQ_Policy    : SPARKTLS.Post_Quantum_Policy := SPARKTLS.PQ_Preferred;
+   Recv_Timeout : Duration := 10.0;
+   Timeout_Arg  : Natural := 0;
    URL_Arg      : Natural := 0;
    CAFile_Arg   : Natural := 0;
 
@@ -275,6 +306,17 @@ begin
             Use_RFC5280 := True;
          elsif Arg = "--non-fips" then
             Algorithms := SPARKTLS.Non_FIPS;
+         elsif Arg = "--timeout" and I < Ada.Command_Line.Argument_Count then
+            Timeout_Arg := I + 1;
+         elsif Timeout_Arg = I then
+            begin
+               Recv_Timeout := Duration'Value (Arg);
+            exception
+               when others =>
+                  Put_Line (Standard_Error, "Error: invalid --timeout value: " & Arg);
+                  Ada.Command_Line.Set_Exit_Status (2);
+                  return;
+            end;
          elsif Arg = "--pq=preferred" then
             PQ_Policy := SPARKTLS.PQ_Preferred;
          elsif Arg = "--pq=required" then
@@ -376,7 +418,7 @@ begin
         (Socket => Sock,
          Level  => GNAT.Sockets.Socket_Level,
          Option => (Name    => GNAT.Sockets.Receive_Timeout,
-                    Timeout => 10.0));
+                    Timeout => Recv_Timeout));
       GNAT.Sockets.Connect_Socket (Socket => Sock, Server => Addr);
 
       Channel := GNAT.Sockets.Stream (Sock);
@@ -436,8 +478,9 @@ begin
           Verify_Mode => (if Use_RFC5280
                           then SPARKTLS.Mode_RFC5280
                           else SPARKTLS.Mode_WebPKI),
-          Skip_Verify => Insecure,
-          Algorithms  => Algorithms,
+          Skip_Verify          => Insecure,
+          Skip_Hostname_Verify => Insecure,
+          Algorithms           => Algorithms,
           PQ_Policy   => PQ_Policy,
           others      => <>), Client_Pool.Handshakes);
 
@@ -465,7 +508,7 @@ begin
                declare
                   Done : Boolean;
                begin
-                  Read_Record (Channel, S, Net_Buf, Done);
+                  Read_Record (Sock, S, Done);
                   if Done then
                      Put_Line ("Error: connection closed during handshake");
             Ada.Command_Line.Set_Exit_Status (1);
@@ -558,37 +601,8 @@ begin
          end case;
       end loop Handshake;
 
-      --  Drain any post-handshake messages (NewSessionTicket etc.)
-      --  Use a short timeout so we don't block forever
-      if State (S) = SPARKTLS.Connected then
-         GNAT.Sockets.Set_Socket_Option
-           (Socket => Sock,
-            Level  => GNAT.Sockets.Socket_Level,
-            Option => (Name    => GNAT.Sockets.Receive_Timeout,
-                       Timeout => 1.0));
-
-         Post_HS : loop
-            declare
-               Done : Boolean;
-            begin
-               Read_Record (Channel, S, Net_Buf, Done);
-               exit Post_HS when Done;
-               SPARKTLS.Client.Advance (S, Client_Pool.Handshakes, Res);
-               if Res = SPARKTLS.Plaintext_Ready then
-                  SPARKTLS.Read_Plaintext (S, Net_Buf, N);
-               end if;
-            end;
-         end loop Post_HS;
-
-         --  Restore longer timeout for response
-         GNAT.Sockets.Set_Socket_Option
-           (Socket => Sock,
-            Level  => GNAT.Sockets.Socket_Level,
-            Option => (Name    => GNAT.Sockets.Receive_Timeout,
-                       Timeout => 10.0));
-      end if;
-
-      --  Build and send HTTP/1.1 GET request
+      --  Build and send HTTP/1.1 GET request (post-handshake messages like
+      --  NewSessionTicket are processed transparently in Receive_Loop below).
       if State (S) = SPARKTLS.Connected then
          declare
             Request : constant String :=
@@ -638,8 +652,8 @@ begin
             Receive_Loop : loop
                exit Receive_Loop when Done;
 
-               --  Read a TLS record
-               Read_Record (Channel, S, Net_Buf, Done);
+               --  Read raw TLS bytes from socket
+               Read_Record (Sock, S, Done);
                exit Receive_Loop when Done;
 
                --  Process it
@@ -691,6 +705,15 @@ begin
                         SPARKTLS.Drain_Ciphertext (S, Net_Buf, N);
                         if N > 0 then
                            Byte_Seq'Write (Channel, Net_Buf (0 .. N - 1));
+                        end if;
+                        if State (S) = SPARKTLS.Error_State then
+                           if Last_Error (S) /= SPARKTLS.No_Error then
+                              Put_Line (Standard_Error,
+                                 "TLS error: " & SPARKTLS.Describe (SPARKTLS.Last_Error (S)));
+                           end if;
+                           Ada.Command_Line.Set_Exit_Status (1);
+                           Done := True;
+                           exit Process_Loop;
                         end if;
 
                      when SPARKTLS.Shutdown =>

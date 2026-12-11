@@ -1,3 +1,4 @@
+with Ada.Directories;
 with Ada.Streams;
 with Ada.Streams.Stream_IO;
 with Ada.Unchecked_Deallocation;
@@ -14,6 +15,7 @@ package body SPARKTLS.Credentials
     --  All pure parsing is in Credentials.Parsing (SPARK_Mode On).
 is
    use Ada.Streams;
+   use type Ada.Directories.File_Kind;
 
    type Buf_Access is access all String;
    type SE_Access is access all Stream_Element_Array;
@@ -75,6 +77,12 @@ is
       Buf := null;
       Len := 0;
       OK  := False;
+
+      if not Ada.Directories.Exists (Path)
+        or else Ada.Directories.Kind (Path) /= Ada.Directories.Ordinary_File
+      then
+         return;
+      end if;
 
       Open (F, In_File, Path);
       SE := new Stream_Element_Array (1 .. Cap);
@@ -332,6 +340,12 @@ is
       Dummy : Boolean;
    begin
       OK := False;
+      if not Ada.Directories.Exists (Path)
+        or else Ada.Directories.Kind (Path) /= Ada.Directories.Ordinary_File
+      then
+         Set_OCSP_Staple (Id, Byte_Seq'(1 .. 0 => 0), Dummy);
+         return;
+      end if;
       Open (F, In_File, Path);
       Read (F, SE, Last);
       Close (F);
