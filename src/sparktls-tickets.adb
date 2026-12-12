@@ -120,8 +120,10 @@ is
       Flags : Byte := 0;
    begin
       Buf := (others => 0);
-      --  secret (48 bytes, zero-padded beyond Secret_Len)
-      Buf (Plain_Secret_Off .. Plain_Secret_Off + 47) := Plain.Secret;
+      --  secret (48 bytes, zero-padded beyond Secret_Len so stale bytes past
+      --  Secret_Len are never sealed into a wire ticket)
+      Buf (Plain_Secret_Off .. Plain_Secret_Off + Plain.Secret_Len - 1) :=
+        Plain.Secret (0 .. Plain.Secret_Len - 1);
       --  secret_len (1 byte)
       Buf (Plain_Secret_Len_Off) := Byte (Plain.Secret_Len);
       --  suite (2 bytes, big-endian)
@@ -190,12 +192,19 @@ is
           Plain.Kind = Expect_Kind
           and then Plain.Secret_Len in 32 | 48
           and then (if Expect_Kind = Kind_TLS12 then Plain.Secret_Len = 48)
-          and then Plain.SID_Len in 0 .. 32)
+          and then (if Plain.Secret_Len = 32
+                    then (for all I in N32 range 32 .. 47 => Plain.Secret (I) = 0))
+          and then Plain.SID_Len in 0 .. 32
+        else
+          Ticket_Plain_Zeroed (Plain))
    is
       SID_Len    : N32;
       Secret_Len : N32;
       Flags      : Byte;
       Kind       : Ticket_Kind;
+      Sig_Scheme : Maybe_Sig_Scheme;
+      PQ_Auth    : PQ_Auth_Level;
+      Cli_PQ     : PQ_Auth_Level;
    begin
       Plain := (others => <>);
       Status := False;
@@ -221,7 +230,37 @@ is
       if SID_Len > 32 or Plain_Fixed_Len + SID_Len /= Len then
          return;
       end if;
-      Plain.Secret := Buf (Plain_Secret_Off .. Plain_Secret_Off + 47);
+      --  Validate Peer_Sig_Scheme and PQ_Info BEFORE copying Plain.Secret so
+      --  malformed tickets never touch secret fields on failure.
+      declare
+         Sig_W   : constant Unsigned_16 :=
+           Unsigned_16 (Buf (Plain_Sig_Scheme_Off)) * 256
+           + Unsigned_16 (Buf (Plain_Sig_Scheme_Off + 1));
+         PQ_Byte : constant Byte := Buf (Plain_PQ_Info_Off);
+         PQ_OK1  : Boolean;
+         PQ_OK2  : Boolean;
+      begin
+         if Sig_W = 0 then
+            Sig_Scheme := Scheme_None;
+         else
+            Sig_Scheme := Scheme_From_Wire (Sig_W);
+            if Sig_Scheme = Scheme_None then
+               return;
+            end if;
+         end if;
+         if (PQ_Byte and 16#F0#) /= 0 then
+            return;
+         end if;
+         Bits_To_PQ_Level (PQ_Byte and 16#03#, PQ_Auth, PQ_OK1);
+         Bits_To_PQ_Level (Shift_Right (PQ_Byte, 2) and 16#03#, Cli_PQ, PQ_OK2);
+         if not PQ_OK1 or else not PQ_OK2 then
+            return;
+         end if;
+      end;
+
+      Plain.Secret := (others => 0);
+      Plain.Secret (0 .. Secret_Len - 1) :=
+        Buf (Plain_Secret_Off .. Plain_Secret_Off + Secret_Len - 1);
       Plain.Secret_Len := Secret_Len;
       Plain.Suite :=
         Unsigned_16 (Buf (Plain_Suite_Off)) * 256 + Unsigned_16 (Buf (Plain_Suite_Off + 1));
@@ -240,43 +279,9 @@ is
            Shift_Left (Plain.Age_Add, 8) or Unsigned_32 (Buf (Plain_Age_Add_Off + N32 (I)));
       end loop;
       Plain.SNI_Hash := Buf (Plain_SNI_Hash_Off .. Plain_SNI_Hash_Off + 31);
-      declare
-         Sig_W   : constant Unsigned_16 :=
-           Unsigned_16 (Buf (Plain_Sig_Scheme_Off)) * 256
-           + Unsigned_16 (Buf (Plain_Sig_Scheme_Off + 1));
-         PQ_Byte : constant Byte := Buf (Plain_PQ_Info_Off);
-         PQ_OK1  : Boolean;
-         PQ_OK2  : Boolean;
-      begin
-         if Sig_W = 0 then
-            Plain.Peer_Sig_Scheme := Scheme_None;
-         else
-            Plain.Peer_Sig_Scheme := Scheme_From_Wire (Sig_W);
-            if Plain.Peer_Sig_Scheme = Scheme_None then
-               pragma Warnings (GNATProve, Off, "statement has no effect");
-               Sanitize (Plain.Secret);
-               pragma Warnings (GNATProve, On, "statement has no effect");
-               Plain := (others => <>);
-               return;
-            end if;
-         end if;
-         if (PQ_Byte and 16#F0#) /= 0 then
-            pragma Warnings (GNATProve, Off, "statement has no effect");
-            Sanitize (Plain.Secret);
-            pragma Warnings (GNATProve, On, "statement has no effect");
-            Plain := (others => <>);
-            return;
-         end if;
-         Bits_To_PQ_Level (PQ_Byte and 16#03#, Plain.PQ_Auth, PQ_OK1);
-         Bits_To_PQ_Level (Shift_Right (PQ_Byte, 2) and 16#03#, Plain.Client_PQ_Auth, PQ_OK2);
-         if not PQ_OK1 or else not PQ_OK2 then
-            pragma Warnings (GNATProve, Off, "statement has no effect");
-            Sanitize (Plain.Secret);
-            pragma Warnings (GNATProve, On, "statement has no effect");
-            Plain := (others => <>);
-            return;
-         end if;
-      end;
+      Plain.Peer_Sig_Scheme := Sig_Scheme;
+      Plain.PQ_Auth := PQ_Auth;
+      Plain.Client_PQ_Auth := Cli_PQ;
       Plain.SID_Len := SID_Len;
       if SID_Len > 0 then
          Plain.SID (0 .. SID_Len - 1) := Buf (Plain_SID_Off .. Plain_SID_Off + SID_Len - 1);

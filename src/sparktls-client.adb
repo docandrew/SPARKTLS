@@ -10,6 +10,7 @@ with SPARKTLS.Tickets;
 with SPARKTLS.Records.TLS12;
 with SPARKTLS.Client.TLS12;
 with SPARKTLS.Client.TLS13;
+with SPARKTLS.State_Machine;
 
 package body SPARKTLS.Client
   with SPARK_Mode => On
@@ -32,6 +33,8 @@ is
      (T                : Session_Ticket;
       Clock            : Get_Time_Fn;
       Server_Name      : Hostname_Buf;
+      Algorithms       : FIPS_Mode;
+      Versions         : Version_Policy;
       PQ_Policy        : Post_Quantum_Policy;
       Verify_Sig_Algos : Sig_Algo_List;
       Verify_Sig_Count : Natural;
@@ -42,7 +45,11 @@ is
      Post              =>
        (if Usable then
           T.Valid
+          and then Versions /= TLS_1_2_Only
+          and then To_Suite (T.Suite) in TLS13_Suite
+          and then Suite_Allowed (Algorithms, To_Suite (T.Suite))
           and then T.PSK_Len in 32 | 48
+          and then T.PSK_Len = Suite_Hash_Len (To_Suite (T.Suite))
           and then T.Ticket_Len in 1 .. Max_Ticket_Len
           and then T.Lifetime > 0
           and then T.Received_At > 0
@@ -53,9 +60,14 @@ is
                     or else Sig_Scheme_In_List
                               (T.Peer_Sig_Scheme, Verify_Sig_Algos, Verify_Sig_Count)))
    is
+      Ticket_Suite : constant Supported_Suite := To_Suite (T.Suite);
    begin
       if not T.Valid
+        or else Versions = TLS_1_2_Only
+        or else Ticket_Suite not in TLS13_Suite
+        or else not Suite_Allowed (Algorithms, Ticket_Suite)
         or else T.PSK_Len not in 32 | 48
+        or else T.PSK_Len /= Suite_Hash_Len (Ticket_Suite)
         or else T.Ticket_Len not in 1 .. Max_Ticket_Len
         or else T.Lifetime = 0
       then
@@ -420,6 +432,8 @@ is
            (Cfg.Resume_Ticket,
             Cfg.Get_Time,
             Cfg.Server_Name,
+            Cfg.Algorithms,
+            Cfg.Versions,
             Cfg.PQ_Policy,
             Cfg.Verify_Sig_Algos,
             Cfg.Verify_Sig_Algo_Count,
@@ -863,7 +877,30 @@ is
             S.Auth.PSK_Resumed := True;
             S.HC.Master_Secret_12 := S.HC.Cfg.TLS12_Resume_Ticket.Master_Secret;
          end if;
-         S.State := Wait_Server_Finished;
+         declare
+            Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+              (Role        => Role_Client,
+               Version     => TLS_1_2,
+               PSK_Resumed => S.Auth.PSK_Resumed,
+               others      => <>);
+            Next_St : Connection_State;
+            SM_OK   : Boolean;
+         begin
+            SPARKTLS.State_Machine.Guard_Transition
+              (From       => S.State,
+               Event      => SPARKTLS.State_Machine.Ev_Server_Hello,
+               Level      => S.Enc_Level,
+               Ctx        => Ctx,
+               Reasm_Used => Used (D.Reasm),
+               Next       => Next_St,
+               OK         => SM_OK);
+            if not SM_OK or else Next_St /= Wait_Server_Finished then
+               Enter_Error_State (S, Unexpected_Message);
+               Result := Error_Alert;
+               return;
+            end if;
+            S.State := Wait_Server_Finished;
+         end;
       end if;
       Result := OK;
    end Finalize_SH_Processing;
@@ -949,6 +986,33 @@ is
          --  send CH2. Stay in Wait_Server_Hello to
          --  receive the real SH.
          if S.HC.Got_HRR and then not S.HC.Sent_HRR_CCS then
+            declare
+               Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+                 (Role     => Role_Client,
+                  Version  => TLS_1_3,
+                  HRR_Done => S.HC.Sent_HRR_CCS,
+                  others   => <>);
+               Old_Lvl : constant Encryption_Level := S.Enc_Level;
+               Next_St : Connection_State;
+               SM_OK   : Boolean;
+            begin
+               SPARKTLS.State_Machine.Guard_Transition
+                 (From       => S.State,
+                  Event      => SPARKTLS.State_Machine.Ev_Hello_Retry_Request,
+                  Level      => S.Enc_Level,
+                  Ctx        => Ctx,
+                  Reasm_Used => 0,
+                  Next       => Next_St,
+                  OK         => SM_OK);
+               if not SM_OK or else Next_St /= Wait_Server_Hello then
+                  Enter_Error_State (S, Unexpected_Message);
+                  Result := Error_Alert;
+                  Reset (D.Reasm);
+                  return;
+               end if;
+               SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+                 (S.State, SPARKTLS.State_Machine.Ev_Hello_Retry_Request, Old_Lvl, Ctx);
+            end;
             if Used (D.Reasm) > Message_Length (D.Reasm) then
                pragma Assert (Has_Message (D.Reasm));  --  PROBE-T8
                declare
@@ -1243,8 +1307,30 @@ is
             if Output_Pending (S) > 0 then
                Result := Has_Output;
             else
-               Set_State (S, Wait_Server_Hello);
-               Result := Need_Input;
+               declare
+                  Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+                    (Role    => Role_Client,
+                     Version => S.Version,
+                     others  => <>);
+                  Next_St : Connection_State;
+                  SM_OK   : Boolean;
+               begin
+                  SPARKTLS.State_Machine.Guard_Transition
+                    (From       => S.State,
+                     Event      => SPARKTLS.State_Machine.Ev_Client_Hello,
+                     Level      => S.Enc_Level,
+                     Ctx        => Ctx,
+                     Reasm_Used => 0,
+                     Next       => Next_St,
+                     OK         => SM_OK);
+                  if not SM_OK or else Next_St /= Wait_Server_Hello then
+                     Enter_Error_State (S, Unexpected_Message);
+                     Result := Error_Alert;
+                     return;
+                  end if;
+                  Set_State (S, Wait_Server_Hello);
+                  Result := Need_Input;
+               end;
             end if;
 
          when Wait_Server_Hello =>
@@ -1336,6 +1422,28 @@ is
                --  Zero the connection's key material here, where the
                --  connection is genuinely finished. The resumption
                --  ticket stays for the application to collect.
+               declare
+                  Ctx      : constant SPARKTLS.State_Machine.Transition_Context :=
+                    (Role    => Role_Client,
+                     Version => S.Version,
+                     others  => <>);
+                  Next_St  : Connection_State;
+                  Next_Lvl : Encryption_Level := S.Enc_Level;
+                  SM_OK    : Boolean;
+               begin
+                  SPARKTLS.State_Machine.Guard_Transition
+                    (From       => S.State,
+                     Event      => SPARKTLS.State_Machine.Ev_Close_Notify,
+                     Level      => Next_Lvl,
+                     Ctx        => Ctx,
+                     Reasm_Used => 0,
+                     Next       => Next_St,
+                     OK         => SM_OK);
+                  pragma Assert (SM_OK or else S.Version = TLS_Undetermined);
+                  if SM_OK then
+                     S.Enc_Level := Next_Lvl;
+                  end if;
+               end;
                Sanitize_Keys (S);
                Set_State (S, Closed);
                Result := Shutdown;
@@ -1408,6 +1516,7 @@ is
      Pre  => S.Role = Role_Client and then S.State = Connected and then Sl <= Pool.Size,
      Post =>
        S.State = S.State'Old
+       and then S.Enc_Level = S.Enc_Level'Old
        and then Auth_Invariant (S) = Auth_Invariant (S)'Old
        and then Policy_Invariant (S) = Policy_Invariant (S)'Old
        and then Key_Invariant (S) = Key_Invariant (S)'Old
@@ -1547,9 +1656,33 @@ is
 
       pragma Assert
         (S.State = Connected
+         and then S.Enc_Level = Level_Application
          and then Auth_Invariant (S)
          and then Policy_Invariant (S)
          and then Key_Invariant (S));
+      declare
+         Ctx      : constant SPARKTLS.State_Machine.Transition_Context :=
+           (Role    => Role_Client,
+            Version => S.Version,
+            others  => <>);
+         Next_St  : Connection_State;
+         Next_Lvl : Encryption_Level := S.Enc_Level;
+         SM_OK    : Boolean;
+      begin
+         SPARKTLS.State_Machine.Guard_Transition
+           (From       => S.State,
+            Event      => SPARKTLS.State_Machine.Ev_Close_Notify,
+            Level      => Next_Lvl,
+            Ctx        => Ctx,
+            Reasm_Used => 0,
+            Next       => Next_St,
+            OK         => SM_OK);
+         pragma Assert (SM_OK or else S.Version = TLS_Undetermined);
+         if SM_OK and then Next_Lvl = Level_Application then
+            S.Enc_Level := Next_Lvl;
+         end if;
+         pragma Assert (S.Enc_Level = Level_Application);
+      end;
       Set_State (S, Closing);
    end Close_Notify;
 

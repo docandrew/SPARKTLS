@@ -11,6 +11,7 @@ with SPARKTLS.Records.TLS12;
 with SPARKTLS.Server.TLS12;
 with SPARKTLS.Server.TLS13;
 with SPARKTLS.Handshake.TLS12;
+with SPARKTLS.State_Machine;
 
 with SPARKTLS_Transcript;
 use type SPARKTLS_Transcript.Transcript_State;
@@ -169,10 +170,29 @@ is
 
    procedure Close_Completed_Shutdown_Session (S : in out Session)
    with
-     Pre  => S.State = Closing,
+     Pre  => S.State = Closing and then Session_Security_Invariant (S),
      Post => S.State = Closed and then Session_Security_Invariant (S)
    is
+      Ctx      : constant SPARKTLS.State_Machine.Transition_Context :=
+        (Role    => Role_Server,
+         Version => S.Version,
+         others  => <>);
+      Next_St  : Connection_State;
+      Next_Lvl : Encryption_Level := S.Enc_Level;
+      SM_OK    : Boolean;
    begin
+      SPARKTLS.State_Machine.Guard_Transition
+        (From       => S.State,
+         Event      => SPARKTLS.State_Machine.Ev_Close_Notify,
+         Level      => Next_Lvl,
+         Ctx        => Ctx,
+         Reasm_Used => 0,
+         Next       => Next_St,
+         OK         => SM_OK);
+      pragma Assert (SM_OK or else S.Version = TLS_Undetermined);
+      if SM_OK then
+         S.Enc_Level := Next_Lvl;
+      end if;
       Sanitize_Keys (S);
       Set_State (S, Closed);
    end Close_Completed_Shutdown_Session;
@@ -197,6 +217,7 @@ is
      Pre  => S.State in Connected | Closed and then Slot <= Pool.Size,
      Post =>
        S.State = S.State'Old
+       and then S.Enc_Level = S.Enc_Level'Old
        and then Auth_Invariant (S) = Auth_Invariant (S)'Old
        and then Policy_Invariant (S) = Policy_Invariant (S)'Old
        and then Key_Invariant (S) = Key_Invariant (S)'Old
@@ -548,6 +569,10 @@ is
                  and then Identity_Can_Sign (Picked.all, S.HC.Cfg.Sign)
                  and then Identity_Key_Allowed
                             (Picked.all, S.HC.Cfg.Algorithms, S.HC.Cfg.Min_RSA_Bits)
+                 and then (S.HC.Cfg.PQ_Policy = PQ_Preferred
+                           or else (if S.HC.Cfg.PQ_Policy = PQ_Pure_Only
+                                    then Identity_Chain_Is_Pure_PQ (Picked.all)
+                                    else Is_PQ_Signing_Algo (Picked.Sign_Algo)))
                then
                   S.HC.Cfg.Local := Valid_Identity_Access (Picked);
                else
@@ -1558,9 +1583,29 @@ is
       end case;
       pragma Assert
         (S.State = Connected
+         and then S.Enc_Level = Level_Application
          and then Auth_Invariant (S)
          and then Policy_Invariant (S)
          and then Key_Invariant (S));
+      declare
+         Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+           (Role    => Role_Server,
+            Version => S.Version,
+            others  => <>);
+         Next_St : Connection_State;
+         SM_OK   : Boolean;
+      begin
+         SPARKTLS.State_Machine.Guard_Transition
+           (From       => S.State,
+            Event      => SPARKTLS.State_Machine.Ev_Close_Notify,
+            Level      => S.Enc_Level,
+            Ctx        => Ctx,
+            Reasm_Used => 0,
+            Next       => Next_St,
+            OK         => SM_OK);
+         pragma Assert (SM_OK and then Next_St = Closing);
+         pragma Assert (S.Enc_Level = Level_Application);
+      end;
       --  RFC 8446 6.1: our one close_notify is out; the write side is now
       --  closed and a later call finds Closing and sends nothing.
       Set_State (S, Closing);

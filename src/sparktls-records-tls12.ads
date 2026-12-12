@@ -178,7 +178,8 @@ is
             then
               --  Plaintext length = encrypted - nonce - tag
               Plain_Len <= Max_Record_Plaintext
-              and (Plain_Len = 0 or else Plain_Len - 1 <= Plaintext'Last))
+              and (Plain_Len = 0 or else Plain_Len - 1 <= Plaintext'Last)
+              and (for all I in Plain_Len .. Plaintext'Last => Plaintext (I) = 0))
        and (if not Valid
             then Plain_Len = 0 and (for all I in Plaintext'Range => Plaintext (I) = 0));
 

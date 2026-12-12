@@ -14,6 +14,7 @@ with SPARKTLS.Handshake.TLS12;
 with SPARKTLS.Handshake.Server_Msgs;
 with SPARKTLS_Reassembly;           use SPARKTLS_Reassembly;
 with SPARKTLS.Key_Schedule_12;
+with SPARKTLS.State_Machine;
 with SPARKTLS.Cert_Verify;          use SPARKTLS.Cert_Verify;
 with SPARKTLSCrypto.P256.Point;
 with SPARKTLSCrypto.P384.Point;
@@ -2702,6 +2703,29 @@ is
             Send_Alert_And_Error (S, Handshake_Failure, Result);
             return;
          end if;
+         declare
+            Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+              (Role        => Role_Client,
+               Version     => TLS_1_2,
+               PSK_Resumed => True,
+               others      => <>);
+            Next_St : Connection_State;
+            SM_OK   : Boolean;
+         begin
+            SPARKTLS.State_Machine.Guard_Transition
+              (From       => S.State,
+               Event      => SPARKTLS.State_Machine.Ev_Change_Cipher_Spec,
+               Level      => S.Enc_Level,
+               Ctx        => Ctx,
+               Reasm_Used => Used (D.Reasm),
+               Next       => Next_St,
+               OK         => SM_OK);
+            if not SM_OK or else Next_St /= Wait_Server_Finished then
+               Reset (D.Reasm);
+               Send_Alert_And_Error (S, Unexpected_Message, Result);
+               return;
+            end if;
+         end;
          S.HC.T12.Resuming := True;
          S.Auth.PSK_Resumed := True;
          S.HC.Master_Secret_12 := S.HC.Cfg.TLS12_Resume_Ticket.Master_Secret;
@@ -3329,14 +3353,37 @@ is
 
       procedure Commit_Server_CCS_12 (Result : out Action)
       with
-        Pre  => Used (D.Reasm) = 0,
+        Pre  =>
+          S.State not in Connected | Closing | Error_State
+          and then Used (D.Reasm) = 0,
         Post =>
-          S.HC.CCS_Received
-          and then S.State = S.State'Old
-          and then Result = OK;
+          (if Result = OK
+           then S.HC.CCS_Received and then S.State = S.State'Old)
+          and then S.State not in Connected | Closing
+          and then (if S.State = Error_State
+                    then not Has_Plaintext (S) and then Result /= Plaintext_Ready);
 
       procedure Commit_Server_CCS_12 (Result : out Action) is
+         Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+           (Role        => Role_Client,
+            Version     => TLS_1_2,
+            PSK_Resumed => S.HC.T12.Resuming,
+            others      => <>);
+         Next_St : Connection_State;
+         SM_OK   : Boolean;
       begin
+         SPARKTLS.State_Machine.Guard_Transition
+           (From       => S.State,
+            Event      => SPARKTLS.State_Machine.Ev_Change_Cipher_Spec,
+            Level      => S.Enc_Level,
+            Ctx        => Ctx,
+            Reasm_Used => Used (D.Reasm),
+            Next       => Next_St,
+            OK         => SM_OK);
+         if not SM_OK or else Next_St /= Wait_Server_Finished then
+            Send_Alert_And_Error (S, Unexpected_Message, Result);
+            return;
+         end if;
          S.HC.CCS_Received := True;
          Result := OK;
       end Commit_Server_CCS_12;
@@ -3985,7 +4032,7 @@ is
       declare
          Connected_OK : Boolean;
       begin
-         Commit_Connected_State (S, Connected_OK);
+         Commit_Connected_State (S, Connected_OK, Reasm_Used => Used (D.Reasm));
          if not Connected_OK then
             Result := Error_Alert;
             return;
@@ -4243,11 +4290,30 @@ is
                               Output      => S.Output,
                               Bytes_Out   => A);
                         end;
+                        declare
+                           Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+                             (Role    => Role_Client,
+                              Version => TLS_1_2,
+                              others  => <>);
+                           Next_St : Connection_State;
+                           SM_OK   : Boolean;
+                        begin
+                           SPARKTLS.State_Machine.Guard_Transition
+                             (From       => S.State,
+                              Event      => SPARKTLS.State_Machine.Ev_Close_Notify,
+                              Level      => S.Enc_Level,
+                              Ctx        => Ctx,
+                              Reasm_Used => 0,
+                              Next       => Next_St,
+                              OK         => SM_OK);
+                           pragma Assert (SM_OK and then Next_St = Closing);
+                        end;
                         Set_State (S, Closing);
                      end if;
                      pragma
                        Assert_And_Cut
                          (S.State in Connected | Closing
+                          and then S.Enc_Level = Level_Application
                           and then Auth_Invariant (S)
                           and then Policy_Invariant (S)
                           and then Key_Invariant (S));

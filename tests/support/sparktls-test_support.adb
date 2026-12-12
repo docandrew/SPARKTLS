@@ -21,6 +21,7 @@ is
    begin
       S.State := V;
       if V in Connected | Closing then
+         S.Enc_Level := Level_Application;
          S.Auth.Finished_Verified := True;
          if not S.Auth.PSK_Resumed and then not S.Auth.Cert_Verify_Valid then
             S.Auth.PSK_Resumed := True;
@@ -132,6 +133,7 @@ is
    begin
       SPARKTLSCrypto.AES_GCM.Clear (S.Write_GCM);
       S.State := Connected;
+      S.Enc_Level := Level_Application;
       S.Version := (if Suite in TLS12_Suite then TLS_1_2 else TLS_1_3);
       S.Negotiated_Suite := Suite;
       S.Negotiated_Group := Group_X25519;
@@ -154,6 +156,7 @@ is
 
    function Client_Keys (S : Session) return Traffic_Keys is (S.Client_App);
    function Server_Keys (S : Session) return Traffic_Keys is (S.Server_App);
+   function Server_HS_Keys (S : Session) return Traffic_Keys is (S.HC.Server_HS);
 
    function Write_Cache_Erased (S : Session) return Boolean is
       use type SPARKTLSCrypto.AES_GCM.Prepared_Key;

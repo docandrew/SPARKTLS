@@ -13,6 +13,7 @@ with SPARKTLS.Handshake.TLS13;
 with SPARKTLS.Revocation;
 with SPARKTLS.Key_Schedule;
 with SPARKTLS.Key_Update;
+with SPARKTLS.State_Machine;
 with SPARKTLS.Tickets;
 with SPARKTLSCrypto.HMAC384;
 with SPARKTLSCrypto.HKDF384;
@@ -467,6 +468,7 @@ is
    with
      Pre  =>
        S.State in Connected | Closing
+       and then S.Enc_Level = Level_Application
        and then Auth_Invariant (S)
        and then Policy_Invariant (S)
        and then Key_Invariant (S)
@@ -548,6 +550,57 @@ is
       Seen_Count : N32 := 0;
       Dup_Found  : Boolean := False;
       Pol_Err    : Error_Code := No_Error;
+
+      --  Isolates element field extraction + ALPN validation from Pass 1/Pass 2
+      --  loop context so EE_Elem.Get_Tag / Get_Data_Length prove immediately.
+      procedure Process_EE_Element
+        (E       : in EE_Elem.Context;
+         HC      : in Handshake_Context;
+         ALPN    : in out Hostname_Buf;
+         Pol_Err : in out Error_Code)
+      with
+        Pre =>
+          EE_Elem.Has_Buffer (E)
+          and then EE_Elem.Well_Formed_Message (E)
+      is
+         Tg    : constant Unsigned_16 := Tag_Wire (EE_Elem.Get_Tag (E));
+         DLen  : constant N32 := N32 (EE_Elem.Get_Data_Length (E));
+         V_OK  : Boolean;
+         V_Err : Error_Code;
+      begin
+         Validate_Server_Ext (E_EE, Tg, DLen, HC, V_OK, V_Err);
+         if not V_OK then
+            Pol_Err := V_Err;
+         elsif Tg = 16#0010# then
+            --  RFC 7301 ALPN echo: shape check + protocol must be one we
+            --  offered. A body under 4 bytes cannot hold
+            --  list_len(2)+proto_len(1)+1, so it is decode_error without
+            --  reading it.
+            if DLen < 4 then
+               Pol_Err := Decode_Error;
+            else
+               declare
+                  L     : constant RBT.Index := RBT.Index (DLen);
+                  A     : RBT.Bytes (1 .. L);
+                  A_OK  : Boolean;
+                  A_Err : Error_Code;
+               begin
+                  EE_Elem.Get_Data (E, A);
+                  Validate_ALPN_Echo_Body
+                    (Data       => SPARKTLS.RFLX_Bridge.To_NaCl (A),
+                     Body_Start => 0,
+                     E_Len      => DLen,
+                     HC         => HC,
+                     ALPN       => ALPN,
+                     OK         => A_OK,
+                     Err        => A_Err);
+                  if not A_OK then
+                     Pol_Err := A_Err;
+                  end if;
+               end;
+            end if;
+         end if;
+      end Process_EE_Element;
    begin
       OK  := True;
       Err := Illegal_Parameter;
@@ -604,6 +657,10 @@ is
                         if Seen_Count < 32 then
                            Seen_Count := Seen_Count + 1;
                            Seen_Tags (Seen_Count) := Tg;
+                        else
+                           --  Fail closed so >32 extensions cannot bypass
+                           --  duplicate detection (RFC 8446 4.2).
+                           Dup_Found := True;
                         end if;
                      end;
                   end if;
@@ -643,45 +700,7 @@ is
                   EE_Seq.Switch (Exts, E);
                   EE_Elem.Verify_Message (E);
                   if EE_Elem.Well_Formed_Message (E) then
-                     declare
-                        Tg    : constant Unsigned_16 := Tag_Wire (EE_Elem.Get_Tag (E));
-                        DLen  : constant N32 := N32 (EE_Elem.Get_Data_Length (E));
-                        V_OK  : Boolean;
-                        V_Err : Error_Code;
-                     begin
-                        Validate_Server_Ext (E_EE, Tg, DLen, S.HC, V_OK, V_Err);
-                        if not V_OK then
-                           Pol_Err := V_Err;
-                        elsif Tg = 16#0010# then
-                           --  RFC 7301 ALPN echo: shape check + protocol must
-                           --  be one we offered. A body under 4 bytes cannot
-                           --  hold list_len(2)+proto_len(1)+1, so it is
-                           --  decode_error without reading it.
-                           if DLen < 4 then
-                              Pol_Err := Decode_Error;
-                           else
-                              declare
-                                 L : constant RBT.Index := RBT.Index (DLen);
-                                 A : RBT.Bytes (1 .. L);
-                                 A_OK  : Boolean;
-                                 A_Err : Error_Code;
-                              begin
-                                 EE_Elem.Get_Data (E, A);
-                                 Validate_ALPN_Echo_Body
-                                   (Data       => SPARKTLS.RFLX_Bridge.To_NaCl (A),
-                                    Body_Start => 0,
-                                    E_Len      => DLen,
-                                    HC         => S.HC,
-                                    ALPN       => S.Negotiated_ALPN,
-                                    OK         => A_OK,
-                                    Err        => A_Err);
-                                 if not A_OK then
-                                    Pol_Err := A_Err;
-                                 end if;
-                              end;
-                           end if;
-                        end if;
-                     end;
+                     Process_EE_Element (E, S.HC, S.Negotiated_ALPN, Pol_Err);
                   end if;
                   EE_Seq.Update (Exts, E);
                end;
@@ -768,12 +787,41 @@ is
          end if;
       end;
 
-      if S.HC.Using_PSK then
-         S.Auth.PSK_Resumed := True;
-         Set_State (S, Wait_Server_Finished);
-      else
-         Set_State (S, Wait_Certificate);
-      end if;
+      declare
+         Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+           (Role        => Role_Client,
+            Version     => TLS_1_3,
+            PSK_Resumed => S.HC.Using_PSK,
+            others      => <>);
+         Old_Lvl : constant Encryption_Level := S.Enc_Level;
+         Next_St : Connection_State;
+         SM_OK   : Boolean;
+      begin
+         SPARKTLS.State_Machine.Guard_Transition
+           (From       => S.State,
+            Event      => SPARKTLS.State_Machine.Ev_Encrypted_Extensions,
+            Level      => S.Enc_Level,
+            Ctx        => Ctx,
+            Reasm_Used => Used (D.Reasm),
+            Next       => Next_St,
+            OK         => SM_OK);
+         if not SM_OK
+           or else (if S.HC.Using_PSK
+                    then Next_St /= Wait_Server_Finished
+                    else Next_St /= Wait_Certificate)
+         then
+            Send_HS_Encrypted_Alert (S, D, Unexpected_Message, Result);
+            return;
+         end if;
+         SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+           (S.State, SPARKTLS.State_Machine.Ev_Encrypted_Extensions, Old_Lvl, Ctx);
+         if S.HC.Using_PSK then
+            S.Auth.PSK_Resumed := True;
+            Set_State (S, Wait_Server_Finished);
+         else
+            Set_State (S, Wait_Certificate);
+         end if;
+      end;
    end Handle_EE_13;
 
    --  RFC 8446 4.3.2 client-side CertificateRequest handler. Body
@@ -890,7 +938,10 @@ is
       --  re-parsed by hand.
       if CR_M.Present (Ctx, CR_M.F_Extensions) then
          declare
-            Exts : CR_Seq.Context;
+            Exts          : CR_Seq.Context;
+            subtype CR_Seen_Range is N32 range 1 .. 32;
+            CR_Seen_Tags  : array (CR_Seen_Range) of Unsigned_16 := (others => 0);
+            CR_Seen_Count : N32 := 0;
          begin
             CR_M.Switch_To_Extensions (Ctx, Exts);
             while Fail_Err = No_Error and then CR_Seq.Has_Element (Exts) loop
@@ -907,6 +958,7 @@ is
                pragma Loop_Invariant (Ctx.Buffer_Last = RBT.Index (Body_Len));
                pragma Loop_Invariant (SA_Start + SA_Cnt - 1 <= Body_Len);
                pragma Loop_Invariant (CA_Start + CA_Cnt - 1 <= Body_Len);
+               pragma Loop_Invariant (CR_Seen_Count <= 32);
                declare
                   E : CR_El.Context;
                begin
@@ -919,15 +971,32 @@ is
                      declare
                         Tag   : constant Unsigned_16 := Tag_Wire (CR_El.Get_Tag (E));
                         E_Len : constant N32 := N32 (CR_El.Get_Data_Length (E));
+                        Dup   : Boolean := False;
                         V_OK  : Boolean;
                         V_Err : Error_Code;
                      begin
-                        Validate_Server_Ext (E_CR, Tag, E_Len, S.HC, V_OK, V_Err);
-                        if not V_OK then
-                           Fail_Err := V_Err;
-                        elsif (Tag = 16#000D# and then E_Len >= 4)
-                          or else (Tag = 16#002F# and then E_Len >= 2)
-                        then
+                        --  RFC 8446 4.2: each extension type MUST appear at
+                        --  most once in CertificateRequest.extensions.
+                        for I in 1 .. CR_Seen_Count loop
+                           if CR_Seen_Tags (I) = Tag then
+                              Dup := True;
+                           end if;
+                        end loop;
+                        if Dup then
+                           Fail_Err := Decode_Error;
+                        elsif CR_Seen_Count < 32 then
+                           CR_Seen_Count := CR_Seen_Count + 1;
+                           CR_Seen_Tags (CR_Seen_Count) := Tag;
+                        else
+                           Fail_Err := Decode_Error;
+                        end if;
+                        if Fail_Err = No_Error then
+                           Validate_Server_Ext (E_CR, Tag, E_Len, S.HC, V_OK, V_Err);
+                           if not V_OK then
+                              Fail_Err := V_Err;
+                           elsif (Tag = 16#000D# and then E_Len >= 4)
+                             or else (Tag = 16#002F# and then E_Len >= 2)
+                           then
                            --  The extension body as a window of the message
                            --  body: buffer bytes Off .. Off_Last (1-based), i.e.
                            --  Data (Data'First + 3 + Off .. Data'First + 3 + Off_Last).
@@ -1037,6 +1106,7 @@ is
                                  end;
                               end if;
                            end;
+                           end if;
                         end if;
                      end;
                   end if;
@@ -1463,6 +1533,7 @@ is
                Send_HS_Encrypted_Alert (S, D, S.Last_Error, Result);
                return;
             end if;
+            pragma Assert (S.Client_App = Saved_Client_App);
 
             --  Record exact chain PQ provenance for PSK resumption tickets.
             if X509.Is_Post_Quantum_Algorithm (X509.PK_Algorithm (D.Peer_Leaf.Cert)) then
@@ -1475,6 +1546,7 @@ is
                                (X509.Sig_Algorithm (S.HC.Cfg.Trust.Roots (Verdict.Anchor_Index).Cert));
                begin
                   for K in 0 .. Verdict.Int_Path_Len - 1 loop
+                     pragma Loop_Invariant (S.Client_App = Saved_Client_App);
                      declare
                         Idx : constant Natural := Verdict.Int_Path (K);
                      begin
@@ -1502,6 +1574,31 @@ is
          and then S.Negotiated_Suite in TLS13_Suite
          and then S.State = Wait_Certificate
          and then Used (D.Reasm) = Saved_Reasm_Used);
+      declare
+         Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+           (Role        => Role_Client,
+            Version     => TLS_1_3,
+            PSK_Resumed => S.HC.Using_PSK,
+            others      => <>);
+         Old_Lvl : constant Encryption_Level := S.Enc_Level;
+         Next_St : Connection_State;
+         SM_OK   : Boolean;
+      begin
+         SPARKTLS.State_Machine.Guard_Transition
+           (From       => S.State,
+            Event      => SPARKTLS.State_Machine.Ev_Certificate,
+            Level      => S.Enc_Level,
+            Ctx        => Ctx,
+            Reasm_Used => Used (D.Reasm),
+            Next       => Next_St,
+            OK         => SM_OK);
+         if not SM_OK or else Next_St /= Wait_Certificate_Verify then
+            Send_HS_Encrypted_Alert (S, D, Unexpected_Message, Result);
+            return;
+         end if;
+         SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+           (S.State, SPARKTLS.State_Machine.Ev_Certificate, Old_Lvl, Ctx);
+      end;
       Set_State (S, Wait_Certificate_Verify);
    end Handle_Cert_13;
 
@@ -1681,6 +1778,31 @@ is
          end;
       end;
 
+      declare
+         Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+           (Role        => Role_Client,
+            Version     => TLS_1_3,
+            PSK_Resumed => S.HC.Using_PSK,
+            others      => <>);
+         Old_Lvl : constant Encryption_Level := S.Enc_Level;
+         Next_St : Connection_State;
+         SM_OK   : Boolean;
+      begin
+         SPARKTLS.State_Machine.Guard_Transition
+           (From       => S.State,
+            Event      => SPARKTLS.State_Machine.Ev_Certificate_Verify,
+            Level      => S.Enc_Level,
+            Ctx        => Ctx,
+            Reasm_Used => Used (D.Reasm),
+            Next       => Next_St,
+            OK         => SM_OK);
+         if not SM_OK or else Next_St /= Wait_Server_Finished then
+            Send_HS_Encrypted_Alert (S, D, Unexpected_Message, Result);
+            return;
+         end if;
+         SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+           (S.State, SPARKTLS.State_Machine.Ev_Certificate_Verify, Old_Lvl, Ctx);
+      end;
       S.State := Wait_Server_Finished;
    end Handle_CV_13;
 
@@ -1843,6 +1965,32 @@ is
                Send_HS_Encrypted_Alert (S, D, Unexpected_Message, Result);
                return;
             end if;
+            declare
+               Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+                 (Role           => Role_Client,
+                  Version        => TLS_1_3,
+                  PSK_Resumed    => S.HC.Using_PSK,
+                  Cert_Requested => S.HC.Cert_Request_Received,
+                  others         => <>);
+               Old_Lvl : constant Encryption_Level := S.Enc_Level;
+               Next_St : Connection_State;
+               SM_OK   : Boolean;
+            begin
+               SPARKTLS.State_Machine.Guard_Transition
+                 (From       => S.State,
+                  Event      => SPARKTLS.State_Machine.Ev_Certificate_Request,
+                  Level      => S.Enc_Level,
+                  Ctx        => Ctx,
+                  Reasm_Used => Used (D.Reasm),
+                  Next       => Next_St,
+                  OK         => SM_OK);
+               if not SM_OK or else Next_St /= Wait_Certificate then
+                  Send_HS_Encrypted_Alert (S, D, Unexpected_Message, Result);
+                  return;
+               end if;
+               SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+                 (S.State, SPARKTLS.State_Machine.Ev_Certificate_Request, Old_Lvl, Ctx);
+            end;
             Handle_CertReq_13 (S, D, Data, Result);
             if Result /= OK then
                return;
@@ -2349,6 +2497,31 @@ is
          end if;
 
          --  Atomic commit: full client flight assembled in S.Output.
+         declare
+            Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+              (Role        => Role_Client,
+               Version     => TLS_1_3,
+               PSK_Resumed => S.HC.Using_PSK,
+               others      => <>);
+            Old_Lvl : constant Encryption_Level := S.Enc_Level;
+            Next_St : Connection_State;
+            SM_OK   : Boolean;
+         begin
+            SPARKTLS.State_Machine.Guard_Transition
+              (From       => S.State,
+               Event      => SPARKTLS.State_Machine.Ev_Finished,
+               Level      => S.Enc_Level,
+               Ctx        => Ctx,
+               Reasm_Used => Used (D.Reasm),
+               Next       => Next_St,
+               OK         => SM_OK);
+            if not SM_OK or else Next_St /= Client_Finished_Sent then
+               Send_HS_Encrypted_Alert (S, D, Unexpected_Message, Result);
+               return;
+            end if;
+            SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+              (S.State, SPARKTLS.State_Machine.Ev_Finished, Old_Lvl, Ctx);
+         end;
 
          Set_State (S, Client_Finished_Sent);
          Result := Has_Output;
@@ -3286,6 +3459,11 @@ is
                                  if Seen_N < 16 then
                                     Seen_N := Seen_N + 1;
                                     Seen (Seen_N) := Tg;
+                                 else
+                                    --  Cap NST extensions at 16 so duplicate
+                                    --  extension detection can never be
+                                    --  silently bypassed by flooding.
+                                    Bad := True;
                                  end if;
                                  if Tg = 16#003E# then
                                     if DLen < 2 then
@@ -3338,10 +3516,15 @@ is
                Send_App_Encrypted_Alert (S, Illegal_Parameter, Result);
             elsif Bad then
                Send_App_Encrypted_Alert (S, Decode_Error, Result);
+            elsif S.NSTs_Recvd >= Max_New_Session_Tickets then
+               --  DoS cap: reject unbounded post-handshake NST floods.
+               Send_App_Encrypted_Alert (S, Unexpected_Message, Result);
             elsif Raw_Lifetime > 0 then
+               S.NSTs_Recvd := S.NSTs_Recvd + 1;
                --  RFC 8446 4.6.1: ticket_lifetime = 0 means discard immediately
                --  (leave any previously cached valid ticket untouched); values
                --  above 7 days (604800 s) MUST be clamped to 7 days.
+               S.Ticket.Ticket := (others => 0);
                S.Ticket.Ticket (0 .. Tick_Len - 1) := SPARKTLS.RFLX_Bridge.To_NaCl (Ticket_B);
                S.Ticket.Ticket_Len := Tick_Len;
                S.Ticket.Lifetime := Unsigned_32'Min (Raw_Lifetime, 604_800);
@@ -3366,6 +3549,10 @@ is
 
                S.Ticket.Valid := True;
                pragma Assert (Session_Ticket_Well_Formed (S.Ticket));
+            else
+               --  Count ticket_lifetime = 0 NSTs too so a peer cannot bypass
+               --  the NST flood cap with zero-lifetime tickets.
+               S.NSTs_Recvd := S.NSTs_Recvd + 1;
             end if;
          end;
       end;
@@ -3380,6 +3567,7 @@ is
      Post =>
        Post_HS_Reasm.Used (S.Post_HS) = 0
        and then S.State = S.State'Old
+       and then S.Enc_Level = S.Enc_Level'Old
        and then S.Client_App = S.Client_App'Old
        and then Auth_Invariant (S) = Auth_Invariant (S)'Old
        and then Policy_Invariant (S) = Policy_Invariant (S)'Old
@@ -3790,8 +3978,9 @@ is
                   --  RFC 8446 5.4: zero-length Alert content is
                   --  unexpected_message; a 1-byte alert is truncated.
                   Send_App_Encrypted_Alert (S, Unexpected_Message, Result);
-               elsif Plain_Len < 2 then
-                  --  Truncated alert.
+               elsif Plain_Len /= 2 then
+                  --  RFC 8446 5.1: alert records MUST contain a single 2-byte
+                  --  alert (neither fragmented nor coalesced).
                   Send_App_Encrypted_Alert (S, Decode_Error, Result);
                elsif Plaintext (0) /= 1 and Plaintext (0) /= 2 then
                   --  Bogus alert level -> fatal illegal_parameter.
@@ -3820,6 +4009,24 @@ is
                            Keys      => S.Client_App,
                            Output    => S.Output,
                            Bytes_Out => A);
+                     end;
+                     declare
+                        Ctx     : constant SPARKTLS.State_Machine.Transition_Context :=
+                          (Role    => Role_Client,
+                           Version => TLS_1_3,
+                           others  => <>);
+                        Next_St : Connection_State;
+                        SM_OK   : Boolean;
+                     begin
+                        SPARKTLS.State_Machine.Guard_Transition
+                          (From       => S.State,
+                           Event      => SPARKTLS.State_Machine.Ev_Close_Notify,
+                           Level      => S.Enc_Level,
+                           Ctx        => Ctx,
+                           Reasm_Used => 0,
+                           Next       => Next_St,
+                           OK         => SM_OK);
+                        pragma Assert (SM_OK and then Next_St = Closing);
                      end;
                      Set_State (S, Closing);
                   end if;
@@ -3976,7 +4183,32 @@ is
       Sanitize (S.Ticket.PSK);
       pragma Warnings (GNATProve, On, "statement has no effect");
       S.Ticket := (others => <>);
-      S.State := Wait_Encrypted_Extensions;
+      declare
+         Ctx      : constant SPARKTLS.State_Machine.Transition_Context :=
+           (Role        => Role_Client,
+            Version     => TLS_1_3,
+            PSK_Resumed => S.HC.Using_PSK,
+            others      => <>);
+         Old_Lvl  : constant Encryption_Level := S.Enc_Level;
+         Next_St  : Connection_State;
+         SM_OK    : Boolean;
+      begin
+         SPARKTLS.State_Machine.Guard_Transition
+           (From       => S.State,
+            Event      => SPARKTLS.State_Machine.Ev_Server_Hello,
+            Level      => S.Enc_Level,
+            Ctx        => Ctx,
+            Reasm_Used => Used (D.Reasm),
+            Next       => Next_St,
+            OK         => SM_OK);
+         if not SM_OK or else Next_St /= Wait_Encrypted_Extensions then
+            Enter_Error_State (S, Unexpected_Message);
+            return;
+         end if;
+         SPARKTLS.State_Machine.Lemma_Level_Matches_RFC8446
+           (S.State, SPARKTLS.State_Machine.Ev_Server_Hello, Old_Lvl, Ctx);
+         S.State := Wait_Encrypted_Extensions;
+      end;
    end Complete_Server_Hello_13;
 
    procedure Advance_Handshake_13
@@ -4059,7 +4291,7 @@ is
                declare
                   Connected_OK : Boolean;
                begin
-                  Commit_Connected_State (S, Connected_OK);
+                  Commit_Connected_State (S, Connected_OK, Reasm_Used => Used (D.Reasm));
                   if Connected_OK then
                      Result := Handshake_Done;
                   else

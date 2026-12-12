@@ -118,9 +118,17 @@ is
    --  Key material comes from SPARKTLS.RBG, so SPARKTLS.Initialize must have run.
    --  A draw that comes back empty (the generator has latched off)
    --  installs or rotates no key.
+   --  NIST SP 800-38D 8.3: with random 96-bit AES-GCM nonces, a single TEK
+   --  must not approach the 2**32 birthday collision bound. Enforcing 2**31
+   --  as a hard ceiling per TEK guarantees rotation (or fail-closed refusal
+   --  under manual rotation / RBG failure) well below the collision bound.
+   Max_Seals_Per_TEK : constant Unsigned_64 := 2 ** 31;
+
    procedure Initialize
      (Clock             : Get_Time_Fn;
-      Rotation_Interval : Unsigned_32 := 24 * 3600);
+      Rotation_Interval : Unsigned_32 := 24 * 3600;
+      Max_Seals         : Unsigned_64 := Max_Seals_Per_TEK)
+   with Pre => Max_Seals in 1 .. Max_Seals_Per_TEK;
 
    ----------------------------------------------------------------------
    --  Callbacks  pass these to Configure/Init via 'Access.
@@ -185,6 +193,10 @@ is
    --  "if Active_Key_Age (Now) > Limit then"). That is not a nuisance rule
    --  -- it is the compiler insisting you decide on one observation.
    function Active_Key_Age (Now_Secs : Unsigned_64) return Unsigned_64
+   with Volatile_Function;
+
+   --  Number of tickets sealed under the currently active TEK (0 if none).
+   function Active_Key_Seal_Count return Unsigned_64
    with Volatile_Function;
 
    --  Drop every key and clear rotation configuration. Intended for tests

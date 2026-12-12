@@ -25,19 +25,22 @@ is
       TEK        : Byte_Seq (0 .. 31) := (others => 0);
       State      : Slot_State := Empty;
       Created_At : Unsigned_64 := 0;
+      Seal_Count : Unsigned_64 := 0;
    end record;
 
    type Key_Ring is array (Key_Index) of Ring_Slot;
 
    type Ring_State is record
-      Keys     : Key_Ring :=
+      Keys       : Key_Ring :=
         (others =>
            (Key_ID     => (others => 0),
             TEK        => (others => 0),
             State      => Empty,
-            Created_At => 0));
-      Clock_Fn : Get_Time_Fn := null;
-      Interval : Unsigned_64 := 0;
+            Created_At => 0,
+            Seal_Count => 0));
+      Clock_Fn   : Get_Time_Fn := null;
+      Interval   : Unsigned_64 := 0;
+      Seal_Limit : Unsigned_64 := Max_Seals_Per_TEK;
    end record;
 
    function Has_Active (R : Ring_State) return Boolean
@@ -50,7 +53,8 @@ is
    function Slot_Is_Zeroed (S : Ring_Slot) return Boolean
    is ((for all I in S.Key_ID'Range => S.Key_ID (I) = 0)
        and then (for all I in S.TEK'Range => S.TEK (I) = 0)
-       and then S.Created_At = 0);
+       and then S.Created_At = 0
+       and then S.Seal_Count = 0);
 
    function Keys_Pairwise_Distinct (K : Key_Ring) return Boolean
    is (for all I in Key_Index =>
@@ -65,14 +69,18 @@ is
    --    1. Active slot 0 is Live iff Have_Key is True (an active slot is
    --       never Empty or Retired).
    --    2. Every non-Live slot (Empty or Retired) has its key material zeroed.
-   --    3. Every Live slot holds a non-zero 32-byte TEK.
+   --    3. Every Live slot holds a non-zero 32-byte TEK and a Seal_Count
+   --       strictly bounded by Max_Seals_Per_TEK (NIST SP 800-38D).
    --    4. All Live slots have pairwise-distinct 4-byte Key_IDs (no duplicate
    --       Key_ID shadowing).
+   --    5. Seal_Limit is always in 1 .. Max_Seals_Per_TEK.
    function Ring_Invariant (R : Ring_State) return Boolean
-   is ((for all I in Key_Index =>
-          (if R.Keys (I).State = Live
-           then not Is_All_Zero_32 (R.Keys (I).TEK)
-           else Slot_Is_Zeroed (R.Keys (I))))
+   is (R.Seal_Limit in 1 .. Max_Seals_Per_TEK
+       and then (for all I in Key_Index =>
+                   (if R.Keys (I).State = Live
+                    then not Is_All_Zero_32 (R.Keys (I).TEK)
+                         and then R.Keys (I).Seal_Count <= Max_Seals_Per_TEK
+                    else Slot_Is_Zeroed (R.Keys (I))))
        and then Keys_Pairwise_Distinct (R.Keys));
 
    subtype Valid_Ring_State is Ring_State
@@ -92,12 +100,14 @@ is
       S := (Key_ID     => (others => 0),
             TEK        => (others => 0),
             State      => New_State,
-            Created_At => 0);
+            Created_At => 0,
+            Seal_Count => 0);
       pragma Inspection_Point (S);
    end Scrub_Slot;
 
    function Is_Stale (R : Valid_Ring_State; Now_Secs : Unsigned_64) return Boolean
    is (not Has_Active (R)
+       or else R.Keys (0).Seal_Count >= R.Seal_Limit
        or else (R.Interval > 0
                 and then Now_Secs >= R.Keys (0).Created_At
                 and then Now_Secs - R.Keys (0).Created_At >= R.Interval));
@@ -151,6 +161,7 @@ is
               (for all K in Key_Index =>
                  (if Next_Keys (K).State = Live
                   then not Is_All_Zero_32 (Next_Keys (K).TEK)
+                       and then Next_Keys (K).Seal_Count <= Max_Seals_Per_TEK
                   else Slot_Is_Zeroed (Next_Keys (K))));
             pragma Loop_Invariant
               (for all K in I .. Shift_To =>
@@ -164,7 +175,8 @@ is
            (Key_ID     => ID_Norm,
             TEK        => TEK_Norm,
             State      => Live,
-            Created_At => Now_Secs);
+            Created_At => Now_Secs,
+            Seal_Count => 0);
 
          pragma Assert
            (for all K in 1 .. Key_Index'Last =>
@@ -196,6 +208,7 @@ is
            (for all K in Key_Index =>
               (if R.Keys (K).State = Live
                then not Is_All_Zero_32 (R.Keys (K).TEK)
+                    and then R.Keys (K).Seal_Count <= Max_Seals_Per_TEK
                else Slot_Is_Zeroed (R.Keys (K))));
          pragma Loop_Invariant (Keys_Pairwise_Distinct (R.Keys));
          if R.Keys (I).State = Live and then Equal (R.Keys (I).Key_ID, ID_Norm) then
@@ -219,6 +232,7 @@ is
            (for all K in Key_Index =>
               (if R.Keys (K).State = Live
                then not Is_All_Zero_32 (R.Keys (K).TEK)
+                    and then R.Keys (K).Seal_Count <= Max_Seals_Per_TEK
                else Slot_Is_Zeroed (R.Keys (K))));
          pragma Loop_Invariant (Keys_Pairwise_Distinct (R.Keys));
          if R.Keys (I).State = Live
@@ -237,6 +251,7 @@ is
        not Has_Active (R)
        and then R.Clock_Fn = null
        and then R.Interval = 0
+       and then R.Seal_Limit = Max_Seals_Per_TEK
        and then (for all I in Key_Index =>
                    R.Keys (I).State = Empty and then Slot_Is_Zeroed (R.Keys (I)))
    is
@@ -249,19 +264,23 @@ is
            (for all K in Key_Index =>
               (if R.Keys (K).State = Live
                then not Is_All_Zero_32 (R.Keys (K).TEK)
+                    and then R.Keys (K).Seal_Count <= Max_Seals_Per_TEK
                else Slot_Is_Zeroed (R.Keys (K))));
          pragma Loop_Invariant (Keys_Pairwise_Distinct (R.Keys));
          Scrub_Slot (R.Keys (I), Empty);
       end loop;
       R.Clock_Fn := null;
       R.Interval := 0;
+      R.Seal_Limit := Max_Seals_Per_TEK;
    end Do_Clear;
 
    protected Cache is
 
       procedure Set_Config
         (Clock        : Get_Time_Fn;
-         Rot_Interval : Unsigned_64);
+         Rot_Interval : Unsigned_64;
+         Max_Seals    : Unsigned_64)
+      with Pre => Max_Seals in 1 .. Max_Seals_Per_TEK;
 
       procedure Get_Config
         (Clock        : out Get_Time_Fn;
@@ -315,6 +334,8 @@ is
 
       function Age (Now_Secs : Unsigned_64) return Unsigned_64;
 
+      function Seal_Count return Unsigned_64;
+
       procedure Clear;
 
    private
@@ -325,11 +346,13 @@ is
 
       procedure Set_Config
         (Clock        : Get_Time_Fn;
-         Rot_Interval : Unsigned_64)
+         Rot_Interval : Unsigned_64;
+         Max_Seals    : Unsigned_64)
       is
       begin
-         State.Clock_Fn := Clock;
-         State.Interval := Rot_Interval;
+         State.Clock_Fn   := Clock;
+         State.Interval   := Rot_Interval;
+         State.Seal_Limit := Max_Seals;
       end Set_Config;
 
       procedure Get_Config
@@ -355,9 +378,12 @@ is
          if not Has_Active (State) then
             return;
          end if;
-         --  Fail closed: if auto-rotation is enabled and the active key has
-         --  aged past Interval (e.g. RBG failed during Maybe_Rotate), refuse
-         --  to seal new tickets under the expired key.
+         --  Fail closed: refuse to seal past the NIST SP 800-38D per-TEK
+         --  random-nonce seal ceiling (even under manual rotation or RBG
+         --  failure), or past the time-based auto-rotation interval.
+         if State.Keys (0).Seal_Count >= State.Seal_Limit then
+            return;
+         end if;
          if Has_Now
            and then State.Interval > 0
            and then Now_Secs >= State.Keys (0).Created_At
@@ -365,6 +391,7 @@ is
          then
             return;
          end if;
+         State.Keys (0).Seal_Count := State.Keys (0).Seal_Count + 1;
          Key_ID := State.Keys (0).Key_ID;
          TEK    := State.Keys (0).TEK;
          Found  := True;
@@ -458,6 +485,14 @@ is
          return Now_Secs - State.Keys (0).Created_At;
       end Age;
 
+      function Seal_Count return Unsigned_64 is
+      begin
+         if not Has_Active (State) then
+            return 0;
+         end if;
+         return State.Keys (0).Seal_Count;
+      end Seal_Count;
+
       procedure Clear is
       begin
          Do_Clear (State);
@@ -471,14 +506,15 @@ is
 
    procedure Initialize
      (Clock             : Get_Time_Fn;
-      Rotation_Interval : Unsigned_32 := 24 * 3600)
+      Rotation_Interval : Unsigned_32 := 24 * 3600;
+      Max_Seals         : Unsigned_64 := Max_Seals_Per_TEK)
    is
       Key_ID  : Byte_Seq (0 .. 3) := (others => 0);
       TEK     : Byte_Seq (0 .. 31) := (others => 0);
       Now     : Unsigned_64 := 0;
       Rand_OK : Boolean;
    begin
-      Cache.Set_Config (Clock, Unsigned_64 (Rotation_Interval));
+      Cache.Set_Config (Clock, Unsigned_64 (Rotation_Interval), Max_Seals);
 
       if Clock /= null then
          Now := SPARKTLS.Tickets.To_Unix_Seconds (Clock.all);
@@ -588,6 +624,12 @@ is
    begin
       return Age;
    end Active_Key_Age;
+
+   function Active_Key_Seal_Count return Unsigned_64 is
+      Count : constant Unsigned_64 := Cache.Seal_Count;
+   begin
+      return Count;
+   end Active_Key_Seal_Count;
 
    procedure Reset is
    begin

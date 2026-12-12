@@ -50,6 +50,7 @@ def hkdf_expand(prk, info, n, hf=hashlib.sha256):
     return out[:n]
 HKDF_OKM = hkdf_expand(hmac.new(HKDF_SALT, HKDF_IKM, hashlib.sha256).digest(), HKDF_INFO, 42)
 assert HKDF_OKM.hex().startswith("3cb25f25faacd57a")  # RFC 5869 printed value
+HKDF384_OKM = hkdf_expand(hmac.new(HKDF_SALT, HKDF_IKM, hashlib.sha384).digest(), HKDF_INFO, 48, hashlib.sha384)
 
 def p_hash(secret, seed, n, hf=hashlib.sha256):
     out, a = b"", seed
@@ -60,14 +61,19 @@ def p_hash(secret, seed, n, hf=hashlib.sha256):
 TLS12_PMS = bytes((i * 7 + 3) & 0xFF for i in range(48))
 TLS12_HASH = hashlib.sha256(b"ClientHello..ClientKeyExchange").digest()
 TLS12_MS = p_hash(TLS12_PMS, b"extended master secret" + TLS12_HASH, 48)
+TLS12_HASH_384 = hashlib.sha384(b"ClientHello..ClientKeyExchange").digest()
+TLS12_MS_384 = p_hash(TLS12_PMS, b"extended master secret" + TLS12_HASH_384, 48, hashlib.sha384)
 
 TLS13_SECRET = hashlib.sha256(b"sparktls TLS 1.3 KDF self-test").digest()
 TLS13_CTX = hashlib.sha256(b"").digest()
-def expand_label(secret, label, ctx, n):
+def expand_label(secret, label, ctx, n, hf=hashlib.sha256):
     full = b"tls13 " + label
     info = n.to_bytes(2, "big") + bytes([len(full)]) + full + bytes([len(ctx)]) + ctx
-    return hkdf_expand(secret, info, n)
+    return hkdf_expand(secret, info, n, hf)
 TLS13_OUT = expand_label(TLS13_SECRET, b"derived", TLS13_CTX, 32)
+TLS13_SECRET_384 = hashlib.sha384(b"sparktls TLS 1.3 KDF self-test").digest()
+TLS13_CTX_384 = hashlib.sha384(b"").digest()
+TLS13_OUT_384 = expand_label(TLS13_SECRET_384, b"derived", TLS13_CTX_384, 48, hashlib.sha384)
 
 # ---------------------------------------------------------------------------
 # Elliptic curves (affine, Python integers; only public test scalars)
@@ -201,6 +207,29 @@ with tempfile.TemporaryDirectory() as t:
                           capture_output=True, check=True).stdout
 assert ossl == RSA_SIG, "RSA signature differs from OpenSSL's"
 
+#  RSA-PSS-RSAE-SHA256 (RFC 8017 9.1.1, saltLen = 32) on the same public test key.
+RSA_PSS_SALT = hashlib.sha256(b"sparktls RSA-PSS self-test salt").digest()
+def _mgf1_sha256(seed, length):
+    out, c = b"", 0
+    while len(out) < length:
+        out += hashlib.sha256(seed + c.to_bytes(4, "big")).digest(); c += 1
+    return out[:length]
+_m_prime = b"\x00" * 8 + RSA_HASH + RSA_PSS_SALT
+_h_pss = hashlib.sha256(_m_prime).digest()
+_db = b"\x00" * (256 - 32 - 32 - 2) + b"\x01" + RSA_PSS_SALT
+_mask = _mgf1_sha256(_h_pss, len(_db))
+_masked_db = bytes(a ^ b for a, b in zip(_db, _mask))
+_masked_db = bytes([_masked_db[0] & 0x7F]) + _masked_db[1:]
+_em_pss = _masked_db + _h_pss + b"\xBC"
+RSA_PSS_SIG = be(pow(int.from_bytes(_em_pss, "big"), D, N), 256)
+with tempfile.TemporaryDirectory() as t:
+    key, pub, msg, sigf = (os.path.join(t, x) for x in ("k.pem", "p.pem", "m", "s"))
+    open(key, "w").write(_pkcs1_pem()); open(msg, "wb").write(RSA_MSG); open(sigf, "wb").write(RSA_PSS_SIG)
+    subprocess.run(["openssl", "pkey", "-in", key, "-pubout", "-out", pub], check=True)
+    subprocess.run(["openssl", "dgst", "-sha256", "-sigopt", "rsa_padding_mode:pss",
+                    "-sigopt", "rsa_pss_saltlen:32", "-verify", pub, "-signature", sigf, msg],
+                   check=True, capture_output=True)
+
 # ---------------------------------------------------------------------------
 # Ed25519: RFC 8032 section 7.1, TEST 2
 # ---------------------------------------------------------------------------
@@ -306,6 +335,13 @@ consts += [("RSA_N", be(N, 256)), ("RSA_D", be(D, 256)), ("RSA_P", be(P, 128)), 
            ("RSA_Hash", RSA_HASH), ("RSA_Sig", RSA_SIG)]
 consts += [("Ed25519_Seed", ED_SEED), ("Ed25519_PK", ED_PK), ("Ed25519_Msg", ED_MSG), ("Ed25519_Sig", ED_SIG)]
 consts += [("MLKEM_" + k, v) for k, v in MLKEM.items()]
+consts += [
+    ("HKDF384_OKM", HKDF384_OKM),
+    ("TLS12_Session_Hash_384", TLS12_HASH_384), ("TLS12_Master_384", TLS12_MS_384),
+    ("TLS13_Secret_384", TLS13_SECRET_384), ("TLS13_Context_384", TLS13_CTX_384),
+    ("TLS13_Derived_384", TLS13_OUT_384),
+    ("RSA_PSS_Salt", RSA_PSS_SALT), ("RSA_PSS_Sig", RSA_PSS_SIG),
+]
 
 def agg(b):
     items = ["16#%02X#" % x for x in b]

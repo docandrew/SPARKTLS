@@ -94,6 +94,7 @@ is
    with
      Pre  => Version <= 65535 and then Length <= 65535,
      Post => OK = (Free_Space (Output)'Old >= Record_Header_Size)
+             and then Output.Read_Pos = Output.Read_Pos'Old
              and then Available (Output) =
                         Available (Output)'Old
                         + (if OK then Record_Header_Size else 0);
@@ -140,10 +141,19 @@ is
       Output    : in out IO_Buffer;
       Bytes_Out : out N32)
    with
-     Pre =>
+     Pre  =>
        Fragment'First = 0
        and Fragment'Length > 0
-       and Fragment'Length <= Max_Fragment;  --  RFC 8446 5.1
+       and Fragment'Length <= Max_Fragment,  --  RFC 8446 5.1
+     Post =>
+       Bytes_Out in 0 | Record_Header_Size + N32 (Fragment'Length)
+       and then Output.Read_Pos = Output.Read_Pos'Old
+       and then (if Free_Space (Output)'Old >= Record_Header_Size + N32 (Fragment'Length)
+                 then Bytes_Out = Record_Header_Size + N32 (Fragment'Length))
+       and then (if Bytes_Out = 0
+                 then Output.Write_Pos = Output.Write_Pos'Old
+                 else Output.Write_Pos = Output.Write_Pos'Old + Bytes_Out
+                   and then Available (Output) > 0);
 
    --  RFC 8446 5.1: Build the initial ClientHello record with the
    --  legacy_record_version = TLS 1.0 (0x0301). The RFC permits both
@@ -159,11 +169,17 @@ is
    with
      Pre => Fragment'First = 0 and Fragment'Length > 0 and Fragment'Length <= Max_Fragment,
      --  A non-zero Bytes_Out means both the 5-byte header and the
-     --  fragment were written, so the buffer necessarily holds data.
-     --  Callers need this to conclude a ClientHello is actually queued;
-     --  without it Bytes_Out and Output are unrelated to the prover,
-     --  which is what blocked Client.Init's Output_Pending postcondition.
-     Post => (if Bytes_Out > 0 then Available (Output) > 0);
+     --  fragment were written atomically, so the buffer holds data; on
+     --  refusal, Output.Write_Pos is completely unchanged (no orphaned header).
+     Post =>
+       Bytes_Out in 0 | Record_Header_Size + N32 (Fragment'Length)
+       and then Output.Read_Pos = Output.Read_Pos'Old
+       and then (if Free_Space (Output)'Old >= Record_Header_Size + N32 (Fragment'Length)
+                 then Bytes_Out = Record_Header_Size + N32 (Fragment'Length))
+       and then (if Bytes_Out = 0
+                 then Output.Write_Pos = Output.Write_Pos'Old
+                 else Output.Write_Pos = Output.Write_Pos'Old + Bytes_Out
+                   and then Available (Output) > 0);
 
    --  RFC 8446 5.2: Build an encrypted TLS record.
    --  Inner_Type: 0x15 (alert), 0x16 (handshake), 0x17 (application_data).
@@ -208,15 +224,17 @@ is
        Keys.Key = Keys'Old.Key
        and then Keys.IV = Keys'Old.IV
        and then Keys.Suite = Keys'Old.Suite
+       and then Output.Read_Pos = Output.Read_Pos'Old
        and then (if Keys'Old.Suite not in TLS13_Suite
                  then Bytes_Out = 0 and then Keys.Counter = Keys'Old.Counter)
-       and then (if Keys'Old.Counter >= Record_Counter'Last
+       and then (if not Space_Left (Keys)'Old
                  then Bytes_Out = 0 and then Keys.Counter = Keys'Old.Counter)
        and then (if Bytes_Out > 0
-                 then Keys'Old.Counter < Record_Counter'Last
+                 then Space_Left (Keys)'Old
                    and then Keys.Counter = Keys'Old.Counter + 1
-                 --  RFC 8446 5.3
-                 else Keys.Counter = Keys'Old.Counter)
+                 --  RFC 8446 5.3 / 5.5
+                 else Keys.Counter = Keys'Old.Counter
+                   and then Output.Write_Pos = Output.Write_Pos'Old)
        and then (if Free_Space (Output)'Old
                    >= Record_Header_Size + N32 (Plaintext'Length) + 1 + Tag_Size
                  then Output.Write_Pos = Output.Write_Pos'Old + Bytes_Out);
@@ -255,18 +273,34 @@ is
        = Keys'Old.Key
        and Keys.IV = Keys'Old.IV
        and Keys.Suite = Keys'Old.Suite
+       and (if Keys'Old.Suite not in TLS13_Suite
+            then not Valid and Keys.Counter = Keys'Old.Counter)
+       and (if Keys'Old.Suite in TLS13_Suite and then Keys'Old.Counter < Record_Counter'Last
+            then Keys.Counter = Keys'Old.Counter + 1)
        and (if Keys'Old.Counter < Record_Counter'Last
             then Keys.Counter in Keys'Old.Counter .. Keys'Old.Counter + 1
             else Keys.Counter = Keys'Old.Counter and not Valid)
-       and (if Valid then (Plain_Len = 0 or else Plain_Len - 1 <= Plaintext'Last))
+       and (if Valid
+            then Plain_Len < N32 (Encrypted'Length) - Tag_Size
+              and (Plain_Len = 0 or else Plain_Len - 1 <= Plaintext'Last)
+              and (if Inner_Type = 0 then Plain_Len = 0)
+              and (for all I in Plain_Len .. Plaintext'Last => Plaintext (I) = 0))
        and (if not Valid
-            then Plain_Len = 0 and (for all I in Plaintext'Range => Plaintext (I) = 0));     --  bounds & zero-on-fail
+            then Plain_Len = 0
+              and Inner_Type = 0
+              and (for all I in Plaintext'Range => Plaintext (I) = 0));     --  bounds & zero-on-fail
 
    --  RFC 8446 5: Build a Change Cipher Spec record.
    --  Always exactly 6 bytes: header(5) + payload(1 byte = 0x01).
    procedure Build_CCS_Record
      (Output : in out IO_Buffer; Bytes_Out : out N32)
-   with Post => Bytes_Out in 0 | 6;  --  RFC 8446 5: CCS is exactly 6 bytes
+   with
+     Post =>
+       Bytes_Out in 0 | 6  --  RFC 8446 5: CCS is exactly 6 bytes
+       and then Output.Read_Pos = Output.Read_Pos'Old
+       and then (if Bytes_Out = 0
+                 then Output.Write_Pos = Output.Write_Pos'Old
+                 else Output.Write_Pos = Output.Write_Pos'Old + 6);
 
    --  RFC 8446 6: Build an encrypted alert record.
    --  RFC 8446 6.1 / 6.2 binding: warning level only for close_notify
@@ -283,10 +317,14 @@ is
        Keys.Key = Keys'Old.Key
        and then Keys.IV = Keys'Old.IV
        and then Keys.Suite = Keys'Old.Suite
+       and then Output.Read_Pos = Output.Read_Pos'Old
+       and then (if not Space_Left (Keys)'Old
+                 then Bytes_Out = 0 and then Keys.Counter = Keys'Old.Counter)
        and then (if Bytes_Out > 0
-                 then Keys'Old.Counter < Record_Counter'Last
+                 then Space_Left (Keys)'Old
                    and then Keys.Counter = Keys'Old.Counter + 1
-                 else Keys.Counter = Keys'Old.Counter)
+                 else Keys.Counter = Keys'Old.Counter
+                   and then Output.Write_Pos = Output.Write_Pos'Old)
        and then (if Free_Space (Output)'Old >= Record_Header_Size + 3 + Tag_Size
                  then Output.Write_Pos = Output.Write_Pos'Old + Bytes_Out);
 

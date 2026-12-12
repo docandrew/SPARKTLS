@@ -1365,6 +1365,25 @@ is
       OK := True;
    end Generate_CH_Ephemerals;
 
+   --  Policy gate for offering a stored TLS 1.2 session ticket in ClientHello.
+   --  Kept out-of-line so To_Suite / Suite_Allowed do not expand into every
+   --  downstream RFLX VC in Build_Client_Hello.
+   function TLS12_Ticket_Resumable (Cfg : Config) return Boolean
+   with
+     Post => (if TLS12_Ticket_Resumable'Result then Cfg.TLS12_Resume_Ticket.Valid);
+
+   function TLS12_Ticket_Resumable (Cfg : Config) return Boolean is
+   begin
+      return Cfg.TLS12_Resume_Ticket.Valid
+        and then To_Suite (Cfg.TLS12_Resume_Ticket.Suite) in TLS12_Suite
+        and then Suite_Allowed (Cfg.Algorithms, To_Suite (Cfg.TLS12_Resume_Ticket.Suite))
+        and then (Cfg.Algorithms /= SPARKTLS.FIPS
+                  or else Cfg.TLS12_Resume_Ticket.EMS = EMS_Negotiated)
+        --  RFC 6066 3: offer the stored ticket only for the host it was
+        --  issued under (the server MUST NOT resume under a different name).
+        and then Same_Hostname (Cfg.TLS12_Resume_Ticket.Server_Name, Cfg.Server_Name);
+   end TLS12_Ticket_Resumable;
+
    procedure Build_Client_Hello
      (Ticket     : in Session_Ticket;
       Get_Time   : in Get_Time_Fn;
@@ -1511,12 +1530,7 @@ is
 
       TLS12_Ticket_Data_Len : constant TLS12_Ticket_Data_Len_Range :=
         (if Offer_TLS12_Ticket
-           and then HC.Cfg.TLS12_Resume_Ticket.Valid
-           --  RFC 6066 3: offer the stored ticket only for the host it
-           --  was issued under (the server MUST NOT resume under a different
-           --  name, so offering it would waste the ticket and leak that we hold
-           --  one for another host). Same_Hostname is the 1.3 client's gate too.
-           and then Same_Hostname (HC.Cfg.TLS12_Resume_Ticket.Server_Name, HC.Cfg.Server_Name)
+           and then TLS12_Ticket_Resumable (HC.Cfg)
          then HC.Cfg.TLS12_Resume_Ticket.Ticket_Len
          else 0);
       TLS12_Ticket_Ext_Len  : constant N32 :=
@@ -3118,7 +3132,8 @@ is
    --  bytes, exactly as the former hand parser did. This is the only alert
    --  selection the RFLX Well_Formed_Message verdict cannot make on its
    --  own, because it does not distinguish the reasons for rejection.
-   --    legacy_version /= 0x0303       -> No_Error (caller: handshake_failure)
+   --    legacy_version /= 0x0303       -> Protocol_Version (RFC 8446 4.1.3/4.2.1,
+   --                                      RFC 5246 7.2.2)
    --    legacy_compression_method /= 0 -> Illegal_Parameter (RFC 5246 6.2.2,
    --                                      BoGo InvalidCompressionMethod)
    --    anything else                  -> Decode_Error (truncated fields,
@@ -3132,7 +3147,7 @@ is
       Off     : N32;
    begin
       if Data (BS) /= 16#03# or else Data (BS + 1) /= 16#03# then
-         return No_Error;
+         return Protocol_Version;
       end if;
       Sid_Len := N32 (Data (BS + 34));
       if Sid_Len > 32 then

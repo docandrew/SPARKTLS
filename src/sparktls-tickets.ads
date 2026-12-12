@@ -89,6 +89,13 @@ is
       SID             : Bytes_32 := (others => 0);
    end record;
 
+   function Ticket_Plain_Zeroed (P : Ticket_Plain) return Boolean
+   is ((for all I in P.Secret'Range => P.Secret (I) = 0)
+       and then (for all I in P.SNI_Hash'Range => P.SNI_Hash (I) = 0)
+       and then (for all I in P.SID'Range => P.SID (I) = 0)
+       and then P.SID_Len = 0
+       and then P.Created_At = 0);
+
    --  SHA-256 of the SNI a ticket is issued under; all zeros when the
    --  ClientHello carried no server_name. Servers compare this on resume.
    procedure Hash_Server_Name (Name : in Hostname_Buf; H : out Bytes_32);
@@ -161,11 +168,15 @@ is
           Plain.Kind = Expect_Kind
           and then Plain.Secret_Len in 32 | 48
           and then (if Expect_Kind = Kind_TLS12 then Plain.Secret_Len = 48)
+          and then (if Plain.Secret_Len = 32
+                    then (for all I in N32 range 32 .. 47 => Plain.Secret (I) = 0))
           and then Plain.SID_Len in 0 .. 32
           and then Max_Age > 0
           and then Now > 0
           and then Plain.Created_At > 0
           and then Plain.Created_At <= Now
-          and then Now - Plain.Created_At <= Unsigned_64 (Max_Age));
+          and then Now - Plain.Created_At <= Unsigned_64 (Max_Age)
+        else
+          Ticket_Plain_Zeroed (Plain));
 
 end SPARKTLS.Tickets;

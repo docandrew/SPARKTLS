@@ -895,6 +895,96 @@ procedure Test_Parse_Client_Hello is
                 HC1.KE.Peer_PK (I) = HC2.KE.Peer_PK (I)));
    end Test_Idempotent;
 
+   --  Round 4 Target 3 regressions:
+   --    1. supported_versions with >8 entries (TLS 1.3 at 9th slot)
+   --    2. key_share unknown group with 0-byte key_exchange (RFC 8446 4.2.8)
+   --    3. key_share duplicate unknown group (RFC 8446 4.2.8)
+   procedure Test_Supported_Versions_More_Than_8 is
+      S       : Server_Session;
+      Neg     : Supported_Suite := Suite_None;
+      Neg_12  : Supported_Suite := Suite_None;
+      Version : TLS_Version;
+      Err     : Error_Code := No_Error;
+      HC      : Handshake_Context;
+      KS      : Byte_Seq (0 .. 31) := (others => 16#33#);
+      --  9 entries: 8 GREASE/unknown versions followed by TLS 1.3 (0x0304)
+      Vers    : constant Byte_Seq (0 .. 17) :=
+        (16#0A#, 16#0A#, 16#1A#, 16#1A#, 16#2A#, 16#2A#, 16#3A#, 16#3A#,
+         16#4A#, 16#4A#, 16#5A#, 16#5A#, 16#6A#, 16#6A#, 16#7A#, 16#7A#,
+         16#03#, 16#04#);
+      OK      : Boolean;
+   begin
+      Init_Context (S, HC);
+      declare
+         Exts    : constant Byte_Seq :=
+           Cat (Build_KS_Ext (16#001D#, KS),
+                Build_Supported_Versions_Ext (Vers));
+         Body_Bs : constant Byte_Seq := Build_Min_CH_Body (Exts => Exts);
+         Data    : constant Byte_Seq := Wrap_Handshake (Body_Bs);
+      begin
+         SPARKTLS.Handshake.Server_Msgs.Parse_Client_Hello
+           (Neg, Neg_12, Err, HC, Data, Version, OK);
+      end;
+      Check ("supported_versions >8 entries finds TLS 1.3 at 9th slot",
+             OK and then HC.Has_TLS_1_3 and then Version = TLS_1_3);
+   end Test_Supported_Versions_More_Than_8;
+
+   procedure Test_KS_Zero_Length_Unknown_Group_Rejected is
+      S       : Server_Session;
+      Neg     : Supported_Suite := Suite_None;
+      Neg_12  : Supported_Suite := Suite_None;
+      Version : TLS_Version;
+      Err     : Error_Code := No_Error;
+      HC      : Handshake_Context;
+      Empty   : constant Byte_Seq (1 .. 0) := (others => 0);
+      Vers    : constant Byte_Seq (0 .. 1) := (16#03#, 16#04#);
+      OK      : Boolean;
+   begin
+      Init_Context (S, HC);
+      declare
+         Exts    : constant Byte_Seq :=
+           Cat (Build_KS_Ext (16#0A0A#, Empty),
+                Build_Supported_Versions_Ext (Vers));
+         Body_Bs : constant Byte_Seq := Build_Min_CH_Body (Exts => Exts);
+         Data    : constant Byte_Seq := Wrap_Handshake (Body_Bs);
+      begin
+         SPARKTLS.Handshake.Server_Msgs.Parse_Client_Hello
+           (Neg, Neg_12, Err, HC, Data, Version, OK);
+      end;
+      Check ("key_share unknown group with 0-byte key_exchange rejected",
+             not OK and then Err = Decode_Error);
+   end Test_KS_Zero_Length_Unknown_Group_Rejected;
+
+   procedure Test_KS_Duplicate_Unknown_Group_Rejected is
+      S       : Server_Session;
+      Neg     : Supported_Suite := Suite_None;
+      Neg_12  : Supported_Suite := Suite_None;
+      Version : TLS_Version;
+      Err     : Error_Code := No_Error;
+      HC      : Handshake_Context;
+      Vers    : constant Byte_Seq (0 .. 1) := (16#03#, 16#04#);
+      --  key_share list: 2 entries both with group 0x0A0A, 1-byte key each
+      KS_Body : constant Byte_Seq (0 .. 11) :=
+        (16#00#, 16#0A#,          --  list_len = 10
+         16#0A#, 16#0A#, 16#00#, 16#01#, 16#00#,  --  entry 1: group 0x0A0A, len=1
+         16#0A#, 16#0A#, 16#00#, 16#01#, 16#00#); --  entry 2: group 0x0A0A, len=1
+      OK      : Boolean;
+   begin
+      Init_Context (S, HC);
+      declare
+         Exts    : constant Byte_Seq :=
+           Cat (Build_Extension (16#0033#, KS_Body),
+                Build_Supported_Versions_Ext (Vers));
+         Body_Bs : constant Byte_Seq := Build_Min_CH_Body (Exts => Exts);
+         Data    : constant Byte_Seq := Wrap_Handshake (Body_Bs);
+      begin
+         SPARKTLS.Handshake.Server_Msgs.Parse_Client_Hello
+           (Neg, Neg_12, Err, HC, Data, Version, OK);
+      end;
+      Check ("key_share duplicate unknown group rejected (Illegal_Parameter)",
+             not OK and then Err = Illegal_Parameter);
+   end Test_KS_Duplicate_Unknown_Group_Rejected;
+
 begin
    Put_Line ("--- SPARKTLS.Handshake.Server_Msgs.Parse_Client_Hello ---");
    Test_Reject_Short;
@@ -921,6 +1011,9 @@ begin
    Test_ALPN;
    Test_Multiple_Extensions;
    Test_Idempotent;
+   Test_Supported_Versions_More_Than_8;
+   Test_KS_Zero_Length_Unknown_Group_Rejected;
+   Test_KS_Duplicate_Unknown_Group_Rejected;
    New_Line;
    Put_Line ("=== Results: " & Pass'Image & "/" & Total'Image
              & " passed, " & Fail'Image & " failed ===");

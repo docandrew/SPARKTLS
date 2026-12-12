@@ -96,7 +96,8 @@ is
        S.State in Connected | Closing
        and then Auth_Invariant (S)
        and then Policy_Invariant (S)
-       and then Key_Invariant (S),
+       and then Key_Invariant (S)
+       and then S.Enc_Level = Level_Application,
      Post =>
        Session_Security_Invariant (S)
        and then (if S.State = Error_State then Result /= Plaintext_Ready);

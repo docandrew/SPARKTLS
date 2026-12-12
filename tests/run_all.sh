@@ -255,6 +255,8 @@ if echo "$SUITES" | grep -q "unit"; then
                 run_unit "$t" bin/tests/$t tests/certs/p256.crt tests/certs/p256.key ;;
             test_security_invariants)
                 run_unit "$t" bin/tests/$t tests/certs/p256.crt tests/certs/p256.key ;;
+            test_round4_adversarial)
+                run_unit "$t" bin/tests/$t tests/certs/p256.crt tests/certs/p256.key ;;
             test_external_sign)
                 run_unit "$t" bin/tests/$t tests/certs/p256.crt tests/certs/p256.key tests/certs/rsa.crt tests/certs/rsa.key ;;
             test_rsa_crt)
